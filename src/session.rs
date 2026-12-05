@@ -255,7 +255,6 @@ pub struct State {
     /// The window under the pointer (highlighted before a selection is
     /// made).
     pub hover: Option<Rect>,
-    pub hover_label: String,
     pub hover_window: Option<u32>,
     pub drag: Drag,
     pub last_pointer: Point,
@@ -367,7 +366,6 @@ impl Session {
                 images: HashMap::new(),
                 selection: None,
                 hover: None,
-                hover_label: String::new(),
                 hover_window: None,
                 drag: Drag::None,
                 last_pointer: Point::default(),
@@ -759,7 +757,6 @@ impl Session {
             state.selection = None;
             state.hover = None;
             state.hover_window = None;
-            state.hover_label.clear();
             state.drag = Drag::None;
             state.tool = None;
             state.draft = None;
@@ -1204,37 +1201,31 @@ impl Session {
         // overlay draws. Updating the cursor is the caller's job; skipping
         // `refresh()` here keeps a 120 Hz pointer from touching any layer.
         if state.selection.is_some() {
-            let had_hover = state.hover.take().is_some();
+            state.hover = None;
             state.hover_window = None;
-            if had_hover {
-                state.hover_label.clear();
-            }
             state.magnifier = false;
             return;
         }
         state.magnifier = self.config.show_magnifier;
-        // One window lookup instead of three, and the label (a `format!`)
-        // only when the hovered window actually changed.
+        // One window lookup per pointer move, and the highlight is only
+        // rewritten when the hovered window actually changed.
         let target = {
             let list = self.windows_list.borrow();
             let cycle = option.then_some(state.option_cycle);
-            windows::window_at(&list, global, cycle).map(|w| (w.id, w.bounds, w.label()))
+            windows::window_at(&list, global, cycle).map(|w| (w.id, w.bounds))
         };
         let same = state.hover_window == target.as_ref().map(|t| t.0)
             && state.hover == target.as_ref().map(|t| t.1);
         if !same {
-            if let Some((id, bounds, label)) = target {
-                state.hover = Some(bounds);
-                state.hover_window = Some(id);
-                state.hover_label = format!(
-                    "{}   {}",
-                    label,
-                    size_label(bounds, screen_scale(&self.set, global))
-                );
-            } else {
-                state.hover = None;
-                state.hover_window = None;
-                state.hover_label.clear();
+            match target {
+                Some((id, bounds)) => {
+                    state.hover = Some(bounds);
+                    state.hover_window = Some(id);
+                }
+                None => {
+                    state.hover = None;
+                    state.hover_window = None;
+                }
             }
         }
         let _ = shift;
@@ -1489,7 +1480,6 @@ impl Session {
                         let scale = screen_scale(&self.set, global);
                         state.selection = Some(self.set.clamp_to_virtual(window.quantized(scale)));
                         state.hover = None;
-                        state.hover_label.clear();
                         log::info!(
                             "capture: selected window {}x{} pt",
                             window.w.round(),
@@ -1554,7 +1544,6 @@ impl Session {
         state.selection = None;
         state.drag = Drag::None;
         state.hover = None;
-        state.hover_label.clear();
         state.phase = Phase::Selecting;
         state.tool = None;
         state.draft = None;
@@ -1623,11 +1612,6 @@ impl Session {
             if let Some(w) = windows::window_at(&list, pointer, Some(state.option_cycle)) {
                 state.hover = Some(w.bounds);
                 state.hover_window = Some(w.id);
-                state.hover_label = format!(
-                    "{}   {}",
-                    w.label(),
-                    size_label(w.bounds, screen_scale(&self.set, pointer))
-                );
                 log::info!("capture: option cycled to window {}", w.id);
             }
         }
@@ -2088,14 +2072,6 @@ fn perf_stats(mut run: impl FnMut(usize), frames: usize) -> (f64, f64) {
 
 fn screen_scale(set: &ScreenSet, global: Point) -> f64 {
     set.screen_at(global).map(|s| s.scale).unwrap_or(2.0)
-}
-
-fn size_label(rect: Rect, scale: f64) -> String {
-    format!(
-        "{} × {}",
-        (rect.w * scale).round() as i64,
-        (rect.h * scale).round() as i64
-    )
 }
 
 /// The light frosted capsule the toolbar and the style bar both draw: the
@@ -2614,17 +2590,5 @@ mod tests {
             assert_eq!(preset_index(*preset), index as u8);
         }
         assert_eq!(preset_index(annotations::Color::rgb(1, 2, 3)), 0);
-    }
-
-    #[test]
-    fn size_labels_use_physical_pixels() {
-        assert_eq!(
-            size_label(Rect::new(0.0, 0.0, 100.0, 50.0), 2.0),
-            "200 × 100"
-        );
-        assert_eq!(
-            size_label(Rect::new(0.0, 0.0, 100.0, 50.0), 1.0),
-            "100 × 50"
-        );
     }
 }

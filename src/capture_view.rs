@@ -129,7 +129,7 @@ pub struct Ivars {
     /// labels and handles are skipped.
     shade_key: Cell<Option<Option<Rect>>>,
     hover_key: Cell<Option<Option<Rect>>>,
-    border_key: Cell<Option<Option<Rect>>>,
+    border_key: Cell<Option<(Option<Rect>, bool)>>,
     /// Visibility flags: calling `setHidden(false)` on a layer that is
     /// already visible still dirties it, and a selection drag changes
     /// enough layers per frame already. Only toggle on real transitions.
@@ -732,8 +732,11 @@ impl CaptureView {
         }
 
         // Selection border and handles: rebuilt only when the rectangle
-        // changed, not on every mouse move.
-        if ivars.border_key.get() != Some(selection) {
+        // changed, or when the drag that made it ended — the handles are
+        // hidden while a fresh selection is still being dragged, so the
+        // release has to run this block even though the rect is identical.
+        let dragging = matches!(state.drag, Drag::New { .. });
+        if ivars.border_key.get() != Some((selection, dragging)) {
             if let Some(local) = sel_local {
                 if !ivars.border_visible.replace(true) {
                     ivars.border.setHidden(false);
@@ -745,7 +748,7 @@ impl CaptureView {
                 // Handles are only interactive after the mouse is released;
                 // during a fresh selection drag they would double the layer
                 // count committed per frame for no visible benefit.
-                let show_handles = owns && !matches!(state.drag, Drag::New { .. });
+                let show_handles = owns && !dragging;
                 if show_handles {
                     if !ivars.handles_visible.replace(true) {
                         for h in &ivars.handles {
@@ -818,7 +821,7 @@ impl CaptureView {
                     ivars.sel_text.setHidden(true);
                 }
             }
-            ivars.border_key.set(Some(selection));
+            ivars.border_key.set(Some((selection, dragging)));
         }
 
         // No crosshair: the frozen frame stays completely clean. The
