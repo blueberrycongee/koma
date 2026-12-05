@@ -6,13 +6,18 @@
 //! must produce exactly `width × 2` pixels, with no half-pixel blur and no
 //! second decode of the screen.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+};
 
+use block2::RcBlock;
 use nsh_platform_macos::{
     objc2::{AnyThread, MainThreadMarker, rc::Retained},
     objc2_app_kit::{
-        NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG,
-        NSPasteboardTypeString, NSPasteboardTypeTIFF, NSSavePanel,
+        NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSModalResponse, NSModalResponseOK,
+        NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+        NSSavePanel, NSStatusWindowLevel,
     },
     objc2_foundation::{NSData, NSDate, NSDateFormatter, NSDictionary, NSNumber, NSString, NSURL},
 };
@@ -281,11 +286,16 @@ fn sanitized_prefix(prefix: &str) -> String {
     }
 }
 
-/// Shows the native save panel for `image`, starting in the configured
-/// save directory with the configured name. Returns the saved path, or
-/// `None` when the user cancelled.
-pub fn save_panel(image: &CGImage, default_name: &str) -> Option<PathBuf> {
-    let mtm = MainThreadMarker::new().expect("the save panel is shown on the main thread");
+// The modeless save panel while it is on screen. `NSSavePanel::savePanel`
+// hands back a reference the helper must hold until the completion handler
+// ran; parked or not, the completion block gets a clone until it returns.
+thread_local! {
+    static ACTIVE_PANEL: RefCell<Option<Retained<NSSavePanel>>> = const { RefCell::new(None) };
+}
+
+/// Builds the panel both save paths share: the configured directory, the
+/// configured name, Chinese title/prompt.
+fn configured_panel(mtm: MainThreadMarker, default_name: &str) -> Retained<NSSavePanel> {
     let config = Config::load();
     let panel = NSSavePanel::savePanel(mtm);
     panel.setNameFieldStringValue(&NSString::from_str(default_name));
@@ -296,6 +306,64 @@ pub fn save_panel(image: &CGImage, default_name: &str) -> Option<PathBuf> {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&directory.to_string_lossy()));
         panel.setDirectoryURL(Some(&url));
     }
+    panel
+}
+
+/// Puts `panel` above the app that opened it.
+///
+/// The overlay and a pin live at [`NSStatusWindowLevel`] (25);
+/// `NSModalPanelWindowLevel` is only 8, so the system's default would let the
+/// window that opened the panel bury it. Four levels above the status level
+/// keeps the panel on top without going into the menu/screen-saver range.
+fn present_panel(panel: &NSSavePanel) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: AppKit's activation call; deprecated on recent macOS but the
+    // documented way for a helper without a Dock icon to take the panel.
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    panel.setLevel(NSStatusWindowLevel + 4);
+    panel.makeKeyAndOrderFront(None);
+    panel.orderFrontRegardless();
+}
+
+/// Where the modeless save panel stands: `(visible, window level)`. The
+/// `--save-selftest` helper asserts that the panel is on screen above every
+/// koma window; `None` means no async panel was ever opened.
+pub fn save_panel_state() -> Option<(bool, isize)> {
+    ACTIVE_PANEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|panel| (panel.isVisible(), panel.level()))
+    })
+}
+
+/// Cancels the open modeless panel (its completion handler still runs and
+/// owns the helper's exit). The `--save-selftest` gate uses it to exercise
+/// the cancel-and-quit path without a human click.
+pub fn cancel_save_panel() -> bool {
+    // No borrow may be held across `cancel:`: AppKit runs the completion
+    // handler synchronously, and that handler takes the same slot.
+    let panel = ACTIVE_PANEL.with(|slot| slot.borrow().clone());
+    let Some(panel) = panel else {
+        return false;
+    };
+    // SAFETY: AppKit's cancel action on a live panel.
+    unsafe { panel.cancel(None) };
+    true
+}
+
+/// Shows the native save panel for `image`, starting in the configured
+/// save directory with the configured name. Blocks in the caller's runloop
+/// (`runModal`); returns the saved path, or `None` when the user cancelled.
+/// The capture helper uses [`save_panel_async`] instead: its overlay must
+/// already be off screen when the panel appears.
+pub fn save_panel(image: &CGImage, default_name: &str) -> Option<PathBuf> {
+    let mtm = MainThreadMarker::new().expect("the save panel is shown on the main thread");
+    let panel = configured_panel(mtm, default_name);
+    present_panel(&panel);
     let response = panel.runModal();
     // NSModalResponseOK
     if response != 1 {
@@ -306,6 +374,54 @@ pub fn save_panel(image: &CGImage, default_name: &str) -> Option<PathBuf> {
     let path = PathBuf::from(path.to_string());
     write_capture(image, &path).ok()?;
     Some(path)
+}
+
+/// Shows the native save panel **without blocking**: `beginWithCompletionHandler`
+/// runs the visible runloop, so the overlay windows the caller ordered out
+/// stay out and the panel stays interactive. `completion` runs on the main
+/// thread after OK/cancel with the saved path (the image is kept alive until
+/// the panel closes).
+pub fn save_panel_async(
+    image: CFRetained<CGImage>,
+    default_name: &str,
+    completion: impl Fn(Option<PathBuf>) + 'static,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        log::error!("save: the panel must be presented on the main thread");
+        completion(None);
+        return;
+    };
+    let panel = configured_panel(mtm, default_name);
+    ACTIVE_PANEL.with(|slot| *slot.borrow_mut() = Some(panel.clone()));
+    let handler = {
+        // Keep the panel alive for the whole handler, including after the
+        // thread-local slot was cleared.
+        let panel = panel.clone();
+        RcBlock::new(move |response: NSModalResponse| {
+            let _panel = panel.clone();
+            ACTIVE_PANEL.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            panel.orderOut(None);
+            let saved = if response == NSModalResponseOK {
+                panel
+                    .URL()
+                    .and_then(|url| url.path())
+                    .map(|path| PathBuf::from(path.to_string()))
+                    .filter(|path| write_capture(&image, path).is_ok())
+            } else {
+                None
+            };
+            completion(saved);
+        })
+    };
+    present_panel(&panel);
+    panel.beginWithCompletionHandler(&handler);
+    log::info!(
+        "save: panel presented at level {} ({} visible)",
+        panel.level(),
+        panel.isVisible()
+    );
 }
 
 /// The temp directory both the AI-agent shortcut and the pin hand-off use.

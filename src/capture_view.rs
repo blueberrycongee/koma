@@ -1044,9 +1044,13 @@ impl CaptureView {
             ivars.draft_built.set(u64::MAX);
         }
         if ivars.draft_built.get() != state.draft_version {
-            ivars.draft_vector.setHidden(true);
-            ivars.draft_mosaic.setHidden(true);
-            unsafe { ivars.draft_mosaic.setContents(None) };
+            // A mosaic draft must keep the bitmap it already shows: a pointer
+            // move that stays inside painted blocks changes `draft_version`
+            // without producing a new bitmap, and hiding/clearing the layer
+            // here made the whole preview blink off and on at the drag rate.
+            // Only a draft that is not a mosaic clears the mosaic layer.
+            let keep_mosaic = matches!(state.draft, Some(Shape::Mosaic { .. }));
+            reset_draft_layers(&ivars.draft_vector, &ivars.draft_mosaic, keep_mosaic);
             match (selection, state.draft.as_ref()) {
                 (Some(selection), Some(Shape::Mosaic { points, brush })) => {
                     let transform = ViewTransform::layer(size.height, Point::default());
@@ -1070,11 +1074,15 @@ impl CaptureView {
                         ivars.draft_vector.setHidden(false);
                     }
                 }
-                _ => {}
+                _ => {
+                    // Defensive: a mosaic with no selection cannot be kept.
+                    ivars.draft_mosaic.setHidden(true);
+                    unsafe { ivars.draft_mosaic.setContents(None) };
+                }
             }
             // A new stroke always starts from an empty mosaic block cache;
             // two consecutive mosaic strokes would otherwise share state.
-            if !matches!(state.draft, Some(Shape::Mosaic { .. })) {
+            if !keep_mosaic {
                 ivars.mosaic_blocks.borrow_mut().clear();
                 ivars.mosaic_points.set(0);
                 ivars.mosaic_brush_bits.set(0);
@@ -1184,6 +1192,24 @@ impl nsh_platform_macos::NativeComponent for CaptureViewComponent {
     }
 
     fn set_prop(&mut self, _name: &str, _value: Option<&nsh_core::JsonValue>) {}
+}
+
+/// The non-drawing half of a draft update: the vector layer is always reset
+/// (it is re-shown below when the draft is one), and the mosaic layer is
+/// reset **only** when the draft is not a mosaic.
+///
+/// A mosaic keeps its last block bitmap on screen while the pointer stays
+/// inside painted blocks: `sync_draft_mosaic` may legitimately have nothing
+/// new to rasterize, and clearing the layer here made the whole preview
+/// blink off and on at the pointer's rate.
+fn reset_draft_layers(vector: &CAShapeLayer, mosaic: &CALayer, mosaic_draft: bool) {
+    vector.setHidden(true);
+    if !mosaic_draft {
+        mosaic.setHidden(true);
+        // SAFETY: `contents` is the CGImage the layer was given; clearing
+        // it is the documented way to drop that reference.
+        unsafe { mosaic.setContents(None) };
+    }
 }
 
 /// The preview layers for one shape on one display: vector shapes become a
@@ -1780,5 +1806,58 @@ mod tests {
             "1112 × 760"
         );
         assert_eq!(size_label(Rect::new(0.0, 0.0, 12.4, 7.6), 1.0), "12 × 8");
+    }
+
+    /// A regression guard for the mosaic flicker: consecutive frames of one
+    /// stroke — moves inside a painted block and moves that enter a new one —
+    /// must leave the live `draft_mosaic` layer visible and keep its bitmap.
+    /// Only a draft that is no longer a mosaic may clear it.
+    #[test]
+    fn a_mosaic_draft_never_clears_its_live_layer() {
+        let space = CGColorSpace::new_device_rgb().unwrap();
+        let info = objc2_core_graphics::CGImageAlphaInfo::PremultipliedLast.0
+            | objc2_core_graphics::CGImageByteOrderInfo::Order32Big.0;
+        // SAFETY: our own 2×2 RGBA bitmap, used as the layer's first preview.
+        let source =
+            unsafe { CGBitmapContextCreate(std::ptr::null_mut(), 2, 2, 8, 8, Some(&space), info) }
+                .unwrap();
+        let image = CGBitmapContextCreateImage(Some(&source)).unwrap();
+
+        let vector = CAShapeLayer::new();
+        let mosaic = CALayer::new();
+        set_layer_image(&mosaic, &image);
+        mosaic.setHidden(false);
+
+        // Same block ((6, 6)…(9, 9) with a 12 pt brush), then a cross into
+        // the next block, then another same-block move.
+        let frames: [&[(f64, f64)]; 3] = [
+            &[(6.0, 6.0), (7.5, 7.0), (9.0, 8.5)],
+            &[(6.0, 6.0), (13.0, 13.0)],
+            &[(6.0, 6.0), (13.0, 13.0), (14.0, 14.5)],
+        ];
+        for (index, points) in frames.iter().enumerate() {
+            let draft = Shape::Mosaic {
+                points: points.iter().map(|(x, y)| Point::new(*x, *y)).collect(),
+                brush: 12.0,
+            };
+            let keep_mosaic = matches!(Some(&draft), Some(Shape::Mosaic { .. }));
+            reset_draft_layers(&vector, &mosaic, keep_mosaic);
+            assert!(
+                !mosaic.isHidden(),
+                "frame {index}: the mosaic layer was hidden mid-stroke"
+            );
+            // SAFETY: reading the layer's own contents property.
+            assert!(
+                unsafe { mosaic.contents() }.is_some(),
+                "frame {index}: the mosaic bitmap was cleared mid-stroke"
+            );
+        }
+
+        // Committing the stroke (draft becomes None) must clear it, so the
+        // next stroke does not start with this bitmap.
+        reset_draft_layers(&vector, &mosaic, false);
+        assert!(mosaic.isHidden());
+        // SAFETY: as above.
+        assert!(unsafe { mosaic.contents() }.is_none());
     }
 }

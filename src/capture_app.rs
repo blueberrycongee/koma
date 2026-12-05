@@ -34,6 +34,9 @@ pub fn run_capture() -> std::process::ExitCode {
     // `--preview`: an automated screenshot of the UI itself (selection,
     // toolbar and style bar), for visual QA without a human.
     let preview = std::env::args().any(|a| a == "--preview");
+    // `--save-selftest`: select, press save, assert that the overlay is
+    // gone and the modeless panel is on top, cancel it and exit.
+    let save_probe = std::env::args().any(|a| a == "--save-selftest");
     // `--perf-probe`: drive 200 synthetic mouse moves/drags through the
     // real overlay and report per-frame median/P99 latency.
     let perf_probe = std::env::args().any(|a| a == "--perf-probe");
@@ -85,10 +88,11 @@ pub fn run_capture() -> std::process::ExitCode {
         components.clone(),
         started,
         use_synthetic,
-        auto || preview,
+        auto || preview || save_probe,
         demo,
         preview,
         perf_probe,
+        save_probe,
         crate::config::Config::load(),
     );
     session::install(session);
@@ -109,7 +113,12 @@ pub fn run_capture() -> std::process::ExitCode {
     // NSH grants every window kind except overlays (and click-through).
     let root = Root::of::<CaptureApp>()
         .capabilities_json(r#"{"windows":{"overlay":true},"application":true}"#);
-    nsh_platform_macos::run_app(AppSource::Rust(root), options)
+    let code = nsh_platform_macos::run_app(AppSource::Rust(root), options);
+    if save_probe && !session::save_probe_passed() {
+        log::error!("capture: save selftest failed");
+        return std::process::ExitCode::FAILURE;
+    }
+    code
 }
 
 #[component]

@@ -10,6 +10,8 @@
 //! and mosaic blocks are the frozen frame downscaled to one pixel per
 //! block. Nothing here keeps a second full-screen buffer.
 
+use std::collections::BTreeSet;
+
 use objc2_core_foundation::{
     CFMutableAttributedString, CFRange, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
@@ -264,7 +266,21 @@ pub fn mosaic_image_from_blocks(
         ),
     );
     CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::Medium);
+    // Only the blocks the brush touched are part of the stroke. The bitmap
+    // is the blocks' bounding box, so a diagonal stroke leaves whole corner
+    // cells empty; painting the box's crop into them would turn the mosaic
+    // into a rectangle. A one-pixel-per-block mask clips the crop to the
+    // painted cells.
+    let painted: BTreeSet<Block> = blocks.iter().copied().collect();
+    let mask = mosaic_mask(&painted, min_col, min_row, cols, rows)?;
+    let full = CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(cols as f64, rows as f64),
+    );
+    CGContext::save_g_state(Some(&ctx));
+    CGContext::clip_to_mask(Some(&ctx), full, Some(&mask));
     CGContext::draw_image(Some(&ctx), dest, Some(&cropped));
+    CGContext::restore_g_state(Some(&ctx));
     let image = CGBitmapContextCreateImage(Some(&ctx))?;
     Some(MosaicImage {
         image,
@@ -277,6 +293,74 @@ pub fn mosaic_image_from_blocks(
             rows as f64 * block_pts,
         ),
     })
+}
+
+/// A one-pixel-per-block coverage mask: white where the brush painted,
+/// black elsewhere. Block row 0 is the top row of the mask image; runs of
+/// painted cells become one fill each.
+fn mosaic_mask(
+    blocks: &BTreeSet<Block>,
+    min_col: i32,
+    min_row: i32,
+    cols: u32,
+    rows: u32,
+) -> Option<CFRetained<CGImage>> {
+    let gray = CGColorSpace::new_device_gray()?;
+    // SAFETY: our own `cols × rows` 8-bit gray bitmap.
+    let ctx = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            cols.max(1) as usize,
+            rows.max(1) as usize,
+            8,
+            cols.max(1) as usize,
+            Some(&gray),
+            objc2_core_graphics::CGImageAlphaInfo::None.0,
+        )
+    }?;
+    let full = CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(cols as f64, rows as f64),
+    );
+    CGContext::set_gray_fill_color(Some(&ctx), 0.0, 1.0);
+    CGContext::fill_rect(Some(&ctx), full);
+    CGContext::set_gray_fill_color(Some(&ctx), 1.0, 1.0);
+    for row_offset in 0..rows {
+        let row = min_row + row_offset as i32;
+        let y = (rows - 1 - row_offset) as f64;
+        let mut run_start: Option<u32> = None;
+        for col_offset in 0..=cols {
+            let painted = col_offset < cols
+                && blocks.contains(&Block {
+                    col: min_col + col_offset as i32,
+                    row,
+                });
+            match (painted, run_start) {
+                (true, None) => run_start = Some(col_offset),
+                (false, Some(start)) => {
+                    CGContext::fill_rect(
+                        Some(&ctx),
+                        CGRect::new(
+                            CGPoint::new(start as f64, y),
+                            CGSize::new((col_offset - start) as f64, 1.0),
+                        ),
+                    );
+                    run_start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(start) = run_start {
+            CGContext::fill_rect(
+                Some(&ctx),
+                CGRect::new(
+                    CGPoint::new(start as f64, y),
+                    CGSize::new((cols - start) as f64, 1.0),
+                ),
+            );
+        }
+    }
+    CGBitmapContextCreateImage(Some(&ctx))
 }
 
 /// Where a text shape's bitmap goes in an exported bitmap (pixels, y-up).
@@ -372,7 +456,7 @@ pub fn layer_path(shape: &Shape, transform: &ViewTransform) -> Option<CFRetained
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annotations::{PRESETS, Style, Weight};
+    use crate::annotations::{PRESETS, Style, Weight, mosaic_blocks_into};
 
     fn style() -> Style {
         Style {
@@ -571,6 +655,232 @@ mod tests {
         // A stroke entirely outside the frozen frame has nothing to sample.
         let outside = mosaic_image(&[Point::new(-400.0, -400.0)], 16.0, &source, 2.0);
         assert!(outside.is_none());
+    }
+
+    #[test]
+    fn mosaic_paints_only_the_blocks_the_brush_touched() {
+        // A diagonal stroke over a 5 × 5 block grid: its bounding box has
+        // two empty corners, which must stay transparent instead of showing
+        // the frozen frame in a rectangle around the stroke.
+        let frame = context(200, 200);
+        let red = objc2_core_graphics::CGColor::new_generic_rgb(1.0, 0.0, 0.0, 1.0);
+        CGContext::set_fill_color_with_color(Some(&frame), Some(&red));
+        CGContext::fill_rect(
+            Some(&frame),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(200.0, 200.0)),
+        );
+        let frozen = CGBitmapContextCreateImage(Some(&frame)).expect("frozen image");
+        let screen = Screen {
+            id: 1,
+            frame: Rect::new(0.0, 0.0, 100.0, 100.0),
+            scale: 2.0,
+        };
+        let selection = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let source = Source {
+            image: &frozen,
+            screen: &screen,
+            selection,
+        };
+        let brush = 20.0;
+        let blocks = mosaic_blocks(
+            &[Point::new(8.0, 8.0), Point::new(90.0, 90.0)],
+            brush,
+            (selection.w, selection.h),
+        );
+        let min_col = blocks.iter().map(|b| b.col).min().unwrap();
+        let max_col = blocks.iter().map(|b| b.col).max().unwrap();
+        let min_row = blocks.iter().map(|b| b.row).min().unwrap();
+        let max_row = blocks.iter().map(|b| b.row).max().unwrap();
+        let mosaic = mosaic_image_from_blocks(&blocks, brush, &source, 2.0).expect("mosaic image");
+        let ctx = context(mosaic.cols, mosaic.rows);
+        CGContext::draw_image(
+            Some(&ctx),
+            CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(mosaic.cols as f64, mosaic.rows as f64),
+            ),
+            Some(&mosaic.image),
+        );
+        let cell = |col: i32, row: i32| {
+            pixel(
+                &ctx,
+                (col - min_col) as usize,
+                (mosaic.rows as i32 - 1 - (row - min_row)) as usize,
+            )
+        };
+        // The stroke's own blocks are painted…
+        assert_eq!(cell(min_col, min_row).3, 255, "the first block is painted");
+        assert_eq!(cell(max_col, max_row).3, 255, "the last block is painted");
+        // …while a corner in the bounding box that the brush never entered
+        // is fully transparent.
+        let corner = cell(max_col, min_row);
+        assert_eq!(
+            corner.3, 0,
+            "an untouched corner shows the frame: {corner:?}"
+        );
+        assert_eq!(cell(min_col, max_row).3, 0, "the other corner is empty too");
+    }
+
+    #[test]
+    fn mosaic_mask_keeps_block_rows_upright() {
+        // Two painted cells far apart vertically, with a horizontal colour
+        // split in the frozen frame: the top cell must show the top half
+        // (red) and the bottom cell the bottom half (blue). A vertically
+        // flipped mask would swap them.
+        let frame = context(200, 200);
+        let red = objc2_core_graphics::CGColor::new_generic_rgb(1.0, 0.0, 0.0, 1.0);
+        let blue = objc2_core_graphics::CGColor::new_generic_rgb(0.0, 0.0, 1.0, 1.0);
+        CGContext::set_fill_color_with_color(Some(&frame), Some(&red));
+        CGContext::fill_rect(
+            Some(&frame),
+            CGRect::new(CGPoint::new(0.0, 100.0), CGSize::new(200.0, 100.0)),
+        );
+        CGContext::set_fill_color_with_color(Some(&frame), Some(&blue));
+        CGContext::fill_rect(
+            Some(&frame),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(200.0, 100.0)),
+        );
+        let frozen = CGBitmapContextCreateImage(Some(&frame)).expect("frozen image");
+        let screen = Screen {
+            id: 1,
+            frame: Rect::new(0.0, 0.0, 100.0, 100.0),
+            scale: 2.0,
+        };
+        let selection = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let source = Source {
+            image: &frozen,
+            screen: &screen,
+            selection,
+        };
+        let brush = 10.0;
+        let blocks = [Block { col: 0, row: 0 }, Block { col: 1, row: 8 }];
+        let mosaic = mosaic_image_from_blocks(&blocks, brush, &source, 2.0).expect("mosaic image");
+        assert_eq!((mosaic.cols, mosaic.rows), (2, 9));
+        let ctx = context(mosaic.cols, mosaic.rows);
+        CGContext::draw_image(
+            Some(&ctx),
+            CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(mosaic.cols as f64, mosaic.rows as f64),
+            ),
+            Some(&mosaic.image),
+        );
+        // `pixel` takes y-up coordinates; the top block row has y = rows-1.
+        let top = pixel(&ctx, 0, mosaic.rows as usize - 1);
+        assert!(
+            top.0 > 200 && top.2 < 60 && top.3 == 255,
+            "the top block must sample the top half: {top:?}"
+        );
+        let bottom = pixel(&ctx, 1, 0);
+        assert!(
+            bottom.2 > 200 && bottom.0 < 60 && bottom.3 == 255,
+            "the bottom block must sample the bottom half: {bottom:?}"
+        );
+        assert_eq!(pixel(&ctx, 1, mosaic.rows as usize - 1).3, 0);
+        assert_eq!(pixel(&ctx, 0, 0).3, 0);
+    }
+
+    #[test]
+    fn growing_a_mosaic_stroke_keeps_painted_cell_colours() {
+        // The live preview regenerates its block bitmap whenever the stroke
+        // enters a new block; each painted block's colour must not move as
+        // the bounding box grows (no interpolation drift between frames).
+        let frame = context(200, 200);
+        let colors = [
+            objc2_core_graphics::CGColor::new_generic_rgb(1.0, 0.0, 0.0, 1.0),
+            objc2_core_graphics::CGColor::new_generic_rgb(0.0, 0.8, 0.0, 1.0),
+            objc2_core_graphics::CGColor::new_generic_rgb(0.0, 0.0, 0.9, 1.0),
+            objc2_core_graphics::CGColor::new_generic_rgb(0.9, 0.9, 0.9, 1.0),
+        ];
+        for (index, color) in colors.iter().enumerate() {
+            CGContext::set_fill_color_with_color(Some(&frame), Some(color));
+            let (col, row) = (index % 2, index / 2);
+            CGContext::fill_rect(
+                Some(&frame),
+                CGRect::new(
+                    CGPoint::new(col as f64 * 100.0, (1 - row) as f64 * 100.0),
+                    CGSize::new(100.0, 100.0),
+                ),
+            );
+        }
+        let frozen = CGBitmapContextCreateImage(Some(&frame)).expect("frozen image");
+        let screen = Screen {
+            id: 1,
+            frame: Rect::new(0.0, 0.0, 100.0, 100.0),
+            scale: 2.0,
+        };
+        let selection = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let source = Source {
+            image: &frozen,
+            screen: &screen,
+            selection,
+        };
+        let brush = 12.0;
+        let mut points = Vec::new();
+        let mut blocks = BTreeSet::new();
+        let mut cached = 0usize;
+        let mut first_seen: std::collections::HashMap<Block, (u8, u8, u8, u8)> =
+            std::collections::HashMap::new();
+        // Three moves inside the first block, then a move into a new block
+        // (which samples the segment in between), then same-block moves
+        // again, then two more blocks along the diagonal.
+        for point in [
+            Point::new(6.0, 6.0),
+            Point::new(7.0, 7.0),
+            Point::new(8.0, 8.0),
+            Point::new(30.0, 30.0),
+            Point::new(31.0, 31.0),
+            Point::new(55.0, 58.0),
+            Point::new(80.0, 80.0),
+            Point::new(81.0, 81.0),
+        ] {
+            points.push(point);
+            let start = cached.saturating_sub(1);
+            let before = blocks.len();
+            mosaic_blocks_into(
+                &mut blocks,
+                &points[start..],
+                brush,
+                (selection.w, selection.h),
+            );
+            let grew = blocks.len() > before;
+            cached = points.len();
+            if !grew {
+                // Nothing entered: the live layer keeps its current bitmap.
+                continue;
+            }
+            let list: Vec<Block> = blocks.iter().copied().collect();
+            let mosaic =
+                mosaic_image_from_blocks(&list, brush, &source, 2.0).expect("mosaic image");
+            let min_col = list.iter().map(|b| b.col).min().unwrap();
+            let min_row = list.iter().map(|b| b.row).min().unwrap();
+            let ctx = context(mosaic.cols, mosaic.rows);
+            CGContext::draw_image(
+                Some(&ctx),
+                CGRect::new(
+                    CGPoint::new(0.0, 0.0),
+                    CGSize::new(mosaic.cols as f64, mosaic.rows as f64),
+                ),
+                Some(&mosaic.image),
+            );
+            for block in &list {
+                let colour = pixel(
+                    &ctx,
+                    (block.col - min_col) as usize,
+                    (mosaic.rows as i32 - 1 - (block.row - min_row)) as usize,
+                );
+                match first_seen.get(block) {
+                    Some(first) => assert_eq!(
+                        first, &colour,
+                        "block {block:?} changed colour while the stroke grew"
+                    ),
+                    None => {
+                        first_seen.insert(*block, colour);
+                    }
+                }
+            }
+        }
+        assert!(first_seen.len() > 3, "the stroke entered several blocks");
     }
 
     #[test]

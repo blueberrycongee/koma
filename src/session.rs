@@ -76,6 +76,14 @@ thread_local! {
     /// runs on a thread of its own; every touch of AppKit or of this Rc
     /// goes through [`dispatch`].
     static CURRENT: RefCell<Option<Rc<Session>>> = const { RefCell::new(None) };
+    /// `--save-selftest`'s verdict; the capture helper turns it into the
+    /// process' exit code after NSH's runloop returns.
+    static SAVE_PROBE_PASSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the save selftest saw the panel above every hidden koma window.
+pub fn save_probe_passed() -> bool {
+    SAVE_PROBE_PASSED.with(std::cell::Cell::get)
 }
 
 /// What the engine thread asks the main thread to do.
@@ -108,6 +116,8 @@ pub enum MainAction {
     RaisePopups,
     /// Drive the performance probe once the overlay is interactive.
     PerfProbe,
+    /// `--save-selftest`: inspect the live save panel, then cancel it.
+    SaveProbe,
 }
 
 /// Installs the session on the main thread (before NSH starts).
@@ -138,8 +148,15 @@ fn run_main(action: MainAction) {
             }
         }
         MainAction::Deadline => {
-            log::warn!("capture: selftest deadline; quitting");
-            crate::ui::push(crate::ui::UiCommand::Quit);
+            // A user choosing a path is not a walk-away. The modeless panel
+            // keeps `saving` set until it closes, so the 60 s safety net can
+            // never kill the helper under the user's hands.
+            if session.state.borrow().saving {
+                log::info!("capture: deadline skipped while the save panel is open");
+            } else {
+                log::warn!("capture: selftest deadline; quitting");
+                crate::ui::push(crate::ui::UiCommand::Quit);
+            }
         }
         MainAction::Copy => {
             if let Err(e) = session.copy_now() {
@@ -181,9 +198,41 @@ fn run_main(action: MainAction) {
                 log::error!("pin: {e}");
             }
         }
-        MainAction::RaisePopups => raise_popups(),
+        MainAction::RaisePopups => {
+            // Raising the toolbar/style windows would put them back over a
+            // save panel that just ordered them out.
+            if !session.state.borrow().saving {
+                raise_popups();
+            }
+        }
         MainAction::PerfProbe => session.perf_probe(),
+        MainAction::SaveProbe => session.save_probe(),
     }
+}
+
+/// Takes every koma window off screen right now, on the calling (main)
+/// thread: `orderOut` is synchronous, so the frozen overlay cannot cover
+/// the save panel for even one frame. Mouse events are disabled too, so a
+/// window the engine has not closed yet cannot swallow a click meant for
+/// the panel.
+fn hide_windows_now() {
+    use nsh_platform_macos::objc2::MainThreadMarker;
+    use nsh_platform_macos::objc2_app_kit::NSApplication;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let windows = app.windows();
+    let mut hidden = 0;
+    for window in windows.iter() {
+        if !window.isVisible() {
+            continue;
+        }
+        window.orderOut(None);
+        window.setIgnoresMouseEvents(true);
+        hidden += 1;
+    }
+    log::info!("capture: ordered out {hidden} koma window(s) before the save panel");
 }
 
 /// NSH opens the toolbar and the style bar as popups at the overlay's window
@@ -320,6 +369,9 @@ pub struct Session {
     /// `--perf-probe`: measure the interactive hot path and print per-frame
     /// median/P99 timings before quitting.
     pub perf_probe: bool,
+    /// `--save-selftest`: select, save, assert the panel/floating windows,
+    /// cancel it and exit — the no-soft-freeze regression harness.
+    pub save_probe: bool,
     /// The user's preferences, read once when the helper starts: default
     /// annotation colour/weight, magnifier visibility, output paths and
     /// format, and the scroll helper's defaults.
@@ -352,6 +404,7 @@ impl Session {
         demo: bool,
         preview: bool,
         perf_probe: bool,
+        save_probe: bool,
         config: Config,
     ) -> Rc<Session> {
         let style = initial_style(&config);
@@ -397,6 +450,7 @@ impl Session {
             demo,
             preview,
             perf_probe,
+            save_probe,
             config,
             own_pid: std::process::id() as i32,
         })
@@ -647,6 +701,16 @@ impl Session {
             screen.scale
         );
         self.open_display(&screen);
+        if self.save_probe {
+            // The no-soft-freeze gate: select, press save, let the panel
+            // appear, then inspect and cancel it. The deadline stays as a
+            // last resort but cannot fire while the panel is up.
+            after(250, MainAction::AutoSelect);
+            after(900, MainAction::Save);
+            after(1600, MainAction::SaveProbe);
+            after(20_000, MainAction::Deadline);
+            return;
+        }
         if self.perf_probe {
             after(400, MainAction::PerfProbe);
             after(20_000, MainAction::Deadline);
@@ -1923,20 +1987,71 @@ impl Session {
     pub fn save_now(self: &Rc<Self>) -> Result<(), String> {
         let image = self.composed()?;
         let (w, h) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
-        // The overlay would cover the save panel; the action is terminal,
-        // so hide it first.
-        crate::ui::push(crate::ui::UiCommand::CloseOverlays);
-        self.hide_toolbar();
         let name = output::default_name();
         self.state.borrow_mut().saving = true;
-        let saved = output::save_panel(&image, &name);
-        self.state.borrow_mut().saving = false;
-        match saved {
-            Some(path) => log::info!("capture: saved {w}x{h} px to {}; quitting", path.display()),
-            None => log::info!("capture: save cancelled"),
-        }
-        crate::ui::push(crate::ui::UiCommand::Quit);
+        // The save panel is presented on this main-thread turn. NSH closes
+        // its windows on the engine thread, too late for an
+        // `NSStatusWindowLevel` overlay: it would sit over the panel and
+        // freeze the screen until the panel closed. Order every koma window
+        // out synchronously first, then tell NSH to drop its handles.
+        hide_windows_now();
+        crate::ui::push(crate::ui::UiCommand::CloseOverlays);
+        self.hide_toolbar();
+        let session = self.clone();
+        output::save_panel_async(image, &name, move |saved| {
+            session.state.borrow_mut().saving = false;
+            match saved {
+                Some(path) => {
+                    log::info!("capture: saved {w}x{h} px to {}; quitting", path.display())
+                }
+                None => log::info!("capture: save cancelled"),
+            }
+            crate::ui::push(crate::ui::UiCommand::Quit);
+        });
         Ok(())
+    }
+
+    /// `--save-selftest`: assert what the user must see (every koma window
+    /// gone, the panel on screen above the status level), then cancel the
+    /// panel through its own button so the normal completion path exits.
+    pub fn save_probe(self: &Rc<Self>) {
+        use nsh_platform_macos::objc2::MainThreadMarker;
+        use nsh_platform_macos::objc2_app_kit::{NSApplication, NSStatusWindowLevel};
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let windows = app.windows();
+        let mut visible_koma = 0;
+        for window in windows.iter() {
+            let title = window.title().to_string();
+            if title == "koma" && window.isVisible() {
+                visible_koma += 1;
+                log::warn!(
+                    "capture: save selftest: koma window still visible at level {} {:?}",
+                    window.level(),
+                    window.frame()
+                );
+            }
+        }
+        let panel = output::save_panel_state();
+        let panel_visible = panel.is_some_and(|(visible, _)| visible);
+        let panel_level = panel.map(|(_, level)| level).unwrap_or(0);
+        let pass = visible_koma == 0
+            && panel_visible
+            && panel_level > NSStatusWindowLevel
+            && self.state.borrow().saving;
+        log::info!(
+            "capture: save selftest: {} koma window(s) visible, panel visible {} at level {panel_level}; {}",
+            visible_koma,
+            panel_visible,
+            if pass { "PASS" } else { "FAIL" }
+        );
+        SAVE_PROBE_PASSED.with(|cell| cell.set(pass));
+        if !output::cancel_save_panel() {
+            log::warn!("capture: save selftest: no panel to cancel; quitting");
+            crate::ui::push(crate::ui::UiCommand::Quit);
+        }
     }
 
     pub fn temp_now(self: &Rc<Self>) -> Result<(), String> {

@@ -387,6 +387,7 @@ fn content() -> impl IntoElement {
     let path_label = text(move || fold_home(&save_dir.get()))
         .w(px(196.0))
         .truncate()
+        .text_right()
         .text_size(px(12.5))
         .text_color(rgba(SECONDARY));
     let browse = {
@@ -417,6 +418,7 @@ fn content() -> impl IntoElement {
     let path_control = view()
         .flex_row()
         .items_center()
+        .justify_end()
         .gap(px(8.0))
         .child(path_label)
         .child(secondary_button("更改…", browse))
@@ -600,13 +602,14 @@ fn row(label: &'static str, control: AnyElement) -> AnyElement {
         .into_element()
 }
 
-/// The hairline between two rows, inset from the card's sides.
+/// The hairline between two rows, inset from the card's sides. The padding
+/// is on an outer full-width wrapper: a `w_full()` child with margins would
+/// keep its 100 % width *after* the margin and poke 14 pt past the card.
 fn rule() -> AnyElement {
     view()
-        .h(px(1.0))
-        .mx(px(14.0))
         .w_full()
-        .bg(rgba(RULE))
+        .px(px(14.0))
+        .child(view().w_full().h(px(1.0)).bg(rgba(RULE)))
         .into_element()
 }
 
@@ -691,12 +694,15 @@ fn segmented(
     control.into_element()
 }
 
-/// A secondary, quiet button (`更改…`).
+/// A secondary, quiet button (`更改…`). A row, not the default column: the
+/// label has to be centred on both axes, and a column leaves it at the top.
 fn secondary_button(label: &'static str, action: impl Fn() + 'static) -> AnyElement {
     button()
+        .flex_row()
         .h(px(26.0))
         .px(px(10.0))
         .items_center()
+        .justify_center()
         .rounded(px(6.0))
         .bg(rgba(CONTROL_BG))
         .active(|style| style.bg(rgba(0x0000001A)))

@@ -18,7 +18,7 @@
 //! still sees the pointer. Nothing here runs on the engine thread; the
 //! component is made and updated on the main thread like every native view.
 
-use std::rc::Rc;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use block2::RcBlock;
 use nsh_core::{JsonValue, element::IntoElement, prelude::*};
@@ -33,6 +33,9 @@ use nsh_platform_macos::{
     },
     objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString},
 };
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+};
 
 /// The component's registered name.
 pub const COMPONENT: &str = "koma-sf-icon";
@@ -46,15 +49,113 @@ const CANVAS: f64 = 30.0;
 const SYMBOL_SIZE: f64 = 14.5;
 
 /// The optical nudge a symbol takes inside the shared frame, in points,
-/// positive = up. SF Symbols share a 10 pt alignment box, but a glyph whose
-/// ink is weighted low (the tray under `square.and.arrow.down`'s arrow)
-/// reads half a point low even when that box is centred; `--preview` at 2×
-/// measured each icon's ink centre, and only this one needed the nudge.
-fn optical_offset(symbol: &str) -> f64 {
-    match symbol {
-        "square.and.arrow.down" => 0.5,
-        _ => 0.0,
+/// positive = up. SF Symbols share a 10 pt alignment box, but the ink inside
+/// it is not symmetric: the tray under `square.and.arrow.down`'s arrow
+/// weights the glyph low, `xmark` sits half a pixel under the centre, and
+/// centring the *alignment box* (`symbol.size()`) therefore leaves every
+/// icon on its own line. Instead of guessing per name, the offset is read
+/// from the symbol's own ink: the image is rasterized, its alpha bbox is
+/// measured, and the glyph is shifted so that bbox' centre lands exactly on
+/// the canvas centre. Every toolbar button then shares one true centre line
+/// (verified by `--preview` at 2×: all 15 icons within half a pixel).
+fn ink_offset(name: &str, weight: Weight, symbol: &NSImage) -> f64 {
+    thread_local! {
+        static OFFSETS: RefCell<HashMap<String, f64>> = RefCell::new(HashMap::new());
     }
+    let key = format!("{name}/{}", weight.name());
+    if let Some(offset) = OFFSETS.with(|offsets| offsets.borrow().get(&key).copied()) {
+        return offset;
+    }
+    let offset = measure_ink_offset(symbol);
+    OFFSETS.with(|offsets| {
+        offsets.borrow_mut().insert(key, offset);
+    });
+    offset
+}
+
+/// The offset that puts `symbol`'s ink bbox centre on its canvas centre.
+///
+/// The image is drawn once into a square RGBA bitmap (the vertical axis is
+/// what matters; the stretch is harmless because both mappings are linear),
+/// then the first and last rows with non-transparent pixels give the ink
+/// centre as a fraction of the image height. If the ink centre is `f` down
+/// the image, `(f - 0.5) * height` points of upward shift centre it.
+fn measure_ink_offset(symbol: &NSImage) -> f64 {
+    const RASTER: usize = 192;
+    let size = symbol.size();
+    if size.height <= 0.0 {
+        return 0.0;
+    }
+    let mut proposed = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(RASTER as f64, RASTER as f64),
+    );
+    // SAFETY: `proposed` is a valid rect and the image is a live symbol;
+    // AppKit rasterizes it into a CGImage we own.
+    let Some(image) =
+        (unsafe { symbol.CGImageForProposedRect_context_hints(&mut proposed, None, None) })
+    else {
+        return 0.0;
+    };
+    let width = CGImage::width(Some(&image));
+    let height = CGImage::height(Some(&image));
+    if width == 0 || height == 0 {
+        return 0.0;
+    }
+    let Some(space) = CGColorSpace::new_device_rgb() else {
+        return 0.0;
+    };
+    let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+    // SAFETY: our own RGBA bitmap of exactly `width × height` pixels.
+    let Some(ctx) = (unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width,
+            height,
+            8,
+            width * 4,
+            Some(&space),
+            info,
+        )
+    }) else {
+        return 0.0;
+    };
+    CGContext::draw_image(
+        Some(&ctx),
+        objc2_core_foundation::CGRect::new(
+            objc2_core_foundation::CGPoint::new(0.0, 0.0),
+            objc2_core_foundation::CGSize::new(width as f64, height as f64),
+        ),
+        Some(&image),
+    );
+    // SAFETY: the context allocated its own buffer with the size above; row
+    // 0 is the top of the image.
+    let data = objc2_core_graphics::CGBitmapContextGetData(Some(&ctx)) as *const u8;
+    let stride = objc2_core_graphics::CGBitmapContextGetBytesPerRow(Some(&ctx)) as usize;
+    if data.is_null() {
+        return 0.0;
+    }
+    let (mut top, mut bottom) = (height, 0usize);
+    for row in 0..height {
+        let mut ink = false;
+        for col in 0..width {
+            // Alpha byte of the premultiplied RGBA pixel.
+            let alpha = unsafe { *data.add(row * stride + col * 4 + 3) };
+            if alpha > 8 {
+                ink = true;
+                break;
+            }
+        }
+        if ink {
+            top = top.min(row);
+            bottom = bottom.max(row);
+        }
+    }
+    if bottom < top {
+        return 0.0;
+    }
+    let centre = (top as f64 + bottom as f64 + 1.0) / 2.0 / height as f64;
+    (centre - 0.5) * size.height
 }
 
 /// An SF Symbol's weight, as AppKit names cuts of the system font.
@@ -176,6 +277,7 @@ impl SymbolIcon {
             NSImageSymbolScale::Medium,
         );
         let mut symbol = None;
+        let mut resolved = "";
         for name in self.symbol.split('|') {
             let name = name.trim();
             if name.is_empty() {
@@ -187,6 +289,7 @@ impl SymbolIcon {
             ) {
                 symbol = found.imageWithSymbolConfiguration(&config);
                 if symbol.is_some() {
+                    resolved = name;
                     break;
                 }
             }
@@ -196,11 +299,11 @@ impl SymbolIcon {
             self.view.setImage(None);
             return;
         };
-        // One canvas for every icon: the symbol is drawn at the same
-        // 30 pt frame centre, so no two buttons can disagree by a pixel.
+        // One canvas for every icon: each symbol is shifted by its own
+        // measured ink offset, so all of them share the canvas' centre line.
         // The drawing handler keeps the vector, so it rasterizes at the
         // display's scale (Retina sharp).
-        let dy = optical_offset(self.symbol.split('|').next().unwrap_or_default().trim());
+        let dy = ink_offset(resolved, self.weight, &symbol);
         let block = RcBlock::new(move |rect: NSRect| -> Bool {
             let size = symbol.size();
             let origin = NSPoint::new(
