@@ -1,19 +1,22 @@
 # koma 架构（V1）与内存基线
 
-> 状态：**M0、M1、M2 完成**（M1 见 §8，M2 见 §9）。本文档是 V1 的实现依据，
-> 不是愿景稿；所有结论都来自本机 NSH 0.8.0 源码、可运行的 M0/M1/M2 和实测数据。
+> 状态：**M0–M4 完成并合入 `main`**（M1 见 §8，M2 见 §9，M3 双二进制见
+> [`memory-profile.md`](memory-profile.md)，M4 合体见 §10）。本文档是 V1 的
+> 实现依据，不是愿景稿；所有结论都来自本机 NSH 0.8.0 源码、可运行的
+> M0–M4 和实测数据。
 >
 > 环境：macOS 27.0.1 (26A434) / arm64；rustc 1.100.1；cargo 1.102.0；
 > `nsh 0.8.0 (96acc34 nightly 2026-12-02)`；NSH 源码
 > `/Users/blueberrycongee/blueberrycongee/nsh`；koma 通过
 > `../nsh/crates/...` 的 Cargo path 依赖构建。
 >
-> **M3 备注（双二进制）**：本分支把常驻进程拆成 `koma` launcher 与
-> `koma-helper`。launcher 二进制 0.34 MiB、裸目录 footprint 10.94–11.02 MiB、
-> bundle 内 11.74–11.88 MiB；30 ms 启动目标被实测否决（AppKit 地板
-> ~69–75 ms）。下面 M0/M1/M2 的“一个二进制”描述和数字保留为历史基线，
-> M3 的 `footprint`/`vmmap` 解剖、profile 实验与 TCC 证据见
-> [`memory-profile.md`](memory-profile.md)。
+> **M4 备注（合体后最新）**：常驻进程是 `koma` launcher（strip 后
+> 0.37 MiB，裸目录 footprint 10.81–10.92 MiB），按需进程是
+> `koma-helper`（5.44 MiB，含 NSH/SCK/Vision/ImageIO）。launcher 只编译
+> 纯 `std` 的 `config.rs`，绝不链接 NSH/SCK/Vision；30 ms 启动目标被实测
+> 否决（AppKit 地板 ~69–75 ms）。下面 M0/M1/M2 的“一个二进制”描述和数字
+> 保留为历史基线，M4 的跨模块闭环与最新门禁见 §10，`footprint`/`vmmap`
+> 解剖、profile 实验与 TCC 证据见 [`memory-profile.md`](memory-profile.md)。
 
 ## 0. 结论（TL;DR）
 
@@ -38,11 +41,15 @@
      （agent 里直接 objc2）。
    - NSH：helper 里的窗口生命周期（Panel/Popup/Overlay 属性）、工具栏、
      设置、OCR 结果面板、Pin 的右键菜单与 UI 组件。
-4. **M2 实测（release，`scripts/measure-memory.sh`，六次连续 PASS）：** agent
-   空闲 **11.3–11.5 MiB**；带完整标注的 capture helper 峰值 **27–43 MiB**；
-   单张 1980×982 px 的 Pin 常驻 **19.9–20.0 MiB**（78–87 ms 出现）；
-   Vision 热调用 **330–390 ms**，OCR helper 峰值 107–130 MiB（短命进程，退出
-   即归还）；agent 在所有 helper 之后仍回落到 11.2–11.4 MiB。
+4. **M4 实测（release，`scripts/measure-memory.sh` 一次全绿）：** agent
+   空闲 **10.81–11.00 MiB**（硬门槛 12 MiB）；带完整标注的 capture helper
+   峰值 **27.00–27.66 MiB**，覆盖层中位 **171–185 ms**；单张 1980×982 px 的
+   Pin 常驻 **19.86–21.16 MiB**（65–70 ms 出现）；Vision 热调用
+   **270–333 ms**，OCR helper 峰值 116–130 MiB；滚动长截图 selftest 峰值
+   **4.81–4.83 MiB**；设置面板峰值 31.08–31.22 MiB；所有 helper 退出后
+   agent 回落到 **10.81–10.91 MiB**。双二进制体积：
+   launcher **0.37 MiB**、helper **5.44 MiB**、`Koma.app` **6.4 MiB**、
+   `.dmg` **4.0 MB**。
 5. **M0 实测（release，`scripts/measure-memory.sh`）：**
 
    | 角色/状态 | physical footprint | RSS | 说明 |
@@ -942,18 +949,19 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape> }  // undo/redo
 - `session`: 拖拽草稿几何（矩形/椭圆/箭头/画笔/马赛克、越界裁剪）、
   「单击不算图形」、样式条贴靠与翻位、预设色索引往返。
 
-### 9.9 已知限制与 M3 接口
+### 9.9 已知限制与后续接口
 
 - 文字标注是「一次性」的：确认后不能双击再编辑（与微信一致，靠撤销重做）。
 - 跨屏选区里的马赛克只采样选区中心所在的那块屏（导出倍率也取该屏），
   与工具栏/文字一致；多屏异倍率下的马赛克边缘可能有半像素差异。
 - OCR 面板与选图不在同一个进程：面板期间不能再改选区（这是低内存的代价，
   也是设计意图）。
-- Vision 首次模型编译的 13–24 s 会落在第一张截图的 OCR 上；M3 可以在
+- Vision 首次模型编译的 13–25 s 会落在第一张截图的 OCR 上；后续可以在
   agent 空闲时做一次「预热」helper（不创建窗口、不驻留缓冲）来把它挪到
   后台。
-- Pin 暂无「贴图内再标注」「贴图组管理」「贴图位置持久化」；都留给 M3。
-- 滚动长截图、设置窗口、签名/公证、首次启动引导按 §3.8/§3.10 留到 M3。
+- Pin 暂无「贴图内再标注」「贴图组管理」「贴图位置持久化」。
+- M4 已完成滚动长截图（§10.3）、设置窗口（§10.2）、双二进制打包与
+  DMG/CI；签名/公证、首次启动引导仍是后续项。
 
 ### 9.10 决策记录（M2 增补）
 
@@ -966,3 +974,111 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape> }  // undo/redo
 | D14 | 工具栏/样式条提到 `NSStatusWindowLevel + 2` | 点击 overlay 会把同层窗口压到下面，按钮必须更高一层 |
 | D15 | Pin 用 `Titled + FullSizeContentView + 隐藏标题栏` | 无边框窗口无法成为 key，快捷键会失效；隐藏标题栏后观感不变 |
 | D16 | PNG 解码用 `kCGImageSourceShouldCacheImmediately`，先解码后删文件 | ImageIO 惰性解码；删除文件会让 CGImage 画不出像素 |
+
+## 10. M4：五线合体、跨模块闭环与最终门禁（本轮）
+
+五条独立战线在 `main` 上按 A → E → B → C → D 合入，冲突只在
+`src/agent.rs`、`src/lib.rs`、`README.md` 和 `scripts/bundle-app.sh`。合体
+原则是：**重依赖只进 helper，launcher 只保留 AppKit + Carbon + 纯 std 的
+config。**
+
+### 10.1 双二进制与依赖边界
+
+| 产物 | 大小（打包 strip 后） | 链接 |
+|---|---:|---|
+| `Koma.app/Contents/MacOS/koma` | **0.37 MiB** | AppKit / Foundation / Carbon / QuartzCore / CoreGraphics |
+| `Koma.app/Contents/MacOS/koma-helper` | **5.44 MiB** | 上述 + NSH + ScreenCaptureKit + Vision + ImageIO + CoreText |
+| `Koma.app` | **6.4 MiB** | 图标、菜单栏模板 `@1x/@2x`、完整 plist、LICENSE |
+| `Koma-0.1.0-arm64.dmg` | **4.0 MB** | UDZO + `/Applications` 链接 + SHA256 |
+
+- `src/main.rs` 用 `#[path = "agent.rs"]` 和 `#[path = "config.rs"]` 编译
+  launcher；`agent.rs` 直接 `use objc2_*`（不经 NSH），`config.rs` 是纯
+  `std`。NSH / SCK / Vision / CoreText / ImageIO 全部只在 `src/lib.rs`
+  的 helper 里出现。
+- launcher 把 `--capture`、`--pin`、`--ocr`、`--scroll`、`--settings`、
+  `--tcc-probe`、`--perf-probe` 转发给同目录 `koma-helper`，角色本身由
+  helper 解释；命令行兼容性不依赖重复实现。
+- `Cargo.toml` 保留 E 线的 `default-features = false` 裁剪，并按 A/B/C 实际
+  用到的符号补最小 feature（`objc2-screen-capture-kit/libc`、
+  `objc2-app-kit/alloc` 等），`Cargo.lock` 只有一个版本。
+
+### 10.2 配置 → 截图体验
+
+`koma-helper --settings` 与 launcher 共用 `src/config.rs`：
+
+| 配置 | 生效位置 |
+|---|---|
+| `hotkey` | launcher 的 Carbon 注册；改键后 2 s 内 `UnregisterEventHotKey` + 重注册 |
+| `save_dir` / `file_prefix` | `output::save_panel` 的初始目录与默认文件名 |
+| `image_format` / `jpeg_quality` | `output::write_image`（PNG 或 JPEG 压缩因子） |
+| `temp_dir` | `output::temp_dir`（`⌘⇧C`、贴图交接、滚动临时路径共用） |
+| `default_color` / `default_weight` | 新 `Session` 的初始 `Style` |
+| `show_magnifier` | `mouse_moved` / `mouse_dragged` 是否点亮放大镜 |
+| `launch_at_login` | `launch_agent` 写/删用户级 `LaunchAgent` |
+
+设置面板每次修改都立即写盘并 bump `reload` 标记；launcher 的 2 s tick 读取
+几个字节的标记，重新注册热键并更新菜单标题/状态栏 tooltip，不重启进程。
+
+### 10.3 滚动长截图 → 工具栏闭环
+
+- 选区确认后，工具栏出现紧凑的 **「长图 L」** 按钮；`L` 与点击走同一个
+  `MainAction::Scroll`。
+- `scroll_now()` 读取选区的全局矩形 `(x, y, w, h)`，spawn 同目录
+  `koma-helper --scroll --x … --y … --w … --h …`，随后立刻
+  `CloseOverlays + Quit`。冻结帧、覆盖层、NSH 引擎在滚动 helper 抓第一帧
+  之前就已释放。
+- 滚动 helper 只抓该区域（默认 180 ms），用灰度重叠带 + 磁盘 spool 拼接，
+  从不保留整帧；`--scroll --selftest` 在无 TCC 情况下逐像素校验 260×812
+  的合成长页，峰值 **4.83 MiB**。
+
+### 10.4 菜单栏原生模板图标
+
+`agent.rs` 启动时先试 `NSImage::imageNamed("menubar-template")`（AppKit 会
+自动解析 `@2x`），再回退 `NSBundle.pathForResource`、bundle 内
+`../Resources/menubar-template.png`、开发态 `assets/menubar-template.png`；
+找到后 `setTemplate(true)`、18 pt，并切到 `ImageOnly`。浅色/深色菜单栏由
+系统反色，Retina 用 `@2x`。找不到资产时回退文字 `koma`。
+
+### 10.5 120 Hz 热路径与门禁
+
+`scripts/perf-probe.sh` 以 120 Hz 节拍向真实覆盖层注入 200 个事件/阶段，
+再驱动活贴图的拖拽/缩放：
+
+| 阶段 | 中位 | P99 |
+|---|---:|---:|
+| 悬停 + 放大镜 | 0.126 ms | 0.736 ms |
+| 选区拖拽 | 0.143 ms | 2.543 ms |
+| 画笔 | 0.125 ms | 0.654 ms |
+| 马赛克 | 0.114 ms | 0.590 ms |
+| 贴图拖拽 | 0.087 ms | 2.049 ms |
+| 贴图缩放 | 0.127 ms | 0.193 ms |
+
+（两次合体门禁的中位区间为 0.11–0.46 ms；上表是最终一次。）
+
+
+全部通过 `< 1.0 ms` 中位 / `< 8.3 ms` P99 门槛。
+
+### 10.6 最终门禁（全部实跑）
+
+1. `cargo fmt --check` ✅
+2. `cargo test` ✅ **134**（115 library + 19 launcher/config，含 Vision 与
+   滚动拼接；首次 Vision 先预热）
+3. `cargo build --release --bins` ✅
+4. `./scripts/perf-probe.sh` ✅ 六个阶段全 PASS
+5. `./scripts/measure-memory.sh` ✅ 常驻 10.81–11.00 MiB / capture
+   27.00–27.66 MiB / pin 19.86–21.16 MiB / OCR 116–130 MiB / scroll
+   4.81–4.83 MiB / settings 31.08–31.22 MiB，所有 helper 退出零残留
+6. `./scripts/bundle-app.sh` ✅ `codesign --verify --strict`（bundle +
+   两个 Mach-O）与 `plutil -lint`
+7. `./scripts/build-dmg.sh` ✅ 挂载校验 App/图标/Applications 链接/版本/
+   签名，SHA256 已写出
+
+### 10.7 决策记录（M4 增补）
+
+| # | 决策 | 理由 |
+|---|---|---|
+| D17 | launcher 直接依赖 `objc2-*`，不通过 `nsh_platform_macos` 转出口 | 编译期就不可能把 NSH 拉进常驻 Mach-O；二进制 0.37 MiB 是证据 |
+| D18 | `config.rs` 被两个 crate 根分别编译（launcher 与 helper） | 设置必须被 launcher 读取才能热重载；纯 std 保证零依赖 |
+| D19 | 滚动截图由 capture helper spawn 后立刻退出 | 冻结帧是最大的一块内存；滚动 helper 只需要选区，不需要整屏 |
+| D20 | 菜单栏图标先 `imageNamed` 再回退路径 | AppKit 的命名查找自动处理 `@2x` 与缓存；开发态仍能显示图标 |
+| D21 | 输出格式在写盘时按扩展名推断，缺省才用配置 | 用户在保存面板里改成 `.png` 时不会被“默认 JPEG”覆盖 |

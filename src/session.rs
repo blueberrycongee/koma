@@ -24,6 +24,7 @@ use objc2_core_graphics::CGImage;
 use crate::{
     annotations::{self, Annotations, Shape, Style, Tool, Weight},
     capture_view::CaptureViewComponent,
+    config::Config,
     geometry::{
         Handle, Hit, Point, Rect, Screen, ScreenSet, drag_rect, hit_test, resize_rect,
         toolbar_origin,
@@ -35,7 +36,7 @@ use crate::{
 };
 
 /// The toolbar's content size in points (one row of compact actions).
-pub const TOOLBAR_SIZE: (f64, f64) = (680.0, 48.0);
+pub const TOOLBAR_SIZE: (f64, f64) = (742.0, 48.0);
 /// The annotation style bar (three weights, six colours), tucked under the
 /// toolbar while a drawing tool is active.
 pub const STYLES_SIZE: (f64, f64) = (300.0, 40.0);
@@ -72,6 +73,8 @@ pub enum MainAction {
     Color(u8),
     Ocr,
     Pin,
+    /// Hand the selection to `koma-helper --scroll` and exit.
+    Scroll,
     /// Raise the toolbar/style windows above the overlay (see
     /// [`raise_popups`]): NSH opens them at the overlay's window level.
     RaisePopups,
@@ -138,6 +141,11 @@ fn run_main(action: MainAction) {
         MainAction::Ocr => {
             if let Err(e) = session.ocr_now() {
                 log::error!("ocr: {e}");
+            }
+        }
+        MainAction::Scroll => {
+            if let Err(e) = session.scroll_now() {
+                log::error!("scroll: {e}");
             }
         }
         MainAction::Pin => {
@@ -285,7 +293,24 @@ pub struct Session {
     /// `--perf-probe`: measure the interactive hot path and print per-frame
     /// median/P99 timings before quitting.
     pub perf_probe: bool,
+    /// The user's preferences, read once when the helper starts: default
+    /// annotation colour/weight, magnifier visibility, output paths and
+    /// format, and the scroll helper's defaults.
+    pub config: Config,
     pub own_pid: i32,
+}
+
+/// The annotation style a fresh capture starts with, from the user's
+/// `default_color` / `default_weight` preferences (out-of-range values fall
+/// back to the built-in defaults).
+fn initial_style(config: &Config) -> Style {
+    Style {
+        color: annotations::PRESETS
+            .get(config.default_color as usize)
+            .copied()
+            .unwrap_or(annotations::DEFAULT_COLOR),
+        weight: Weight::from_index(config.default_weight as usize),
+    }
 }
 
 impl Session {
@@ -300,7 +325,9 @@ impl Session {
         demo: bool,
         preview: bool,
         perf_probe: bool,
+        config: Config,
     ) -> Rc<Session> {
+        let style = initial_style(&config);
         Rc::new(Session {
             set,
             engine: RefCell::new(engine),
@@ -325,7 +352,7 @@ impl Session {
                 saving: false,
                 annotations: Annotations::new(),
                 tool: None,
-                style: Style::default(),
+                style,
                 draft: None,
                 draft_version: 0,
                 revision: 0,
@@ -342,6 +369,7 @@ impl Session {
             demo,
             preview,
             perf_probe,
+            config,
             own_pid: std::process::id() as i32,
         })
     }
@@ -1122,6 +1150,13 @@ impl Session {
                 }
                 true
             }
+            // L: long / scrolling screenshot of the same region.
+            "l" if has_selection => {
+                if let Err(e) = self.scroll_now() {
+                    log::error!("scroll: {e}");
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -1147,7 +1182,7 @@ impl Session {
             state.magnifier = false;
             return;
         }
-        state.magnifier = true;
+        state.magnifier = self.config.show_magnifier;
         // One window lookup instead of three, and the label (a `format!`)
         // only when the hovered window actually changed.
         let target = {
@@ -1296,7 +1331,7 @@ impl Session {
     pub fn mouse_dragged(self: &Rc<Self>, global: Point, shift: bool, option: bool) {
         let mut state = self.state.borrow_mut();
         state.last_pointer = global;
-        state.magnifier = true;
+        state.magnifier = self.config.show_magnifier;
         // A drag is not half of a double-click, however quickly it ends.
         state.last_down = None;
         let drag = state.drag;
@@ -1921,6 +1956,47 @@ impl Session {
         Ok(())
     }
 
+    /// Hands the selection's global rectangle to `koma-helper --scroll`,
+    /// which grows it into a long screenshot while the wheel scrolls the app
+    /// below its click-through border. This process exits immediately, so
+    /// the frozen full-screen frame and the overlay are released before the
+    /// first stitched frame even arrives.
+    pub fn scroll_now(self: &Rc<Self>) -> Result<(), String> {
+        let selection = self
+            .state
+            .borrow()
+            .selection
+            .ok_or_else(|| "no selection".to_owned())?;
+        if selection.w < 8.0 || selection.h < 8.0 {
+            return Err("the selection is too small to scroll".to_owned());
+        }
+        let exe =
+            std::env::current_exe().map_err(|e| format!("cannot find koma's executable: {e}"))?;
+        let child = std::process::Command::new(exe)
+            .arg("--scroll")
+            .arg("--x")
+            .arg(format!("{:.3}", selection.x))
+            .arg("--y")
+            .arg(format!("{:.3}", selection.y))
+            .arg("--w")
+            .arg(format!("{:.3}", selection.w))
+            .arg("--h")
+            .arg(format!("{:.3}", selection.h))
+            .spawn()
+            .map_err(|e| format!("cannot start the scroll helper: {e}"))?;
+        log::info!(
+            "capture: scroll helper spawned (pid {}) at ({:.0}, {:.0}) {:.0}x{:.0} pt; quitting",
+            child.id(),
+            selection.x,
+            selection.y,
+            selection.w,
+            selection.h
+        );
+        crate::ui::push(crate::ui::UiCommand::CloseOverlays);
+        crate::ui::push(crate::ui::UiCommand::Quit);
+        Ok(())
+    }
+
     /// Pins the annotated selection as its own always-on-top window process.
     /// The capture helper (frozen frame, overlay, NSH) exits immediately, so
     /// a pin costs a few MiB instead of a whole capture session.
@@ -2131,6 +2207,7 @@ pub(crate) fn toolbar() -> impl IntoElement {
                 .child(text("↷").text_size(px(14.0)).text_color(rgba(0xfffffff2))),
         )
         .child(view().w(px(1.0)).h(px(22.0)).mx_1().bg(rgba(0xffffff2e)))
+        .child(tool_button("长图  L", || dispatch(MainAction::Scroll)))
         .child(tool_button("OCR  O", || dispatch(MainAction::Ocr)))
         .child(tool_button("贴图  P", || dispatch(MainAction::Pin)))
         .child(tool_button("复制", || dispatch(MainAction::Copy)))
@@ -2337,6 +2414,23 @@ mod tests {
         let p = styles_origin(low, screen);
         assert!(p.y + STYLES_SIZE.1 <= low.y);
         assert!(p.y >= screen.y);
+    }
+
+    #[test]
+    fn a_new_capture_starts_with_the_configured_style() {
+        let mut config = Config::default();
+        config.default_color = 3;
+        config.default_weight = 2;
+        let style = initial_style(&config);
+        assert_eq!(style.color, annotations::PRESETS[3]);
+        assert_eq!(style.weight, Weight::Thick);
+
+        // Out-of-range values fall back instead of panicking.
+        config.default_color = 250;
+        config.default_weight = 250;
+        let fallback = initial_style(&config);
+        assert_eq!(fallback.color, annotations::DEFAULT_COLOR);
+        assert_eq!(fallback.weight, Weight::Thick);
     }
 
     #[test]

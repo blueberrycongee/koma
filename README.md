@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/blueberrycongee/koma/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/blueberrycongee/koma/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111111?logo=apple&logoColor=white">
-  <img alt="idle footprint" src="https://img.shields.io/badge/idle%20footprint-11.3%20MiB-1F6FEB">
+  <img alt="idle footprint" src="https://img.shields.io/badge/idle%20footprint-10.9%20MiB-1F6FEB">
   <img alt="MIT" src="https://img.shields.io/badge/license-MIT-2EA043">
 </p>
 
@@ -15,9 +15,11 @@
 
 > **One frame. Nothing left behind.**
 >
-> Koma is a native macOS screenshot tool that idles at **11.3 MiB** — with the
-> full WeChat-style capture and annotation flow, scroll-to-zoom floating pins,
-> offline Vision OCR, and a one-shortcut hand-off path for AI coding agents.
+> Koma is a native macOS screenshot tool that idles at **10.9 MiB** — with the
+> full WeChat-style capture and annotation flow, a 120 Hz hot path,
+> scroll-to-zoom floating pins, low-memory scrolling long screenshots,
+> offline Vision OCR, a native settings panel and a one-shortcut hand-off
+> path for AI coding agents.
 
 Two binaries, two process roles:
 
@@ -34,10 +36,14 @@ Two binaries, two process roles:
   - `koma-helper --pin <png> --x … --y … --w … --h …`: one floating screenshot
     (plain AppKit: one panel, one bitmap, no NSH engine);
   - `koma-helper --ocr <png>`: Vision OCR and the result panel;
-  - `--settings` (M3), `--m0-panel` (the M0 diagnostic).
+  - `koma-helper --scroll --x … --y … --w … --h …`: the low-memory scrolling
+    long-screenshot helper (click-through border, stitcher, control bar);
+  - `koma-helper --settings`: the native settings panel (hot key, save
+    directory, format, annotation defaults, launch at login);
+  - `--m0-panel` (the M0 diagnostic).
   Every helper deletes its hand-off temp file, and exits when its window
-  closes. The launcher forwards `koma --capture/--pin/--ocr` to the helper, so
-  the old command line keeps working.
+  closes. The launcher forwards `koma --capture/--pin/--ocr/--scroll/--settings`
+  to the helper, so the old command line keeps working.
 
 This split exists for two reasons. AppKit leaves about 5 MB of
 WindowServer/Core Animation state in a process after its first window, even
@@ -53,24 +59,31 @@ coordinate handling, memory budget, lifecycle rules and milestones, and
 [`docs/memory-profile.md`](docs/memory-profile.md) for the M3 split's
 `footprint`/`vmmap` measurements, binary-size experiments and the AppKit floor.
 
-## M3: two binaries, measured
+## M4: the integrated build, measured
+
+M4 integrated build, same machine (macOS 27.0.1, arm64, 1800×1169 pt @2×),
+release build, `scripts/measure-memory.sh` + `scripts/perf-probe.sh`:
 
 | | before (one binary) | now (launcher + helper) |
 |---|---:|---:|
-| launcher binary | 10.95 MiB | **0.34 MiB** |
-| helper binary | — | 5.33 MiB |
-| `Koma.app` | ≈ 11 MiB | **5.7 MiB** |
+| launcher binary (stripped) | 10.95 MiB | **0.37 MiB** (0.53 MiB unstripped) |
+| helper binary (stripped) | — | **5.44 MiB** |
+| `Koma.app` | ≈ 11 MiB | **6.4 MiB** (icon + templates included) |
+| `.dmg` (UDZO, arm64) | — | **4.0 MB** |
 | launcher startup | 68.7 ms | **60.1 ms** |
-| launcher footprint (bare dir) | 11.19 MiB | **10.94–11.02 MiB** |
-| launcher footprint (bundle) | 12.34–12.41 MiB | **11.74–11.88 MiB** |
-| capture helper peak | 43.20 / 50.61 MiB | 43.16 / 50.64 MiB |
-| pin steady | 19.9–20.0 MiB | 19.91 MiB |
-| OCR helper peak | 107–130 MiB | 111.55 MiB |
+| launcher footprint (bare dir) | 11.19 MiB | **10.81–11.00 MiB** |
+| capture helper peak, annotated | 43.20 / 50.61 MiB | **27.00–27.66 MiB** |
+| pin steady | 19.9–20.0 MiB | **19.86–21.16 MiB** (ready in 65–70 ms) |
+| OCR helper peak | 107–130 MiB | **116–130 MiB** (Vision 270–333 ms warm) |
+| scroll helper peak (selftest) | — | **4.81–4.83 MiB** |
+| settings helper peak | — | **31.08–31.22 MiB** |
 
 The 30 ms startup target is below the measured AppKit `NSStatusItem` floor
 (72.7 ms for a bare ObjC app on this machine); the launcher is already faster
-than that floor and within 0.13–0.21 MiB of its footprint. Details and the TCC
-subject proof are in [`docs/memory-profile.md`](docs/memory-profile.md).
+than that floor and within 0.13–0.21 MiB of its footprint. Details, `vmmap`
+anatomy and the TCC subject proof are in
+[`docs/memory-profile.md`](docs/memory-profile.md).
+
 No WebView. No Electron. No JavaScript VM. A resident menu-bar agent written
 in Rust with `objc2`, `AppKit`, `CoreGraphics`, `ScreenCaptureKit` and `Vision`;
 every window lives in a short-lived helper process and takes its AppKit state
@@ -78,10 +91,20 @@ with it when it exits.
 
 ## Why Koma
 
-- **11.3 MiB resident, zero residue.** The menu-bar agent never creates a
-  window. Capture, pin and OCR run in helpers that exit; the agent returns to
-  its idle baseline after every one (measured −0.05 to −0.09 MiB). No
-  `CGImage`, `IOSurface`, WindowServer window or hand-off PNG survives a task.
+- **10.9 MiB resident, zero residue.** The menu-bar agent never creates a
+  window. Capture, pin, OCR, scrolling screenshots and settings run in helpers
+  that exit; the agent returns to its idle baseline after every one (measured
+  −0.09 to −0.11 MiB after a capture). No `CGImage`, `IOSurface`, WindowServer window or
+  hand-off PNG survives a task.
+- **A 120 Hz-feeling hot path.** The capture helper pumps its UI every 4 ms;
+  `scripts/perf-probe.sh` drives 200 paced events per phase through the real
+  overlay. Across the two integration runs, medians are **0.11–0.46 ms**
+  (P99 ≤ 2.6 ms); a live pin's drag is **0.09 ms** and zoom **0.13 ms** — all
+  far inside the 8.3 ms frame budget.
+- **Long screenshots without the memory bill.** `L` in the toolbar hands the
+  region to a click-through scrolling helper. It captures only that region
+  every 180 ms, keeps a grayscale band plus a disk spool (never the frames)
+  and streams a PNG, so even a very long page peaks at a few MiB.
 - **The whole WeChat capture flow, native.** Frozen multi-display overlay,
   smart window snapping, an 8× pixel magnifier, six annotation tools with a
   style bar and undo/redo, and pixel-exact Retina output.
@@ -95,8 +118,14 @@ with it when it exits.
   `/tmp/koma/…png` and puts the absolute path on the clipboard — paste it
   straight into Claude Code, Codex, Cursor or any other agent without a save
   dialog.
-- **A small, auditable surface.** One executable, ~7 MiB, no background
+- **A small, auditable surface.** Two Mach-Os: a 0.37 MiB resident launcher and
+  a 5.44 MiB on-demand helper, a 6.4 MiB app and a 4.0 MB DMG. No background
   network access, no auto-updater, no telemetry. MIT licensed.
+- **Yours to configure.** `~/.config/koma/config.toml` (or `$KOMA_CONFIG`)
+  holds the hot key, save directory, filename prefix, PNG/JPEG and quality,
+  temp directory, default annotation colour/weight, magnifier visibility and
+  launch-at-login. The launcher hot-reloads it every 2 s and the native
+  settings panel (`⌘,`) edits it with live previews.
 
 ## A 20-second tour
 
@@ -184,11 +213,41 @@ with it when it exits.
   close (`Esc`); “未识别到文字” when there is nothing to show. Also available
   from a pin's context menu.
 
+### Settings
+
+- **Native settings panel** (`⌘,` or the menu's “设置…”): the global hot key
+  with a recorder and four presets, save directory, filename prefix,
+  PNG/JPEG + quality, temp directory, default annotation colour/weight,
+  magnifier visibility and launch-at-login.
+- **One small file** — `~/.config/koma/config.toml` (or `$KOMA_CONFIG`),
+  parsed by hand with lenient fallbacks and written atomically. Every control
+  applies immediately: the launcher polls the tiny reload stamp every 2 s and
+  re-registers the hot key without a restart, and future captures pick up the
+  new defaults.
+- **Launch at login** writes a per-user `LaunchAgent`; removing the setting
+  removes the plist. The panel lives in `koma-helper`; the resident launcher
+  compiles only the pure-`std` config module.
+
+### Scrolling long screenshots
+
+- **Long shot** (`L` in the toolbar) hands the confirmed selection's global
+  rectangle to `koma-helper --scroll --x … --y … --w … --h …` and exits
+  immediately: the frozen full-screen frame and overlay are released before
+  the first stitched row arrives.
+- The scroll helper draws a click-through glowing border and a compact control
+  bar (live height, frame count, copy/save/temp/cancel; `Esc` cancels,
+  `Enter` copies). It captures **only the selected region** every 180 ms and
+  drops each frame as soon as its new rows are confirmed.
+- **Low memory by design**: a grayscale overlap band and a disk spool, never
+  the frames. The selftest stitches a synthetic long page pixel-for-pixel and
+  peaks at **4.83 MiB**.
+
 ### Running with an agent
 
 - **Temp path** (`⌘⇧C` inside a capture, or “临时” in the toolbar) writes the
-  composed PNG under `/tmp/koma` and copies the absolute path. There is no save
-  dialog and no file picker in the loop.
+  composed image under the configured temp directory (`/tmp/koma` by default)
+  and copies the absolute path. There is no save dialog and no file picker in
+  the loop; PNG or JPEG follows the configured format.
 - Pins expose the same path action in their context menu, so a screenshot can
   go from screen to an agent prompt in one shortcut.
 - Images are deleted by the helper that consumed them. Stale hand-off files
@@ -204,18 +263,23 @@ display, release build, three consecutive runs of
 
 | Stage | Footprint | Time | Note |
 |---|---:|---:|---|
-| Agent idle (menu bar only) | **11.3–11.5 MiB** | 56 ms cold start | RSS 45 MiB; hard gate ≤ 15 MiB |
-| Capture helper, annotated peak | **27–43 MiB** | **162–184 ms** to a live overlay | frozen frame + composed bitmap; gate ≤ 96 MiB |
-| Agent after capture | 11.2–11.4 MiB | — | kept −0.05 to −0.09 MiB |
-| One pin, 1980×982 px | **19.9–20.0 MiB** steady | **78–87 ms** to ready | gate ≤ 24 MiB; closing exits 0 |
-| Agent after pin | 11.2–11.4 MiB | — | no residue |
-| OCR helper, Vision warm | **107–130 MiB peak** | **330–390 ms** | Vision's own buffers, in a short-lived process |
-| Agent after OCR | 11.2–11.4 MiB | — | no residue |
-| App binary, stripped | **6.7 MiB** | — | fat LTO, `opt-level = "z"`; dSYM kept beside the bundle |
+| Agent idle (menu bar only) | **10.81–11.00 MiB** | 60 ms cold start | RSS 50 MiB; hard gate ≤ 12 MiB |
+| Capture helper, annotated peak | **27.00–27.66 MiB** | **171–185 ms** median to a live overlay | frozen frame + composed bitmap; gate ≤ 96 MiB |
+| Agent after capture | 10.81–10.91 MiB | — | kept **−0.09 to −0.11 MiB** |
+| One pin, 1980×982 px | **19.86–21.16 MiB** steady | **65–70 ms** to ready | gate ≤ 24 MiB; closing exits 0 |
+| Agent after pin | 10.81–10.91 MiB | — | no residue |
+| OCR helper, Vision warm | **116–130 MiB peak** | **270–333 ms** | Vision's own buffers, in a short-lived process |
+| Scroll helper, `--selftest` | **4.81–4.83 MiB peak** | **13.9–17.1 ms** to stitch 260×812 px | 8 frames, 6 appends, pixel-exact, spool 790 KiB |
+| Settings helper | **31.08–31.22 MiB peak** | opens and closes itself | config round trip PASS; no residue |
+| Resident launcher binary | **0.37 MiB stripped** | — | 0.53 MiB unstripped |
+| On-demand helper binary | **5.44 MiB stripped** | — | NSH + SCK + Vision + ImageIO |
+| `Koma.app` / `.dmg` | **6.4 MiB / 4.0 MB** | — | icon, template images, full plist, dSYM beside the bundle |
 
 The very first Vision call after a fresh build pays a one-time model compile
-(13.5–24 s on this machine) that macOS caches for the app's signature; the
-330–390 ms above is the warm path users see afterwards. A 5K/6K display scales
+(13.5–25 s on this machine) that macOS caches for the app's signature; the
+270–333 ms above is the warm path users see afterwards. The scrolling helper's
+selftest runs without a TCC grant; the live path captures only the selected
+region every 180 ms. A 5K/6K display scales
 the capture peak with its own frame size (W×H×4 bytes), which is why the gate
 is 96 MiB rather than a fixed number. Re-run the script on your machine:
 
@@ -228,7 +292,7 @@ is 96 MiB rather than a fixed number. Re-run the script on your machine:
 | Process model | Idle footprint | Binary | Verdict |
 |---|---:|---:|---|
 | Bare AppKit `NSStatusItem` (no engine) | 10.69 MiB | 50 KiB | the AppKit floor |
-| **Koma agent (this repo)** | **11.3–11.5 MiB** | 6.7 MiB | +0.6 MiB over the floor; all UI in helpers |
+| **Koma agent (this repo)** | **10.81–11.00 MiB** | 0.37 MiB | +0.1–0.3 MiB over the floor; all UI in helpers |
 | NSH Rust engine, no host window | 12.6 MiB | — | engine alone |
 | NSH Rust + NSH tray | 14.9 MiB | — | over the 15 MiB budget |
 | NSH `run_app` + tray | 19.9 MiB | — | hidden host window + app menu |
@@ -242,7 +306,8 @@ NSH variants are kept because they explain the design. The point is not that
 
 | Context | Key | Action |
 |---|---|---|
-| Anywhere | `⌃⌘A` | start a capture (`⌥⌘A`, `⌃⇧A`, `⌘⇧A` are fallbacks) |
+| Anywhere | `⌃⌘A` | start a capture (configurable; `⌥⌘A`, `⌃⇧A`, `⌘⇧A` are fallbacks) |
+| Anywhere | `⌘,` | open the settings panel |
 | Selection | drag / `Shift` / `Option` | select; square; from the centre |
 | Selection | `⌘A` | select the whole display |
 | Selection | arrows / `Shift`+arrows | nudge 1 px / 10 px |
@@ -253,7 +318,8 @@ NSH variants are kept because they explain the design. The point is not that
 | Text | `Esc` | cancel the text annotation |
 | Actions | `Enter` / `⌘C` | copy the annotated selection and exit |
 | Actions | `⌘S` | save… |
-| Actions | `⌘⇧C` | write `/tmp/koma/*.png` and copy its absolute path |
+| Actions | `⌘⇧C` | write the temp image and copy its absolute path |
+| Actions | `L` | scrolling long screenshot of the selection |
 | Actions | `O` | local Vision OCR, then exit the capture helper |
 | Actions | `P` / `⌘P` | pin the annotated selection, then exit |
 | Actions | `Esc` | cancel text → leave the tool → clear the selection → quit |
@@ -274,10 +340,15 @@ makes the constraint structural:
 
 | Process | Lifetime | Owns |
 |---|---|---|
-| `koma` agent | resident | `NSStatusItem`, Carbon hot key, helper supervision |
-| `koma --capture` | one capture | frozen frame, overlay, magnifier, annotations, toolbar |
-| `koma --pin <png>` | until closed | one decoded bitmap, one panel, zoom state |
-| `koma --ocr <png>` | one OCR | Vision request/observations, result panel |
+| `koma` launcher | resident | `NSStatusItem` + template icon, Carbon hot key, config hot reload, helper supervision |
+| `koma-helper --capture` | one capture | frozen frame, overlay, magnifier, annotations, toolbar |
+| `koma-helper --pin <png>` | until closed | one decoded bitmap, one panel, zoom state |
+| `koma-helper --ocr <png>` | one OCR | Vision request/observations, result panel |
+| `koma-helper --scroll …` | one long capture | click-through border, control bar, stitch spool |
+| `koma-helper --settings` | until closed | the settings window and its NSH engine |
+
+The launcher forwards `koma --capture/--pin/--ocr/--scroll/--settings` to its
+sibling helper, so the documented command lines keep working.
 
 The agent never starts NSH, never creates a window and never retains a frame.
 Helpers are short-lived, delete their hand-off PNG and exit; the kernel returns
@@ -400,18 +471,22 @@ gates and the pieces of the process split.
 
 The workflows are intentionally credential-free: no signing certificate or
 notarisation secrets are required for the preview. A stable Developer ID build
-is an M3 deliverable.
+is a future deliverable.
 
 ## Status
 
-M0 (resident baseline), M1 (capture/selection/magnifier/toolbar) and **M2
-complete**: the full WeChat-style annotation set, style bar and undo/redo,
-pixel-exact composition, floating pins as their own low-memory processes,
-offline Vision OCR, the memory gates, the icon set, app bundling, DMG
-packaging and CI.
+M0–M4 complete and integrated on `main`: the full WeChat-style annotation set,
+style bar and undo/redo, pixel-exact composition, floating pins as their own
+low-memory processes, offline Vision OCR, the 120 Hz hot path, the two-binary
+split (0.37 MiB launcher + 5.44 MiB helper), the config file with 2 s hot
+reload, the native settings panel and launch-at-login, low-memory scrolling
+long screenshots, the menu-bar template icon, the icon set, app bundling,
+DMG packaging and CI.
 
-Next (M3): settings and hot-key rebinding, first-run/TCC onboarding, Developer
-ID signing with notarisation, and scroll-capture stitching.
+The gate suite runs 134 tests (115 library + 19 launcher/config), plus
+`perf-probe.sh`, `measure-memory.sh`, `bundle-app.sh` and `build-dmg.sh`.
+Next: first-run/TCC onboarding, Developer ID signing with notarisation, and a
+notarised release channel.
 
 ## License
 

@@ -14,7 +14,7 @@ the same parent directory:
 git clone https://github.com/blueberrycongee/koma.git
 git clone https://github.com/longbridge/nsh.git
 cd koma
-cargo build --release
+cargo build --release --bins
 ./scripts/bundle-app.sh
 open build/Koma.app
 ```
@@ -28,13 +28,14 @@ exact revision. If you update the path dependencies, update `Cargo.lock` and the
 ```sh
 cargo fmt -p koma --check       # Koma only; NSH's config targets nightly rustfmt
 cargo test --locked
-cargo build --release --locked
+cargo build --release --locked --bins
+./scripts/perf-probe.sh         # if you touched the pointer/annotation hot path
+./scripts/measure-memory.sh     # if you touched capture, pin, OCR, scroll, settings or the agent
 ./scripts/bundle-app.sh
-./scripts/measure-memory.sh     # if you touched capture, pin, OCR or the agent
 ```
 
 `cargo test` includes an end-to-end Vision test. The very first Vision call
-after a fresh build compiles the model (13.5–24 s on the development machine)
+after a fresh build compiles the model (13.5–25 s on the development machine)
 while the test asserts a 10 s warm budget. If that one test fails only on its
 first run, run it once more; CI warms the cache the same way. Please do not
 weaken the test to hide a real regression.
@@ -42,11 +43,15 @@ weaken the test to hide a real regression.
 For UI or pixel-path changes, run the memory gates and include the numbers in
 the pull request. The hard rules are:
 
-- the resident agent stays **≤ 15 MiB** physical footprint;
+- the resident launcher stays **≤ 12 MiB** physical footprint and its Mach-O
+  stays **< 0.6 MiB** stripped;
 - it must return to its idle baseline after every helper exits;
 - no `CGImage`, `IOSurface`, WindowServer window or hand-off PNG may survive a
   task;
-- a capture overlay must be interactive within the latency gate.
+- a capture overlay must be interactive within the latency gate
+  (≤ 200 ms median) and the 120 Hz hot path within 1 ms median / 8.3 ms P99;
+- `koma-helper --scroll --selftest` and `--settings --selftest` stay green and
+  leave no residue.
 
 ## What belongs where
 
@@ -87,7 +92,7 @@ ICNS files. Building Koma never requires Python or Pillow.
 - Release artefacts are produced by `.github/workflows/release.yml` from a
   `v*` tag; do not upload hand-built DMGs.
 - Preview releases are ad-hoc signed. Developer ID signing and notarisation
-  are tracked for M3, so do not add notarisation secrets to a pull request.
+  are tracked for a future release, so do not add notarisation secrets to a pull request.
 
 ## License
 

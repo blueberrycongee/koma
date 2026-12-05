@@ -17,6 +17,8 @@
 
 #[cfg(target_os = "macos")]
 #[path = "config.rs"]
+#[allow(dead_code)]
+// the launcher uses the hot key/reload half; the settings half lives in the helper
 mod config;
 
 #[cfg(target_os = "macos")]

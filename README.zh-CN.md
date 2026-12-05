@@ -15,8 +15,9 @@
 
 > **只留一帧，不留一兆。**
 >
-> Koma 是一个常驻仅 **11.3 MiB** 的原生 macOS 截图工具：微信级截图与标注、
-> 滚轮缩放的悬浮贴图、完全离线的 Vision OCR，以及为 AI Agent 准备的一键落盘路径。
+> Koma 是一个常驻仅 **10.9 MiB** 的原生 macOS 截图工具：微信级截图与标注、
+> 120 Hz 热路径、滚轮缩放的悬浮贴图、低内存滚动长截图、完全离线的 Vision
+> OCR、原生设置面板，以及为 AI Agent 准备的一键落盘路径。
 
 没有 WebView，没有 Electron，没有 JavaScript VM。常驻的菜单栏 agent 用
 Rust + `objc2` 编写，像素交给 `AppKit`、`CoreGraphics`、`ScreenCaptureKit`
@@ -24,10 +25,17 @@ Rust + `objc2` 编写，像素交给 `AppKit`、`CoreGraphics`、`ScreenCaptureK
 
 ## 为什么是 Koma
 
-- **常驻 11.3 MiB，退出即清零。** 菜单栏 agent 从不创建窗口。截图、贴图、
-  OCR 各自运行在辅助进程里，结束后 agent 回到空闲基线（实测 −0.05 至
-  −0.09 MiB）。任务结束后不会残留 `CGImage`、`IOSurface`、WindowServer
-  窗口或交接 PNG。
+- **常驻 10.9 MiB，退出即清零。** 菜单栏 agent 从不创建窗口。截图、贴图、
+  OCR、滚动长截图和设置各自运行在辅助进程里，结束后 agent 回到空闲基线
+  （实测截图后 −0.09 至 −0.11 MiB）。任务结束后不会残留 `CGImage`、`IOSurface`、
+  WindowServer 窗口或交接 PNG。
+- **120 Hz 级跟手。** 截图辅助进程每 4 ms 泵一次 UI；`perf-probe.sh` 用
+  200 个按 120 Hz 节拍注入的事件压真实覆盖层：两次合体门禁的中位在
+  **0.11–0.46 ms**（P99 ≤ 2.6 ms）；贴图拖拽 **0.09 ms**、缩放
+  **0.13 ms**——全部远在 8.3 ms 单帧预算内。
+- **长截图不付内存账单。** 工具栏 `L` 把选区交给点击穿透的滚动辅助进程：
+  每 180 ms 只抓该区域，保留灰度重叠带和磁盘 spool（从不保留整帧），
+  流式写出 PNG，所以再长的页面峰值也只有几 MiB。
 - **完整的微信截图流程，原生像素。** 多显示器冻结覆盖层、智能窗口吸附、
   8× 像素放大镜、六种标注工具与样式栏、撤销/重做，以及 Retina 像素级
   精确输出。
@@ -36,11 +44,16 @@ Rust + `objc2` 编写，像素交给 `AppKit`、`CoreGraphics`、`ScreenCaptureK
 - **离线、零成本的 OCR。** 使用 Apple `Vision.framework`，不需要 API Key、
   不联网、没有按次计费。支持简体中文、繁体中文和英文。Vision 超过
   100 MiB 的工作集只存在于一个马上退出的进程里。
-- **为 Agent 工作流而生。** 在截图里按 `⌘⇧C`，PNG 直接落到
-  `/tmp/koma/…png`，绝对路径进入剪贴板——粘贴给 Claude Code、Codex、
-  Cursor 或其他 Agent，全程没有保存对话框。
-- **小而可审计。** 单个可执行文件，约 7 MiB；没有后台网络请求、没有自动
-  更新器、没有遥测。MIT 许可。
+- **为 Agent 工作流而生。** 在截图里按 `⌘⇧C`，图片直接落到配置的临时
+  目录（默认 `/tmp/koma/…png`），绝对路径进入剪贴板——粘贴给 Claude Code、
+  Codex、Cursor 或其他 Agent，全程没有保存对话框。
+- **可配置。** `~/.config/koma/config.toml`（或 `$KOMA_CONFIG`）保存
+  快捷键、保存目录、文件名前缀、PNG/JPEG 与质量、临时目录、默认标注
+  颜色/粗细、放大镜开关和开机自启。常驻 launcher 每 2 秒热重载，设置
+  面板（`⌘,`）里的修改立即生效，无需重启。
+- **小而可审计。** 两个 Mach-O：常驻 0.37 MiB 的 launcher + 按需加载的
+  5.44 MiB helper；`Koma.app` 6.4 MiB，`.dmg` 4.0 MB。没有后台网络请求、
+  没有自动更新器、没有遥测。MIT 许可。
 
 ## 20 秒上手
 
@@ -48,7 +61,8 @@ Rust + `objc2` 编写，像素交给 `AppKit`、`CoreGraphics`、`ScreenCaptureK
 2. 画矩形、箭头或文字；在样式栏里调整颜色和粗细。
 3. <kbd>Enter</kbd> 或 <kbd>⌘</kbd><kbd>C</kbd> 复制带标注的像素；
    <kbd>P</kbd> 把它贴到屏幕上；<kbd>O</kbd> 交给 Vision 识字。
-4. <kbd>⌘</kbd><kbd>⇧</kbd><kbd>C</kbd> 把 PNG 落到 `/tmp/koma` 并复制路径。
+4. <kbd>⌘</kbd><kbd>⇧</kbd><kbd>C</kbd> 把图片落到 `/tmp/koma` 并复制路径；
+   <kbd>L</kbd> 把同一选区变成滚动长截图。
 
 ## 功能
 
@@ -118,11 +132,33 @@ Rust + `objc2` 编写，像素交给 `AppKit`、`CoreGraphics`、`ScreenCaptureK
 - 结果面板：可选中/滚动的原生 `NSTextView`，复制全部（`⌘C`）与关闭
   （`Esc`）；没有文字时显示「未识别到文字」。贴图的右键菜单也能调用。
 
+### 滚动长截图
+
+- **长图**（工具栏 `L`）把确认选区的全局矩形交给
+  `koma-helper --scroll --x … --y … --w … --h …`，随后截图进程立刻退出：
+  整屏冻结帧和覆盖层在第一行拼接结果到达前就已释放。
+- 滚动辅助进程画一个点击穿透的发光边框和紧凑控制条（实时高度、帧数、
+  复制/保存/临时/取消；`Esc` 取消、`Enter` 复制）。它每 180 ms 只抓
+  **所选区域**，确认新行后立即丢弃整帧。
+- **低内存是结构性的**：只保留灰度重叠带和磁盘 spool，从不保留帧。
+  `--scroll --selftest` 用合成长页做逐像素校验，峰值 **4.81–4.83 MiB**。
+
+### 设置
+
+- **原生设置面板**（`⌘,` 或菜单「设置…」）：全局快捷键（录制 + 四组预设）、
+  保存目录、文件名前缀、PNG/JPEG + 质量、临时目录、默认标注颜色/粗细、
+  放大镜开关、开机自启。
+- **一个小文件**——`~/.config/koma/config.toml`（或 `$KOMA_CONFIG`），
+  手写解析、逐项回退、原子写入。每个控件即时生效：launcher 每 2 秒轮询
+  极小的 reload 标记并重新注册快捷键，后续截图使用新的默认值。
+- **开机自启**写入用户级 `LaunchAgent`，关闭设置即删除 plist。设置面板
+  运行在 `koma-helper`；常驻 launcher 只编译纯 `std` 的 config 模块。
+
 ### 和 Agent 一起用
 
-- **临时路径**（截图里 `⌘⇧C`，或工具栏「临时」）把合成后的 PNG 写到
-  `/tmp/koma`，并把绝对路径放进剪贴板。整个链路没有保存对话框，也没有
-  文件选择器。
+- **临时路径**（截图里 `⌘⇧C`，或工具栏「临时」）把合成后的图片写到配置的
+  临时目录（默认 `/tmp/koma`），并把绝对路径放进剪贴板。整个链路没有保存
+  对话框，也没有文件选择器；PNG/JPEG 跟随配置的默认格式。
 - 贴图右键菜单也提供同一动作，从屏幕到 Agent 提示词只差一个快捷键。
 - 图片被消费它的辅助进程删除。`/tmp/koma` 里只可能积累过期的交接 PNG，
   随时可以手动清空。
@@ -135,18 +171,22 @@ release 构建，`scripts/measure-memory.sh` 连续三次。内存为
 
 | 阶段 | 物理内存 | 时间 | 说明 |
 |---|---:|---:|---|
-| agent 空闲（只有菜单栏） | **11.3–11.5 MiB** | 冷启动 56 ms | RSS 45 MiB；硬门槛 ≤ 15 MiB |
-| 截图辅助进程，带全部标注的峰值 | **27–43 MiB** | **162–184 ms** 覆盖层可交互 | 冻结帧 + 合成位图；门槛 ≤ 96 MiB |
-| 截图结束后的 agent | 11.2–11.4 MiB | — | 变化 −0.05 至 −0.09 MiB |
-| 单张贴图，1980×982 px | **19.9–20.0 MiB** 稳态 | **78–87 ms** 出现 | 门槛 ≤ 24 MiB；关闭退出码 0 |
-| 贴图关闭后的 agent | 11.2–11.4 MiB | — | 无残留 |
-| OCR 辅助进程，Vision 热调用 | **107–130 MiB 峰值** | **330–390 ms** | Vision 自己的缓冲，位于短命进程 |
-| OCR 结束后的 agent | 11.2–11.4 MiB | — | 无残留 |
-| App 二进制，已 strip | **6.7 MiB** | — | fat LTO，`opt-level = "z"`；dSYM 留在 App 旁边 |
+| agent 空闲（只有菜单栏） | **10.81–11.00 MiB** | 冷启动 60 ms | RSS 50 MiB；硬门槛 ≤ 12 MiB |
+| 截图辅助进程，带全部标注的峰值 | **27.00–27.66 MiB** | **171–185 ms** 中位覆盖层可交互 | 冻结帧 + 合成位图；门槛 ≤ 96 MiB |
+| 截图结束后的 agent | 10.81–10.91 MiB | — | 变化 **−0.09 至 −0.11 MiB** |
+| 单张贴图，1980×982 px | **19.86–21.16 MiB** 稳态 | **65–70 ms** 出现 | 门槛 ≤ 24 MiB；关闭退出码 0 |
+| 贴图关闭后的 agent | 10.81–10.91 MiB | — | 无残留 |
+| OCR 辅助进程，Vision 热调用 | **116–130 MiB 峰值** | **270–333 ms** | Vision 自己的缓冲，位于短命进程 |
+| 滚动辅助进程，`--selftest` | **4.81–4.83 MiB 峰值** | **13.9–17.1 ms** 拼出 260×812 px | 8 帧、6 次追加、逐像素一致、spool 790 KiB |
+| 设置辅助进程 | **31.08–31.22 MiB 峰值** | 自行打开并关闭 | 配置往返 PASS；无残留 |
+| 常驻 launcher 二进制（strip 后） | **0.37 MiB** | — | 未 strip 0.53 MiB |
+| 按需 helper 二进制（strip 后） | **5.44 MiB** | — | NSH + SCK + Vision + ImageIO |
+| `Koma.app` / `.dmg` | **6.4 MiB / 4.0 MB** | — | 图标、模板图、完整 plist，dSYM 在 App 旁 |
 
 全新构建后的第一次 Vision 调用要给模型编译一次性成本（这台机器上
-13.5–24 s），macOS 会按 App 签名缓存；上表的 330–390 ms 是之后用户
-实际看到的热路径。5K/6K 显示器的截图峰值会按自身一帧大小缩放
+13.5–25 s），macOS 会按 App 签名缓存；上表的 270–333 ms 是之后用户
+实际看到的热路径。滚动辅助进程的 selftest 不需要 TCC 授权；真实路径
+每 180 ms 只抓所选区域。5K/6K 显示器的截图峰值会按自身一帧大小缩放
 （W×H×4 字节），所以门槛写成 96 MiB 而不是某个固定值。在你的机器上复测：
 
 ```sh
@@ -158,7 +198,7 @@ release 构建，`scripts/measure-memory.sh` 连续三次。内存为
 | 进程模型 | 空闲内存 | 二进制 | 结论 |
 |---|---:|---:|---|
 | 裸 AppKit `NSStatusItem`（无引擎） | 10.69 MiB | 50 KiB | AppKit 地板 |
-| **Koma agent（本项目）** | **11.3–11.5 MiB** | 6.7 MiB | 只比地板高 0.6 MiB；所有 UI 在辅助进程 |
+| **Koma agent（本项目）** | **10.81–11.00 MiB** | 0.37 MiB | 只比地板高 0.1–0.3 MiB；所有 UI 在辅助进程 |
 | NSH Rust 引擎，无宿主窗口 | 12.6 MiB | — | 仅引擎本身 |
 | NSH Rust + NSH tray | 14.9 MiB | — | 越过 15 MiB 预算 |
 | NSH `run_app` + tray | 19.9 MiB | — | 隐藏宿主窗口 + 应用菜单 |
@@ -172,7 +212,8 @@ release 构建，`scripts/measure-memory.sh` 连续三次。内存为
 
 | 场景 | 按键 | 动作 |
 |---|---|---|
-| 任意位置 | `⌃⌘A` | 开始截图（回退 `⌥⌘A`、`⌃⇧A`、`⌘⇧A`） |
+| 任意位置 | `⌃⌘A` | 开始截图（可配置；回退 `⌥⌘A`、`⌃⇧A`、`⌘⇧A`） |
+| 任意位置 | `⌘,` | 打开设置面板 |
 | 选区 | 拖拽 / `Shift` / `Option` | 选择；正方形；从中心 |
 | 选区 | `⌘A` | 选择整块显示器 |
 | 选区 | 方向键 / `Shift`+方向键 | 移动 1 px / 10 px |
@@ -183,7 +224,8 @@ release 构建，`scripts/measure-memory.sh` 连续三次。内存为
 | 文字 | `Esc` | 取消文字标注 |
 | 动作 | `Enter` / `⌘C` | 复制带标注的选区并退出 |
 | 动作 | `⌘S` | 保存… |
-| 动作 | `⌘⇧C` | 写入 `/tmp/koma/*.png` 并复制绝对路径 |
+| 动作 | `⌘⇧C` | 写入临时图片并复制绝对路径 |
+| 动作 | `L` | 把当前选区变成滚动长截图 |
 | 动作 | `O` | 本地 Vision OCR，然后退出截图辅助进程 |
 | 动作 | `P` / `⌘P` | 贴图，然后退出 |
 | 动作 | `Esc` | 取消文字 → 退出工具 → 清除选区 → 退出 |
@@ -203,10 +245,15 @@ AppKit 进程在创建第一个窗口之后，即使窗口关闭，也会留下�
 
 | 进程 | 生命周期 | 拥有什么 |
 |---|---|---|
-| `koma` agent | 常驻 | `NSStatusItem`、Carbon 全局快捷键、辅助进程管理 |
-| `koma --capture` | 一次截图 | 冻结帧、覆盖层、放大镜、标注、工具栏 |
-| `koma --pin <png>` | 直到关闭 | 一张解码位图、一个面板、缩放状态 |
-| `koma --ocr <png>` | 一次 OCR | Vision 请求/观察结果、结果面板 |
+| `koma` launcher | 常驻 | `NSStatusItem` + 模板图标、Carbon 全局快捷键、配置热重载、辅助进程管理 |
+| `koma-helper --capture` | 一次截图 | 冻结帧、覆盖层、放大镜、标注、工具栏 |
+| `koma-helper --pin <png>` | 直到关闭 | 一张解码位图、一个面板、缩放状态 |
+| `koma-helper --ocr <png>` | 一次 OCR | Vision 请求/观察结果、结果面板 |
+| `koma-helper --scroll …` | 一次长截图 | 点击穿透边框、控制条、拼接 spool |
+| `koma-helper --settings` | 直到关闭 | 设置窗口与它的 NSH 引擎 |
+
+launcher 会把 `koma --capture/--pin/--ocr/--scroll/--settings` 转发给同目录
+的 helper，原有命令行继续可用。
 
 agent 不启动 NSH、不创建窗口、不持有帧。辅助进程短命，删除交接 PNG 后
 退出，内核收回它们的 AppKit/Vision 工作集。agent 不使用 NSH 引擎，是因为
@@ -227,7 +274,7 @@ agent 不启动 NSH、不创建窗口、不持有帧。辅助进程短命，删�
 第一次截图时，按系统提示允许**屏幕录制**。Koma 的全局快捷键不需要
 辅助功能权限。
 
-> 预览版使用 ad-hoc 签名，尚未公证（Developer ID 签名与公证排在 M3）。
+> 预览版使用 ad-hoc 签名，尚未公证（Developer ID 签名与公证排在后续版本）。
 > 如果 Gatekeeper 拒绝首次启动，右键点击 App 选择「打开」，或清除下载隔离：
 >
 > ```sh
@@ -250,10 +297,13 @@ git clone https://github.com/blueberrycongee/koma.git
 git clone https://github.com/longbridge/nsh.git
 cd koma
 
-cargo build --release
-cargo test                                # 66 个单元/集成测试，含 Vision
-./scripts/bundle-app.sh                   # build/Koma.app
-open build/Koma.app                        # 常驻菜单栏 agent
+cargo build --release --bins              # koma（launcher）+ koma-helper
+cargo test                                # 134 个测试，含 Vision 与滚动拼接
+./scripts/perf-probe.sh                   # 120 Hz 热路径，每阶段 200 帧
+./scripts/measure-memory.sh               # 延迟 + 内存 + 截图/贴图/OCR/滚动/设置门槛
+./scripts/bundle-app.sh                   # build/Koma.app（双二进制、图标、ad-hoc）
+./scripts/build-dmg.sh                    # build/Koma-<version>-arm64.dmg + SHA256
+open build/Koma.app                        # 常驻菜单栏 launcher
 ```
 
 CI 固定在开发此树时的 NSH revision：`440b2d2c5`（v0.8.0-397）。如果本地
@@ -266,14 +316,15 @@ NSH 更新了，请同时更新 path crates 和 `Cargo.lock`。
 # build/Koma-0.1.0-arm64.dmg
 # build/Koma-0.1.0-arm64.dmg.sha256
 
-./scripts/measure-memory.sh                # 延迟 + 内存 + 贴图 + OCR 门槛
+./scripts/measure-memory.sh                # 延迟 + 内存 + 截图/贴图/OCR/滚动/设置门槛
 ./scripts/generate-icons.py --check        # 图标/icns/模板完整性（需要 Pillow）
 ```
 
-`bundle-app.sh` 会写入完整 `Info.plist`（图标、版本、版权、
-`LSMinimumSystemVersion = 14.0`、`LSUIElement = true`、屏幕录制用途说明），
-把符号保留在 `build/Koma.app.dSYM`，对发布二进制执行 strip，默认 ad-hoc
-签名，也支持真实签名身份：
+`bundle-app.sh` 会同时打包 `koma` 与 `koma-helper` 两个 Mach-O，写入完整
+`Info.plist`（图标、版本、版权、`LSMinimumSystemVersion = 14.0`、
+`LSUIElement = true`、屏幕录制用途说明），把符号保留在
+`build/Koma.app.dSYM`，对两个发布二进制执行 strip 并分别验证签名，默认
+ad-hoc 签名，也支持真实签名身份：
 
 ```sh
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
@@ -304,25 +355,27 @@ Pillow。
 
 - **CI**（`.github/workflows/ci.yml`）把 Koma 与 `longbridge/nsh` 并排
   checkout，安装 stable Rust，运行 `cargo fmt -p koma --check`、
-  预热 Vision 的一次性模型缓存、`cargo test --locked`、`cargo build --release`，
-  打包 `Koma.app`，再校验
-  plist、图标、`LSUIElement` 和签名。
+  预热 Vision 的一次性模型缓存、`cargo test --locked`、
+  `cargo build --release --bins`，打包 `Koma.app`，再校验 plist、图标、
+  `LSUIElement`、两个二进制和两份签名。
 - **发布**（`.github/workflows/release.yml`）在 `v*` tag 上运行测试、构建
   `Koma.app`、封装 `Koma-<version>-arm64.dmg`、生成 SHA256，并把两者附加到
   GitHub Release。发布任务运行在 GitHub 的 `macos-15` Apple silicon 镜像上，
   因此产物是 arm64。
 
 工作流刻意不依赖签名凭据：预览版不需要证书或公证 secret。稳定的
-Developer ID 构建是 M3 的交付项。
+Developer ID 构建是后续交付项。
 
 ## 状态
 
-M0（常驻基线）、M1（截图/选区/放大镜/工具栏）和 **M2 已完成**：完整微信
-风格标注、样式栏与撤销/重做、像素级合成、独立低内存进程的悬浮贴图、离线
-Vision OCR、内存门槛、图标集、App 打包、DMG 分发和 CI。
+M0–M4 已全部完成并合入 `main`：微信风格完整标注、样式栏与撤销/重做、像素
+级合成、独立低内存进程的悬浮贴图、离线 Vision OCR、120 Hz 热路径、双二进制
+拆分（0.37 MiB launcher + 5.44 MiB helper）、配置热重载与设置面板、开机
+自启、低内存滚动长截图、菜单栏模板图标、图标集、App 打包、DMG 分发和 CI。
 
-下一步（M3）：设置与快捷键重绑定、首次启动/TCC 引导、Developer ID 签名
-与公证、滚动截图拼接。
+门禁共 134 个测试（115 个库测试 + 19 个 launcher/config 测试），外加
+`perf-probe.sh`、`measure-memory.sh`、`bundle-app.sh` 和 `build-dmg.sh`。
+下一步：首次启动/TCC 引导、Developer ID 签名与公证、正式发布通道。
 
 ## 许可证
 

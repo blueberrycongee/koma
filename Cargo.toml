@@ -93,6 +93,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 # NSH; nothing here links a framework the helper does not already use.
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "std",
+  "alloc",
   "block2",
   "objc2-core-foundation",
   "objc2-core-graphics",
@@ -212,6 +213,7 @@ objc2-screen-capture-kit = { version = "0.3.2", default-features = false, featur
   "std",
   "block2",
   "bitflags",
+  "libc",
   "objc2-core-foundation",
   "objc2-core-graphics",
   "SCError",

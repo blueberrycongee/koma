@@ -89,6 +89,7 @@ pub fn run_capture() -> std::process::ExitCode {
         demo,
         preview,
         perf_probe,
+        crate::config::Config::load(),
     );
     session::install(session);
 

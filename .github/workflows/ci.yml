@@ -57,7 +57,7 @@ jobs:
         run: cargo fmt -p koma --check
 
       # A fresh runner's first Vision call compiles the recognition model
-      # (13.5–24 s); the end-to-end test asserts <10 s once warm. Run that
+      # (13.5–25 s); the end-to-end test asserts <10 s once warm. Run that
       # test once to populate the cache, then run the real suite below.
       - name: Warm the one-time Vision model cache
         working-directory: koma
@@ -69,9 +69,9 @@ jobs:
         working-directory: koma
         run: cargo test --locked
 
-      - name: Build release binary
+      - name: Build release binaries
         working-directory: koma
-        run: cargo build --release --locked
+        run: cargo build --release --locked --bins
 
       - name: Package Koma.app
         working-directory: koma
@@ -84,7 +84,10 @@ jobs:
         run: |
           plutil -lint build/Koma.app/Contents/Info.plist
           test -x build/Koma.app/Contents/MacOS/koma
+          test -x build/Koma.app/Contents/MacOS/koma-helper
           test -f build/Koma.app/Contents/Resources/Koma.icns
+          test -f build/Koma.app/Contents/Resources/menubar-template.png
+          test -f build/Koma.app/Contents/Resources/menubar-template@2x.png
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' build/Koma.app/Contents/Info.plist)" = "Koma.icns"
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' build/Koma.app/Contents/Info.plist)" = "14.0"
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' build/Koma.app/Contents/Info.plist)" = "true"
@@ -94,3 +97,5 @@ jobs:
           iconutil -c iconset assets/Koma.icns -o /tmp/Koma.iconset
           test "$(find /tmp/Koma.iconset -name '*.png' | wc -l | tr -d ' ')" = "10"
           codesign --verify --strict build/Koma.app
+          codesign --verify --strict build/Koma.app/Contents/MacOS/koma
+          codesign --verify --strict build/Koma.app/Contents/MacOS/koma-helper

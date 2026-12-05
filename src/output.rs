@@ -14,7 +14,7 @@ use nsh_platform_macos::{
         NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG,
         NSPasteboardTypeString, NSPasteboardTypeTIFF, NSSavePanel,
     },
-    objc2_foundation::{NSData, NSDate, NSDateFormatter, NSDictionary, NSString},
+    objc2_foundation::{NSData, NSDate, NSDateFormatter, NSDictionary, NSNumber, NSString, NSURL},
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
@@ -22,6 +22,7 @@ use objc2_core_graphics::{
 };
 
 use crate::annotations::Shape;
+use crate::config::{Config, ImageFormat};
 use crate::geometry::{Rect, Screen};
 use crate::render;
 
@@ -132,6 +133,23 @@ pub fn png_data(image: &CGImage) -> Option<Retained<NSData>> {
     }
 }
 
+/// JPEG bytes for `image`, with `quality` (1–100) as AppKit's compression
+/// factor.
+pub fn jpeg_data(image: &CGImage, quality: u8) -> Option<Retained<NSData>> {
+    let quality = f64::from(quality.clamp(1, 100)) / 100.0;
+    let value = NSNumber::numberWithDouble(quality);
+    let props = NSDictionary::from_slices(
+        &[unsafe { objc2_app_kit::NSImageCompressionFactor }],
+        &[AsRef::<objc2::runtime::AnyObject>::as_ref(&*value)],
+    );
+    // SAFETY: AppKit's image rep around a valid CGImage, on the main thread;
+    // the properties dictionary holds the documented compression factor.
+    unsafe {
+        let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
+        rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &props)
+    }
+}
+
 pub fn tiff_data(image: &CGImage) -> Option<Retained<NSData>> {
     // SAFETY: as above.
     unsafe {
@@ -142,16 +160,49 @@ pub fn tiff_data(image: &CGImage) -> Option<Retained<NSData>> {
 
 /// Writes `image` as PNG to `path`, creating parent directories.
 pub fn write_png(image: &CGImage, path: &Path) -> Result<u64, String> {
+    write_image(image, path, ImageFormat::Png, 100)
+}
+
+/// Encodes `image` as `format` (PNG, or JPEG at `quality`) and writes it to
+/// `path`, creating parent directories.
+pub fn write_image(
+    image: &CGImage,
+    path: &Path,
+    format: ImageFormat,
+    quality: u8,
+) -> Result<u64, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let data = png_data(image).ok_or_else(|| "cannot encode PNG".to_owned())?;
+    let data = match format {
+        ImageFormat::Png => png_data(image),
+        ImageFormat::Jpeg => jpeg_data(image, quality),
+    }
+    .ok_or_else(|| format!("cannot encode {format}"))?;
     let ok = data.writeToFile_atomically(&NSString::from_str(&path.to_string_lossy()), true);
     if !ok {
         return Err(format!("cannot write {}", path.display()));
     }
     Ok(data.length() as u64)
+}
+
+/// Writes a capture with the user's configured format, inferring it from
+/// the file extension when one is present (a `.png` picked in the save panel
+/// stays a PNG even when the default is JPEG).
+pub fn write_capture(image: &CGImage, path: &Path) -> Result<u64, String> {
+    let config = Config::load();
+    let format = format_of(path).unwrap_or(config.image_format);
+    write_image(image, path, format, config.jpeg_quality)
+}
+
+/// The format a path's extension asks for, if it is one koma writes.
+fn format_of(path: &Path) -> Option<ImageFormat> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+        _ => None,
+    }
 }
 
 /// Copies `image` as PNG + TIFF, then the path as a string (all pasteboard
@@ -181,23 +232,70 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     }
 }
 
-/// The default file name: `koma-YYYYMMDD-HHMMSS.png` (local time).
+/// The default file name: `<prefix>-YYYYMMDD-HHMMSS.<ext>` (local time),
+/// using the configured prefix and image format.
 pub fn default_name() -> String {
-    let formatter = NSDateFormatter::new();
-    let format = NSString::from_str("yyyyMMdd-HHmmss");
-    formatter.setDateFormat(Some(&format));
-    let date = NSDate::now();
-    format!("koma-{}.png", formatter.stringFromDate(&date))
+    let config = Config::load();
+    default_name_for(&config.file_prefix, config.image_format)
 }
 
-/// Shows the native save panel for `image`. Returns the saved path, or
+/// The default name for a PNG hand-off (scrolling screenshots stream their
+/// final image through ImageIO as PNG).
+pub fn default_png_name() -> String {
+    let config = Config::load();
+    default_name_for(&config.file_prefix, ImageFormat::Png)
+}
+
+fn default_name_for(prefix: &str, format: ImageFormat) -> String {
+    let formatter = NSDateFormatter::new();
+    let date_format = NSString::from_str("yyyyMMdd-HHmmss");
+    formatter.setDateFormat(Some(&date_format));
+    let date = NSDate::now();
+    let prefix = sanitized_prefix(prefix);
+    format!(
+        "{prefix}-{}.{}",
+        formatter.stringFromDate(&date),
+        format.extension()
+    )
+}
+
+/// A file-name prefix safe on every file system: path separators, colons
+/// and control characters become `-`, and an empty prefix falls back to
+/// `koma`.
+fn sanitized_prefix(prefix: &str) -> String {
+    let prefix: String = prefix
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '\0') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        "koma".to_owned()
+    } else {
+        prefix.to_owned()
+    }
+}
+
+/// Shows the native save panel for `image`, starting in the configured
+/// save directory with the configured name. Returns the saved path, or
 /// `None` when the user cancelled.
 pub fn save_panel(image: &CGImage, default_name: &str) -> Option<PathBuf> {
     let mtm = MainThreadMarker::new().expect("the save panel is shown on the main thread");
+    let config = Config::load();
     let panel = NSSavePanel::savePanel(mtm);
     panel.setNameFieldStringValue(&NSString::from_str(default_name));
     panel.setTitle(Some(&NSString::from_str("保存截图")));
     panel.setPrompt(Some(&NSString::from_str("保存")));
+    let directory = config.save_dir_path();
+    if directory.is_dir() {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&directory.to_string_lossy()));
+        panel.setDirectoryURL(Some(&url));
+    }
     let response = panel.runModal();
     // NSModalResponseOK
     if response != 1 {
@@ -206,22 +304,23 @@ pub fn save_panel(image: &CGImage, default_name: &str) -> Option<PathBuf> {
     let url = panel.URL()?;
     let path = url.path()?;
     let path = PathBuf::from(path.to_string());
-    write_png(image, &path).ok()?;
+    write_capture(image, &path).ok()?;
     Some(path)
 }
 
 /// The temp directory both the AI-agent shortcut and the pin hand-off use.
 pub fn temp_dir() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("koma");
+    let dir = Config::load().temp_dir_path();
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     Ok(dir)
 }
 
-/// `/tmp/koma/koma-YYYYMMDD-HHMMSS.png`: no panel, one file, the absolute
-/// path on the clipboard, ready to paste into a coding agent.
+/// `<temp_dir>/<prefix>-YYYYMMDD-HHMMSS.<ext>`: no panel, one file in the
+/// configured format, the absolute path on the clipboard, ready to paste
+/// into a coding agent.
 pub fn temp_png(image: &CGImage) -> Result<PathBuf, String> {
     let path = temp_dir()?.join(default_name());
-    write_png(image, &path)?;
+    write_capture(image, &path)?;
     copy_text(&path.to_string_lossy())?;
     Ok(path)
 }
@@ -336,6 +435,45 @@ mod tests {
         assert!(name.starts_with("koma-"));
         assert!(name.ends_with(".png"));
         assert_eq!(name.len(), "koma-YYYYMMDD-HHMMSS.png".len());
+    }
+
+    #[test]
+    fn default_names_follow_the_prefix_and_format() {
+        let png = default_name_for("shot", ImageFormat::Png);
+        assert!(png.starts_with("shot-"));
+        assert!(png.ends_with(".png"));
+        let jpeg = default_name_for("shot", ImageFormat::Jpeg);
+        assert!(jpeg.starts_with("shot-"));
+        assert!(jpeg.ends_with(".jpg"));
+    }
+
+    #[test]
+    fn prefixes_are_filesystem_safe() {
+        assert_eq!(sanitized_prefix("a/b:c"), "a-b-c");
+        assert_eq!(sanitized_prefix("  shot  "), "shot");
+        assert_eq!(sanitized_prefix("   "), "koma");
+    }
+
+    #[test]
+    fn jpeg_encoding_writes_a_jpeg_file() {
+        let image = crate::sc::synthetic_frame(16, 16).expect("synthetic frame");
+        let path = std::env::temp_dir().join(format!("koma-jpeg-test-{}.jpg", std::process::id()));
+        let bytes = write_image(&image, &path, ImageFormat::Jpeg, 80).expect("jpeg write");
+        let data = std::fs::read(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(bytes, data.len() as u64);
+        assert!(
+            data.starts_with(&[0xff, 0xd8, 0xff]),
+            "not a JPEG: {data:?}"
+        );
+    }
+
+    #[test]
+    fn formats_are_inferred_from_extensions() {
+        assert_eq!(format_of(Path::new("x.PNG")), Some(ImageFormat::Png));
+        assert_eq!(format_of(Path::new("x.jpeg")), Some(ImageFormat::Jpeg));
+        assert_eq!(format_of(Path::new("x.jpg")), Some(ImageFormat::Jpeg));
+        assert_eq!(format_of(Path::new("x.txt")), None);
     }
 
     #[test]

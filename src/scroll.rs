@@ -557,7 +557,7 @@ impl Session {
         let budget = self.stitcher.borrow().config().compose_max_bytes;
         let result = if bytes <= budget {
             stitcher_to_cgimage(&mut self.stitcher.borrow_mut())
-                .and_then(|image| output::write_png(&image, &path).map(|_| ()))
+                .and_then(|image| output::write_capture(&image, &path).map(|_| ()))
         } else {
             self.stitcher.borrow_mut().finish_png(&path).map(|_| ())
         };
@@ -601,7 +601,7 @@ impl Session {
     /// on the clipboard (the agent hand-off).
     fn stream_temp_png(&self) -> Result<PathBuf, String> {
         let dir = output::temp_dir()?;
-        let path = dir.join(output::default_name());
+        let path = dir.join(output::default_png_name());
         self.stitcher.borrow_mut().finish_png(&path)?;
         output::copy_text(&path.to_string_lossy())?;
         Ok(path)
@@ -994,7 +994,7 @@ fn bar_origin(region: Rect, screen: Rect, size: (f64, f64), gap: f64) -> Point {
 fn choose_save_path() -> Option<PathBuf> {
     let mtm = MainThreadMarker::new()?;
     let panel = NSSavePanel::savePanel(mtm);
-    panel.setNameFieldStringValue(&NSString::from_str(&output::default_name()));
+    panel.setNameFieldStringValue(&NSString::from_str(&output::default_png_name()));
     panel.setTitle(Some(&NSString::from_str("保存滚动长截图")));
     panel.setPrompt(Some(&NSString::from_str("保存")));
     if panel.runModal() != 1 {

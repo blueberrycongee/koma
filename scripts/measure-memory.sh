@@ -10,8 +10,12 @@
 #      capture reports the shape count and the composed pixel size;
 #   4. pin: `koma --pin <png>` resident footprint, then its exit and the
 #      agent's return to baseline;
-#   5. OCR: `koma --ocr <png> --selftest` latency/peak footprint and the
-#      agent's return to baseline.
+#   5. OCR: `koma-helper --ocr <png> --selftest` latency/peak footprint and
+#      the agent's return to baseline;
+#   6. scroll: `koma-helper --scroll --selftest` stitches a synthetic long
+#      page end to end (no TCC) and exits; peak footprint + no residue;
+#   7. settings: `koma-helper --settings --selftest` opens the panel,
+#      round-trips the config and closes itself; peak footprint + no residue.
 #
 #   scripts/measure-memory.sh [path/to/koma]
 #
@@ -26,6 +30,8 @@
 #   KOMA_PIN_MAX_MIB     (default 24)    one pin's resident footprint gate
 #   KOMA_OCR_MAX_MS      (default 3000)  Vision recognition deadline (warm)
 #   KOMA_OCR_MAX_MIB     (default 256)   OCR helper peak footprint gate
+#   KOMA_SCROLL_MAX_MIB  (default 256)   scroll helper peak footprint gate
+#   KOMA_SETTINGS_MAX_MIB(default 192)   settings helper peak footprint gate
 #
 # The capture peak depends on the display's pixel count: one frozen frame is
 # W×H×4 bytes (3600×2338 ≈ 32 MiB here), plus the composed bitmap for the
@@ -43,11 +49,15 @@ AGENT_LOG="$LOG_DIR/agent.log"
 HELPER_LOG="$LOG_DIR/helper.log"
 PIN_LOG="$LOG_DIR/pin.log"
 OCR_LOG="$LOG_DIR/ocr.log"
+SCROLL_LOG="$LOG_DIR/scroll.log"
+SETTINGS_LOG="$LOG_DIR/settings.log"
 LAT_MAX_MS="${KOMA_LATENCY_MAX_MS:-200}"
 PEAK_MAX_MIB="${KOMA_CAPTURE_MAX_MIB:-96}"
 PIN_MAX_MIB="${KOMA_PIN_MAX_MIB:-24}"
 OCR_MAX_MS="${KOMA_OCR_MAX_MS:-3000}"
 OCR_MAX_MIB="${KOMA_OCR_MAX_MIB:-256}"
+SCROLL_MAX_MIB="${KOMA_SCROLL_MAX_MIB:-256}"
+SETTINGS_MAX_MIB="${KOMA_SETTINGS_MAX_MIB:-192}"
 
 if [ ! -x "$BIN" ]; then
     echo "missing $BIN (cargo build --release --bins first)" >&2
@@ -87,6 +97,8 @@ peak_footprint() {
 cleanup() {
     [ -n "${HELPER_PID:-}" ] && kill "$HELPER_PID" 2>/dev/null
     [ -n "${PIN_PID:-}" ] && kill "$PIN_PID" 2>/dev/null
+    [ -n "${SCROLL_PID:-}" ] && kill "$SCROLL_PID" 2>/dev/null
+    [ -n "${SETTINGS_PID:-}" ] && kill "$SETTINGS_PID" 2>/dev/null
     [ -n "${AGENT_PID:-}" ] && kill "$AGENT_PID" 2>/dev/null
 }
 trap cleanup EXIT
@@ -254,13 +266,56 @@ else
     OCR_FAILED=1
 fi
 
+# --- 6. Scroll: synthetic long page, stitched and encoded -----------------
+SCROLL_PEAK=0
+SCROLL_STATUS=1
+SCROLL_LINE=""
+RUST_LOG=info "$HELPER" --scroll --selftest >"$SCROLL_LOG" 2>&1 &
+SCROLL_PID=$!
+SCROLL_PEAK=$(peak_footprint "$SCROLL_PID")
+wait "$SCROLL_PID"
+SCROLL_STATUS=$?
+SCROLL_PID=
+SCROLL_LINE=$(grep -o 'scroll-selftest: PASS.*' "$SCROLL_LOG" | tail -1)
+if [ "$SCROLL_STATUS" -eq 0 ] && [ -n "$SCROLL_LINE" ]; then
+    echo "scroll helper:    $SCROLL_LINE"
+    echo "scroll peak:      footprint $(mib "$SCROLL_PEAK") MiB (exited 0)"
+else
+    echo "FAIL: scroll selftest exited $SCROLL_STATUS; log:" >&2
+    tail -20 "$SCROLL_LOG" >&2
+fi
+sleep 0.6
+AGENT_SCROLL=$(footprint_bytes "$AGENT_PID")
+echo "agent after scroll: footprint $(mib "$AGENT_SCROLL") MiB"
+
+# --- 7. Settings: the panel opens, the config round-trips, it closes ------
+SETTINGS_PEAK=0
+SETTINGS_STATUS=1
+RUST_LOG=info "$HELPER" --settings --selftest >"$SETTINGS_LOG" 2>&1 &
+SETTINGS_PID=$!
+SETTINGS_PEAK=$(peak_footprint "$SETTINGS_PID")
+wait "$SETTINGS_PID"
+SETTINGS_STATUS=$?
+SETTINGS_PID=
+SETTINGS_OK=$(grep -c 'settings selftest: config read/write/fallback/reload all passed' "$SETTINGS_LOG")
+if [ "$SETTINGS_STATUS" -eq 0 ] && [ "$SETTINGS_OK" -ge 1 ]; then
+    echo "settings helper:  config round trip PASS, footprint $(mib "$SETTINGS_PEAK") MiB (exited 0)"
+else
+    echo "FAIL: settings selftest exited $SETTINGS_STATUS; log:" >&2
+    tail -20 "$SETTINGS_LOG" >&2
+fi
+sleep 0.6
+AGENT_SETTINGS=$(footprint_bytes "$AGENT_PID")
+echo "agent after settings: footprint $(mib "$AGENT_SETTINGS") MiB"
+
 echo
 
-# --- 6. Gates -------------------------------------------------------------
+# --- 8. Gates -------------------------------------------------------------
 status=0
-# 15 MiB = 15728640 bytes.
-if [ "$AGENT_IDLE" -gt 15728640 ]; then
-    echo "FAIL: the agent is above 15 MiB"
+# 12 MiB = 12582912 bytes: the two-binary launcher's measured band is
+# 10.9–12.0 MiB, so this is the documented ceiling.
+if [ "$AGENT_IDLE" -gt 12582912 ]; then
+    echo "FAIL: the agent is above 12 MiB"
     status=1
 fi
 if [ "$KEPT" -gt 524288 ]; then
@@ -322,12 +377,38 @@ if [ -n "${AGENT_OCR:-}" ] && [ $((AGENT_OCR - AGENT_IDLE)) -gt 524288 ]; then
     echo "FAIL: the agent grew by $(mib $((AGENT_OCR - AGENT_IDLE))) MiB after OCR"
     status=1
 fi
+if [ "$SCROLL_STATUS" -ne 0 ] || [ -z "$SCROLL_LINE" ]; then
+    echo "FAIL: the scrolling long-screenshot selftest did not pass"
+    status=1
+fi
+SCROLL_LIMIT=$((SCROLL_MAX_MIB * 1048576))
+if [ "${SCROLL_PEAK:-0}" -gt "$SCROLL_LIMIT" ]; then
+    echo "FAIL: the scroll helper used $(mib "$SCROLL_PEAK") MiB, above ${SCROLL_MAX_MIB} MiB"
+    status=1
+fi
+if [ -n "${AGENT_SCROLL:-}" ] && [ $((AGENT_SCROLL - AGENT_IDLE)) -gt 524288 ]; then
+    echo "FAIL: the agent grew by $(mib $((AGENT_SCROLL - AGENT_IDLE))) MiB after the scroll helper"
+    status=1
+fi
+if [ "$SETTINGS_STATUS" -ne 0 ] || [ "${SETTINGS_OK:-0}" -lt 1 ]; then
+    echo "FAIL: the settings panel selftest did not pass"
+    status=1
+fi
+SETTINGS_LIMIT=$((SETTINGS_MAX_MIB * 1048576))
+if [ "${SETTINGS_PEAK:-0}" -gt "$SETTINGS_LIMIT" ]; then
+    echo "FAIL: the settings helper used $(mib "$SETTINGS_PEAK") MiB, above ${SETTINGS_MAX_MIB} MiB"
+    status=1
+fi
+if [ -n "${AGENT_SETTINGS:-}" ] && [ $((AGENT_SETTINGS - AGENT_IDLE)) -gt 524288 ]; then
+    echo "FAIL: the agent grew by $(mib $((AGENT_SETTINGS - AGENT_IDLE))) MiB after the settings panel"
+    status=1
+fi
 # Helpers delete their hand-off images; nothing may be left behind.
 if ls /tmp/koma/pin-*.png >/dev/null 2>&1; then
     echo "FAIL: the pin left its hand-off file behind"
     status=1
 fi
 if [ "$status" -eq 0 ]; then
-    echo "PASS: overlay ${LAT_MS} ms, annotated capture ≤ ${PEAK_MAX_MIB} MiB, pin steady ≤ ${PIN_MAX_MIB} MiB, Vision ${OCR_MS} ms, resident ≤ 15 MiB, no residue"
+    echo "PASS: overlay ${LAT_MS} ms, annotated capture ≤ ${PEAK_MAX_MIB} MiB, pin steady ≤ ${PIN_MAX_MIB} MiB, Vision ${OCR_MS} ms, scroll + settings selftests, resident ≤ 12 MiB, no residue"
 fi
 exit "$status"

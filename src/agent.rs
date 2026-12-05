@@ -25,14 +25,14 @@ use std::{
 // the AppKit/Foundation features it names in Cargo.toml, so its dependency
 // graph stays the tiny one the memory budget is built on.
 use objc2::{
-    MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
-    runtime::Sel, sel,
+    AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+    runtime::AnyObject, runtime::Sel, sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem, NSStatusBar,
-    NSStatusBarButton, NSVariableStatusItemLength,
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSImage,
+    NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton, NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer};
+use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSSize, NSString, NSTimer};
 
 use crate::config;
 
@@ -219,7 +219,19 @@ pub fn run() -> std::process::ExitCode {
 
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = status.button(mtm) {
-        button.setTitle(&NSString::from_str("koma"));
+        // A template image (a black shape plus alpha) lets AppKit invert it
+        // for light/dark menu bars and pick the @2x file on Retina displays.
+        // Without the asset (a dev checkout of the source alone) the text
+        // label keeps the menu bar item visible.
+        if let Some(image) = menubar_image() {
+            image.setSize(NSSize::new(18.0, 18.0));
+            image.setTemplate(true);
+            button.setImage(Some(&image));
+            button.setImagePosition(NSCellImagePosition::ImageOnly);
+            button.setTitle(&NSString::from_str(""));
+        } else {
+            button.setTitle(&NSString::from_str("koma"));
+        }
         button.setToolTip(Some(&NSString::from_str(&format!(
             "koma — 极低内存截图（{hotkey_label}）"
         ))));
@@ -253,6 +265,51 @@ pub fn run() -> std::process::ExitCode {
     drop(menu);
     drop(target);
     std::process::ExitCode::SUCCESS
+}
+
+/// The menu-bar template icon: `NSBundle` first (AppKit resolves the
+/// `@2x` representation by name), then the bundle-relative Resources path
+/// and the in-checkout `assets/` directory so `cargo run` shows the icon
+/// too.
+fn menubar_image() -> Option<Retained<NSImage>> {
+    let name = NSString::from_str("menubar-template");
+    if let Some(image) = NSImage::imageNamed(&name) {
+        log::info!("agent: menu bar icon from the main bundle");
+        return Some(image);
+    }
+    for path in menubar_candidates() {
+        if !path.is_file() {
+            continue;
+        }
+        let file = NSString::from_str(&path.to_string_lossy());
+        if let Some(image) = NSImage::initWithContentsOfFile(NSImage::alloc(), &file) {
+            log::info!("agent: menu bar icon from {}", path.display());
+            return Some(image);
+        }
+    }
+    log::info!("agent: no menubar-template.png found; falling back to the text label");
+    None
+}
+
+/// Where the menu-bar icon may live: `Contents/Resources/` in a bundle, and
+/// `assets/` two levels above `target/release/koma` in a checkout.
+fn menubar_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let bundle = NSBundle::mainBundle();
+    if let Some(path) = bundle.pathForResource_ofType(
+        Some(&NSString::from_str("menubar-template")),
+        Some(&NSString::from_str("png")),
+    ) {
+        paths.push(PathBuf::from(path.to_string()));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        paths.push(dir.join("../Resources/menubar-template.png"));
+        paths.push(dir.join("../../assets/menubar-template.png"));
+        paths.push(dir.join("../../../assets/menubar-template.png"));
+    }
+    paths
 }
 
 /// An `NSMenuItem` that calls `action` on `target`.
