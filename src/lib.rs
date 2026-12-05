@@ -15,6 +15,8 @@
 //! The architecture and the memory budget are in `docs/architecture.md`;
 //! the measured split and its limits are in `docs/memory-profile.md`.
 
+mod stitch;
+
 #[cfg(target_os = "macos")]
 mod annotations;
 #[cfg(target_os = "macos")]
@@ -51,6 +53,8 @@ mod sc;
 #[cfg(target_os = "macos")]
 mod screens;
 #[cfg(target_os = "macos")]
+mod scroll;
+#[cfg(target_os = "macos")]
 mod session;
 #[cfg(target_os = "macos")]
 mod settings_app;
@@ -72,7 +76,9 @@ pub fn run() -> std::process::ExitCode {
         permission::probe(out.as_deref());
         return std::process::ExitCode::SUCCESS;
     }
-    if args.iter().any(|arg| arg == "--capture") {
+    if args.iter().any(|arg| arg == "--scroll") {
+        scroll::run_scroll(&args)
+    } else if args.iter().any(|arg| arg == "--capture") {
         capture_app::run_capture()
     } else if let Some(index) = args.iter().position(|arg| arg == "--ocr") {
         let path = args.get(index + 1).map(std::path::PathBuf::from);
