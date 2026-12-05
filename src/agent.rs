@@ -29,8 +29,9 @@ use objc2::{
     runtime::AnyObject, runtime::Sel, sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSImage,
-    NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton, NSVariableStatusItemLength,
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSCellImagePosition,
+    NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton,
+    NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSSize, NSString, NSTimer};
 
@@ -44,7 +45,7 @@ static HOTKEYS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static LAST_RELOAD_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// The Capture Screen item, whose title carries the active shortcut.
+    /// The capture item, whose key equivalent carries the active shortcut.
     static CAPTURE_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     /// The status item's button, whose tooltip carries it too.
     static STATUS_BUTTON: RefCell<Option<Retained<NSStatusBarButton>>> = const { RefCell::new(None) };
@@ -71,19 +72,9 @@ define_class!(
             spawn_capture();
         }
 
-        #[unsafe(method(openPanel:))]
-        fn open_panel(&self, _sender: Option<&NSMenuItem>) {
-            spawn_helper("--m0-panel");
-        }
-
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&NSMenuItem>) {
             spawn_settings();
-        }
-
-        #[unsafe(method(printFootprint:))]
-        fn print_footprint(&self, _sender: Option<&NSMenuItem>) {
-            log_footprint("agent");
         }
 
         #[unsafe(method(tick:))]
@@ -179,43 +170,40 @@ pub fn run() -> std::process::ExitCode {
     let settings = config::Config::load();
     LAST_RELOAD_EPOCH.store(config::reload_epoch(), Ordering::Relaxed);
     let hotkey = install_hotkey(settings.hotkey);
-    let hotkey_label = hotkey
-        .map(|hotkey| hotkey.label())
-        .unwrap_or_else(|| "无可用快捷键".to_owned());
+    let hotkey_label = shortcut_label(hotkey);
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("koma"));
+    // Three items, the way a first-class macOS utility orders them: the
+    // task, the settings, the exit. Everything else koma can do is a
+    // command-line role for scripts and tests, not a menu entry.
     let capture = action_item(
         mtm,
-        &format!("截取屏幕 / Capture Screen   {hotkey_label}"),
+        CAPTURE_TITLE,
         sel!(captureScreen:),
         &target,
         "",
+        NSEventModifierFlags::Command,
     );
+    show_shortcut(&capture, hotkey);
     menu.addItem(&capture);
     CAPTURE_ITEM.with(|item| *item.borrow_mut() = Some(capture));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    menu.addItem(&action_item(
-        mtm,
-        "打开 M0 诊断面板",
-        sel!(openPanel:),
-        &target,
-        "",
-    ));
     menu.addItem(&action_item(
         mtm,
         "设置…",
         sel!(openSettings:),
         &target,
         ",",
-    ));
-    menu.addItem(&action_item(
-        mtm,
-        "记录内存基线",
-        sel!(printFootprint:),
-        &target,
-        "",
+        NSEventModifierFlags::Command,
     ));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    menu.addItem(&action_item(mtm, "退出 koma", sel!(quitKoma:), &target, ""));
+    menu.addItem(&action_item(
+        mtm,
+        "退出 koma",
+        sel!(quitKoma:),
+        &target,
+        "q",
+        NSEventModifierFlags::Command,
+    ));
 
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = status.button(mtm) {
@@ -232,9 +220,7 @@ pub fn run() -> std::process::ExitCode {
         } else {
             button.setTitle(&NSString::from_str("koma"));
         }
-        button.setToolTip(Some(&NSString::from_str(&format!(
-            "koma — 极低内存截图（{hotkey_label}）"
-        ))));
+        button.setToolTip(Some(&NSString::from_str(&tooltip(hotkey))));
         button.setAccessibilityLabel(Some(&NSString::from_str("koma")));
         STATUS_BUTTON.with(|slot| *slot.borrow_mut() = Some(button));
     }
@@ -312,16 +298,19 @@ fn menubar_candidates() -> Vec<PathBuf> {
     paths
 }
 
-/// An `NSMenuItem` that calls `action` on `target`.
+/// An `NSMenuItem` that calls `action` on `target`. `key` is AppKit's key
+/// equivalent and `modifiers` its mask, the pair AppKit draws right-aligned
+/// in grey (`⌘,`), so koma never spells a shortcut into a title.
 fn action_item(
     mtm: MainThreadMarker,
     title: &str,
     action: Sel,
     target: &MenuTarget,
     key: &str,
+    modifiers: NSEventModifierFlags,
 ) -> Retained<NSMenuItem> {
-    // SAFETY: AppKit's initializer, a valid selector and an empty key
-    // equivalent (the status item's menu has no key window).
+    // SAFETY: AppKit's initializer, a valid selector and a single-character
+    // key equivalent (empty while a fallback is still being chosen).
     let item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
@@ -332,7 +321,129 @@ fn action_item(
     };
     // SAFETY: `target` answers every action above and outlives the menu.
     unsafe { item.setTarget(Some(target as &AnyObject)) };
+    item.setKeyEquivalentModifierMask(modifiers);
     item
+}
+
+/// The menu item that starts a capture. Its title is just the task; the
+/// active global shortcut is the item's key equivalent, which AppKit draws
+/// itself.
+const CAPTURE_TITLE: &str = "截图";
+
+/// Puts `active` on the capture item as AppKit's key equivalent, or clears
+/// it when every candidate shortcut was taken.
+fn show_shortcut(item: &NSMenuItem, active: Option<config::Hotkey>) {
+    match active.and_then(menu_shortcut) {
+        Some((key, modifiers)) => {
+            item.setKeyEquivalent(&NSString::from_str(&key));
+            item.setKeyEquivalentModifierMask(modifiers);
+        }
+        None => {
+            item.setKeyEquivalent(&NSString::from_str(""));
+            item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        }
+    }
+}
+
+/// The status button's tooltip, the one place the shortcut is also readable
+/// without opening the menu.
+fn tooltip(active: Option<config::Hotkey>) -> String {
+    match active {
+        Some(hotkey) => format!("koma — 截图（{}）", hotkey.label()),
+        None => "koma — 截图".to_owned(),
+    }
+}
+
+/// The active shortcut for logs, or the reason there is none.
+fn shortcut_label(active: Option<config::Hotkey>) -> String {
+    active
+        .map(|hotkey| hotkey.label())
+        .unwrap_or_else(|| "无可用快捷键".to_owned())
+}
+
+/// AppKit's key equivalent for a Carbon shortcut: the single character it
+/// draws in the shortcut column and the modifier glyphs it prints before
+/// it, in the same order and spelling as `Hotkey::label` (`⌃⌥⇧⌘`).
+fn menu_shortcut(hotkey: config::Hotkey) -> Option<(String, NSEventModifierFlags)> {
+    let mut key = key_equivalent(hotkey.key_code)?;
+    let mut modifiers = NSEventModifierFlags::empty();
+    if hotkey.modifiers & config::MOD_CONTROL != 0 {
+        modifiers |= NSEventModifierFlags::Control;
+    }
+    if hotkey.modifiers & config::MOD_OPTION != 0 {
+        modifiers |= NSEventModifierFlags::Option;
+    }
+    if hotkey.modifiers & config::MOD_SHIFT != 0 {
+        modifiers |= NSEventModifierFlags::Shift;
+        // AppKit matches a shifted key against the character it produces.
+        key = shifted_key(&key);
+    }
+    if hotkey.modifiers & config::MOD_CMD != 0 {
+        modifiers |= NSEventModifierFlags::Command;
+    }
+    Some((key, modifiers))
+}
+
+/// The single character AppKit draws for a Carbon virtual key code. The
+/// names come from `config::key_name`, so the menu and the settings panel
+/// can never disagree about which key a code is.
+fn key_equivalent(key_code: u32) -> Option<String> {
+    let name = config::key_name(key_code)?;
+    Some(match name {
+        "Minus" => "-".to_owned(),
+        "Equal" => "=".to_owned(),
+        "BracketLeft" => "[".to_owned(),
+        "BracketRight" => "]".to_owned(),
+        "Backslash" => "\\".to_owned(),
+        "Semicolon" => ";".to_owned(),
+        "Quote" => "'".to_owned(),
+        "Comma" => ",".to_owned(),
+        "Period" => ".".to_owned(),
+        "Slash" => "/".to_owned(),
+        "Backquote" => "`".to_owned(),
+        "Return" | "Enter" => "\r".to_owned(),
+        "Tab" => "\t".to_owned(),
+        "Space" => " ".to_owned(),
+        "Escape" => "\u{1b}".to_owned(),
+        "Backspace" => "\u{8}".to_owned(),
+        // AppKit's function-key characters: it draws these as ⌦, ↖, ↘, ⇞,
+        // ⇟ and the arrow glyphs.
+        "ForwardDelete" => "\u{f728}".to_owned(),
+        "Home" => "\u{f729}".to_owned(),
+        "End" => "\u{f72b}".to_owned(),
+        "PageUp" => "\u{f72c}".to_owned(),
+        "PageDown" => "\u{f72d}".to_owned(),
+        "Left" => "\u{f702}".to_owned(),
+        "Right" => "\u{f703}".to_owned(),
+        "Up" => "\u{f700}".to_owned(),
+        "Down" => "\u{f701}".to_owned(),
+        // Letters and digits, and F1…F20 on AppKit's NSF1FunctionKey…
+        single if single.len() == 1 => single.to_ascii_lowercase(),
+        function => {
+            let number: u32 = function.strip_prefix('F')?.parse().ok()?;
+            char::from_u32(0xF704 + number - 1)?.to_string()
+        }
+    })
+}
+
+/// The character `key` produces with Shift held, which is what AppKit
+/// compares a shifted key equivalent against (US layout, like koma's codes).
+fn shifted_key(key: &str) -> String {
+    let shifted = match key {
+        "-" => "_",
+        "=" => "+",
+        "[" => "{",
+        "]" => "}",
+        "\\" => "|",
+        ";" => ":",
+        "'" => "\"",
+        "," => "<",
+        "." => ">",
+        "/" => "?",
+        "`" => "~",
+        _ => return key.to_ascii_uppercase(),
+    };
+    shifted.to_owned()
 }
 
 /// Launches the sibling `koma-helper` with `args` and waits for it: the
@@ -687,21 +798,18 @@ fn apply_config() {
     let config = config::Config::load();
     clear_hotkeys();
     let active = install_hotkey(config.hotkey);
-    let label = active
-        .map(|hotkey| hotkey.label())
-        .unwrap_or_else(|| "无可用快捷键".to_owned());
-    let title = format!("截取屏幕 / Capture Screen   {label}");
+    let label = shortcut_label(active);
     CAPTURE_ITEM.with(|slot| {
         let slot = slot.borrow();
         if let Some(item) = slot.as_ref() {
-            item.setTitle(&NSString::from_str(&title));
+            show_shortcut(item, active);
         }
     });
-    let tooltip = format!("koma — 极低内存截图（{label}）");
+    let tip = tooltip(active);
     STATUS_BUTTON.with(|slot| {
         let slot = slot.borrow();
         if let Some(button) = slot.as_ref() {
-            button.setToolTip(Some(&NSString::from_str(&tooltip)));
+            button.setToolTip(Some(&NSString::from_str(&tip)));
         }
     });
     log::info!("agent: reloaded config; shortcut {label}");
@@ -717,4 +825,63 @@ fn reload_if_changed() {
     LAST_RELOAD_EPOCH.store(epoch, Ordering::Relaxed);
     log::info!("agent: config reload requested");
     apply_config();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_and_digits_become_lowercase_key_equivalents() {
+        // Carbon key codes, not alphabetical order.
+        assert_eq!(key_equivalent(0x00).as_deref(), Some("a"));
+        assert_eq!(key_equivalent(0x08).as_deref(), Some("c"));
+        assert_eq!(key_equivalent(0x2E).as_deref(), Some("m"));
+        assert_eq!(key_equivalent(0x1D).as_deref(), Some("0"));
+        assert_eq!(key_equivalent(0x12).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn named_and_function_keys_use_app_kits_characters() {
+        assert_eq!(key_equivalent(0x31).as_deref(), Some(" "));
+        assert_eq!(key_equivalent(0x24).as_deref(), Some("\r"));
+        assert_eq!(key_equivalent(0x33).as_deref(), Some("\u{8}"));
+        assert_eq!(key_equivalent(0x75).as_deref(), Some("\u{f728}"));
+        assert_eq!(key_equivalent(0x7E).as_deref(), Some("\u{f700}"));
+        assert_eq!(key_equivalent(0x7A).as_deref(), Some("\u{f704}"));
+        assert_eq!(key_equivalent(0x6F).as_deref(), Some("\u{f70f}"));
+        assert_eq!(key_equivalent(0x10F), None);
+    }
+
+    #[test]
+    fn the_default_hotkey_draws_as_control_command_a() {
+        let (key, modifiers) = menu_shortcut(config::DEFAULT_HOTKEY).expect("a menu equivalent");
+        assert_eq!(key, "a");
+        assert_eq!(
+            modifiers,
+            NSEventModifierFlags::Control | NSEventModifierFlags::Command
+        );
+    }
+
+    #[test]
+    fn shift_produces_the_shifted_character_and_glyph() {
+        // ⌃⇧A is a preset: AppKit matches the uppercase character.
+        let (key, modifiers) =
+            menu_shortcut(config::Hotkey::PRESETS[2]).expect("a menu equivalent");
+        assert_eq!(key, "A");
+        assert_eq!(
+            modifiers,
+            NSEventModifierFlags::Control | NSEventModifierFlags::Shift
+        );
+        assert_eq!(shifted_key("-"), "_");
+        assert_eq!(shifted_key("["), "{");
+        assert_eq!(shifted_key("0"), "0");
+    }
+
+    #[test]
+    fn the_menu_tooltip_names_the_active_shortcut() {
+        assert_eq!(tooltip(Some(config::DEFAULT_HOTKEY)), "koma — 截图（⌃⌘A）");
+        assert_eq!(tooltip(None), "koma — 截图");
+        assert_eq!(shortcut_label(None), "无可用快捷键");
+    }
 }
