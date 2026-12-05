@@ -6,28 +6,26 @@
 //! about 5 MB of WindowServer/Core Animation state behind after it closes;
 //! a resident screenshot tool that opened its overlay in-process could
 //! therefore never return to its 10–15 MB idle baseline. koma's overlay,
-//! pin and settings windows live in short-lived helper processes (this same
-//! binary with `--capture`, later `--pins`, `--settings`), which exit when
+//! pin and settings windows live in short-lived `koma-helper` processes
+//! (spawned with `--capture`, later `--pins`, `--settings`), which exit when
 //! their last window closes.
 
 use std::{
     ffi::c_void,
+    path::PathBuf,
     ptr,
     sync::{Mutex, OnceLock},
 };
 
-use nsh_platform_macos::{
-    objc2::{
-        MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
-        runtime::Sel, sel,
-    },
-    objc2_app_kit::{
-        NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem,
-        NSStatusBar, NSVariableStatusItemLength,
-    },
-    objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer},
-    perf::ProcessSampler,
+use objc2::{
+    MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
+    runtime::Sel, sel,
 };
+use objc2_app_kit::{
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem, NSStatusBar,
+    NSVariableStatusItemLength,
+};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer};
 
 /// One candidate global shortcut. WeChat's screenshot shortcut is ⌃⌘A;
 /// when the system or WeChat already holds it, koma falls back in order.
@@ -123,8 +121,62 @@ impl MenuTarget {
     }
 }
 
+/// Installs the launcher's logger. It is deliberately tiny: the resident
+/// binary must not carry `env_logger`'s filter parser, ANSI styling and
+/// timestamp machinery for four startup lines. `RUST_LOG=info` (or
+/// `koma=debug`) selects the level; the launcher default is info, like the
+/// helper.
+pub fn init_logging() {
+    let level = match std::env::var("RUST_LOG").ok().as_deref() {
+        Some(value) if value.contains("trace") => log::LevelFilter::Trace,
+        Some(value) if value.contains("debug") => log::LevelFilter::Debug,
+        Some(value) if value.contains("info") => log::LevelFilter::Info,
+        Some(value) if value.contains("off") => log::LevelFilter::Off,
+        _ => log::LevelFilter::Info,
+    };
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(level);
+}
+
+struct LauncherLogger;
+
+static LOGGER: LauncherLogger = LauncherLogger;
+
+impl log::Log for LauncherLogger {
+    fn enabled(&self, _metadata: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        if record.level() <= log::max_level() {
+            eprintln!("[{} {}] {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 /// Runs the agent. Must be called on the main thread.
 pub fn run() -> std::process::ExitCode {
+    // A helper role on this command line is forwarded to the sibling
+    // `koma-helper` before any AppKit state exists, so `Koma.app/Contents/
+    // MacOS/koma --capture` keeps working while the resident launcher stays
+    // lean. The real agent is started with no arguments. Unknown arguments
+    // (LaunchServices used to pass `-psn_…`) are ignored rather than treated
+    // as a helper role, so the menu bar item always appears.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--capture" | "--pin" | "--ocr" | "--m0-panel" | "--tcc-probe"
+        )
+    }) {
+        return forward_to_helper(&args);
+    }
+    if !args.is_empty() {
+        log::warn!("agent: ignoring unknown arguments {args:?}");
+    }
+
     let mtm = MainThreadMarker::new().expect("the agent runs on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -217,9 +269,36 @@ fn action_item(
     item
 }
 
-/// Launches this executable in `role`, detached from the agent, with its
-/// output going to the same log destination.
-fn spawn_helper(role: &str) -> Option<std::process::Child> {
+/// Launches the sibling `koma-helper` with `args` and waits for it: the
+/// command-line compatibility path for scripts and `--tcc-probe`.
+fn forward_to_helper(args: &[String]) -> std::process::ExitCode {
+    let Some(helper) = helper_path() else {
+        return std::process::ExitCode::FAILURE;
+    };
+    log::info!("agent: forwarding {:?} to {}", args, helper.display());
+    match std::process::Command::new(&helper).args(args).status() {
+        Ok(status) => match status.code() {
+            Some(code) => std::process::ExitCode::from(code as u8),
+            None => std::process::ExitCode::FAILURE,
+        },
+        Err(e) => {
+            log::error!("agent: cannot run {}: {e}", helper.display());
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// The path of the sibling helper in the same directory as this executable
+/// (both live in `Koma.app/Contents/MacOS/` in a bundle, or in
+/// `target/release/` in a checkout). `KOMA_HELPER` overrides it for tests.
+fn helper_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("KOMA_HELPER") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+        log::warn!("agent: KOMA_HELPER={} is not a file", path.display());
+    }
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
@@ -227,13 +306,33 @@ fn spawn_helper(role: &str) -> Option<std::process::Child> {
             return None;
         }
     };
-    match std::process::Command::new(&exe).arg(role).spawn() {
+    let helper = exe.parent()?.join("koma-helper");
+    if helper.is_file() {
+        Some(helper)
+    } else {
+        log::error!(
+            "agent: missing helper at {} (build the koma-helper bin or set KOMA_HELPER)",
+            helper.display()
+        );
+        None
+    }
+}
+
+/// Launches `koma-helper` in `role`, detached from the agent, with its
+/// output going to the same log destination.
+fn spawn_helper(role: &str) -> Option<std::process::Child> {
+    let helper = helper_path()?;
+    match std::process::Command::new(&helper).arg(role).spawn() {
         Ok(child) => {
-            log::info!("agent: spawned {role} helper (pid {})", child.id());
+            log::info!(
+                "agent: spawned {role} helper {} (pid {})",
+                helper.display(),
+                child.id()
+            );
             Some(child)
         }
         Err(e) => {
-            log::error!("agent: cannot spawn {role}: {e}");
+            log::error!("agent: cannot spawn {role} from {}: {e}", helper.display());
             None
         }
     }
@@ -269,12 +368,45 @@ fn spawn_capture() {
 }
 
 /// Logs the agent's physical footprint, the number the memory budget is
-/// judged by.
+/// judged by. `TASK_VM_INFO` is the same field Activity Monitor calls
+/// "Memory" and `footprint(1)` calls `phys_footprint`; it leaves out the
+/// clean, shared framework pages that dominate RSS.
 fn log_footprint(why: &str) {
-    let sample = ProcessSampler::new().sample();
-    if let Some(bytes) = sample.memory {
+    if let Some(bytes) = phys_footprint() {
         log::info!("{why}: phys_footprint ≈ {:.2} MB", bytes as f64 / 1048576.0);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn phys_footprint() -> Option<u64> {
+    /// `struct task_vm_info` (`mach/task_info.h`) up to `phys_footprint`,
+    /// the fields `TASK_VM_INFO_REV1_COUNT` covers. The `libc` crate does
+    /// not declare the struct.
+    #[repr(C)]
+    struct TaskVmInfo {
+        before: [u64; 18],
+        phys_footprint: u64,
+    }
+    unsafe extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+    }
+    const TASK_VM_INFO: libc::task_flavor_t = 22;
+    const _: () = assert!(std::mem::size_of::<TaskVmInfo>() == 152);
+    let words = std::mem::size_of::<TaskVmInfo>() / std::mem::size_of::<libc::natural_t>();
+    let mut count = words as libc::mach_msg_type_number_t;
+    let mut info = std::mem::MaybeUninit::<TaskVmInfo>::uninit();
+    // SAFETY: `mach_task_self_` is set before any code runs; `info` has room
+    // for `count` words and `count` says how many were written.
+    let status = unsafe {
+        libc::task_info(
+            mach_task_self_,
+            TASK_VM_INFO,
+            info.as_mut_ptr().cast::<libc::integer_t>(),
+            &mut count,
+        )
+    };
+    (status == libc::KERN_SUCCESS && count as usize == words)
+        .then(|| unsafe { info.assume_init() }.phys_footprint)
 }
 
 // Carbon's hot keys (RegisterEventHotKey): the one system-wide shortcut API

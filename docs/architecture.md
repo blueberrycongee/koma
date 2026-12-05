@@ -7,6 +7,13 @@
 > `nsh 0.8.0 (96acc34 nightly 2026-12-02)`；NSH 源码
 > `/Users/blueberrycongee/blueberrycongee/nsh`；koma 通过
 > `../nsh/crates/...` 的 Cargo path 依赖构建。
+>
+> **M3 备注（双二进制）**：本分支把常驻进程拆成 `koma` launcher 与
+> `koma-helper`。launcher 二进制 0.34 MiB、裸目录 footprint 10.94–11.02 MiB、
+> bundle 内 11.74–11.88 MiB；30 ms 启动目标被实测否决（AppKit 地板
+> ~69–75 ms）。下面 M0/M1/M2 的“一个二进制”描述和数字保留为历史基线，
+> M3 的 `footprint`/`vmmap` 解剖、profile 实验与 TCC 证据见
+> [`memory-profile.md`](memory-profile.md)。
 
 ## 0. 结论（TL;DR）
 

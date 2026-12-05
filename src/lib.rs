@@ -1,18 +1,20 @@
 //! koma — an ultra-low-memory macOS screenshot tool.
 //!
-//! Two process roles, one binary:
+//! This crate is the **helper** half: every NSH window, ScreenCaptureKit
+//! frame, annotation, pin and Vision request. It is linked into
+//! `koma-helper`, never into the resident `koma` launcher (whose source is
+//! `src/main.rs` + `src/agent.rs`), so the idle process does not map NSH or
+//! the heavy Apple frameworks at all.
 //!
-//! - the resident **agent** (no arguments): an `NSStatusItem`, a Carbon
-//!   hot key and process management, with no NSH engine and no window;
-//! - short-lived **helpers** (`--m0-panel` today, `--capture`, `--pins`,
-//!   `--settings` later): NSH + AppKit windows for capture, pins and
-//!   settings. They exit when their last window closes, so the resident
-//!   process keeps its 10–15 MB baseline and no buffer survives a task.
+//! The resident launcher starts one helper per task (capture, M0 panel,
+//! pin, OCR); each exits when its last window closes, so no buffer
+//! survives a task and the launcher keeps its low baseline. The helper
+//! roles are selected by the usual `--capture`, `--pin`, `--ocr` and
+//! `--m0-panel` arguments.
 //!
-//! The architecture and the memory budget are in `docs/architecture.md`.
+//! The architecture and the memory budget are in `docs/architecture.md`;
+//! the measured split and its limits are in `docs/memory-profile.md`.
 
-#[cfg(target_os = "macos")]
-mod agent;
 #[cfg(target_os = "macos")]
 mod annotations;
 #[cfg(target_os = "macos")]
@@ -71,7 +73,11 @@ pub fn run() -> std::process::ExitCode {
     } else if args.iter().any(|arg| arg == "--m0-panel") {
         app::run_panel()
     } else {
-        agent::run()
+        eprintln!(
+            "koma-helper: this is the on-demand helper; run `koma` for the menu-bar app\n\
+             usage: koma-helper --capture | --pin <png> … | --ocr <png> | --m0-panel | --tcc-probe [out]"
+        );
+        std::process::ExitCode::FAILURE
     }
 }
 
