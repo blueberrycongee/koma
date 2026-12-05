@@ -21,7 +21,9 @@ use objc2_core_text::{
     CTFont, CTFontUIFontType, CTLine, kCTFontAttributeName, kCTForegroundColorAttributeName,
 };
 
-use crate::annotations::{Color, Paint, Shape, ViewTransform, mosaic_blocks, transform_path};
+use crate::annotations::{
+    Block, Color, Paint, Shape, ViewTransform, mosaic_blocks, transform_path,
+};
 use crate::geometry::{Point, Rect, Screen};
 
 /// Text is clamped so a runaway paste cannot ask for a gigapixel bitmap.
@@ -194,6 +196,18 @@ pub fn mosaic_image(
     scale: f64,
 ) -> Option<MosaicImage> {
     let blocks = mosaic_blocks(points, brush, (source.selection.w, source.selection.h));
+    mosaic_image_from_blocks(&blocks, brush, source, scale)
+}
+
+/// The same bitmap from an already computed block set. The live draft keeps
+/// its blocks incrementally, so a mouse move only pays for the blocks it
+/// actually entered instead of re-walking the whole stroke.
+pub fn mosaic_image_from_blocks(
+    blocks: &[Block],
+    brush: f64,
+    source: &Source<'_>,
+    scale: f64,
+) -> Option<MosaicImage> {
     if blocks.is_empty() {
         return None;
     }

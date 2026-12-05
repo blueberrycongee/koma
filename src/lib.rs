@@ -18,6 +18,8 @@ mod annotations;
 #[cfg(target_os = "macos")]
 mod app;
 #[cfg(target_os = "macos")]
+mod ca;
+#[cfg(target_os = "macos")]
 mod capture_app;
 #[cfg(target_os = "macos")]
 mod capture_view;

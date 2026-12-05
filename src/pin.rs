@@ -45,8 +45,9 @@ use objc2_quartz_core::{
     CALayer, CATextLayer, kCAAlignmentCenter, kCAFilterLinear, kCAFilterNearest, kCAGravityResize,
 };
 
+use crate::ca::{NoAnimations, disable_implicit_actions, set_layer_image};
 use crate::geometry::{
-    PIN_MAX_SCALE, PIN_MIN_SCALE, Point, Rect, keep_visible, pin_scale_step, pin_zoom,
+    PIN_MAX_SCALE, PIN_MIN_SCALE, Point, Rect, keep_visible, pin_scroll_scale, pin_zoom,
 };
 use crate::{ocr_app, output, screens};
 
@@ -82,6 +83,10 @@ struct Pin {
     scale: Cell<f64>,
     /// AppKit flips y around the primary display's height.
     primary_height: f64,
+    /// The screen bounds visible_bounds() returns. `NSScreen`/CoreGraphics
+    /// enumeration is not free, so a drag/zoom does not repeat it; a click
+    /// refreshes it in case the user moved the pin to another display.
+    visible: Cell<Rect>,
     /// Where the image came from, for the log line.
     source: PathBuf,
 }
@@ -96,23 +101,37 @@ impl Pin {
 
     /// Moves/resizes the panel; `frame` is top-left global points.
     fn apply_frame(&self, frame: Rect) {
+        // Re-enumerate only when the pin actually crosses a display; the
+        // common drag/zoom path uses the cached bounds.
+        if !self.visible_bounds().contains(frame.center()) {
+            self.visible.set(screen_bounds_at(frame.center()));
+        }
         let frame = keep_visible(frame, self.visible_bounds(), 60.0);
         self.frame.set(frame);
-        self.panel.setFrame_display(self.appkit_frame(frame), true);
+        // A layer-backed window does not need AppKit's synchronous display
+        // pass: the layer commit that follows is the frame the user sees.
+        self.panel.setFrame_display(self.appkit_frame(frame), false);
         self.view.refresh();
     }
 
     /// The screen the pin is on (its centre), in top-left global points.
     fn visible_bounds(&self) -> Rect {
-        let set = screens::screen_set();
-        set.screen_at(self.frame.get().center())
-            .map(|s| s.frame)
-            .or_else(|| set.screens.first().map(|s| s.frame))
-            .unwrap_or(Rect::new(0.0, 0.0, 1800.0, 1200.0))
+        self.visible.get()
+    }
+
+    /// Re-enumerates the displays; called when a gesture starts and when a
+    /// zoom anchor leaves the cached screen.
+    fn refresh_bounds(&self) {
+        self.visible
+            .set(screen_bounds_at(self.frame.get().center()));
     }
 
     /// Zooms to `scale` keeping `anchor` (top-left global points) fixed.
     fn zoom_to(&self, scale: f64, anchor: Point) {
+        if !self.visible_bounds().contains(anchor) {
+            // The cursor is the zoom anchor; follow it to its display.
+            self.visible.set(screen_bounds_at(anchor));
+        }
         let (frame, scale) = pin_zoom(self.natural, self.frame.get(), anchor, scale);
         self.scale.set(scale);
         self.apply_frame(frame);
@@ -181,8 +200,15 @@ struct PinViewIvars {
     badge: Retained<CATextLayer>,
     badge_bg: Retained<CALayer>,
     badge_timer: RefCell<Option<Retained<NSTimer>>>,
+    badge_text: RefCell<String>,
     drag: Cell<Option<(Rect, Point)>>,
     primary_height: Cell<f64>,
+    /// The image pointed at by `root.contents` and the last laid-out size:
+    /// dragging the panel must not re-submit the bitmap or the badge frames.
+    image: Cell<usize>,
+    root_size: Cell<(f64, f64)>,
+    scale_cached: Cell<f64>,
+    nearest: Cell<Option<bool>>,
 }
 
 define_class!(
@@ -214,8 +240,10 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
-            log::debug!("pin: mouseDown");
             let pin = self.pin();
+            // A gesture starts here: refresh the cached screen so a pin
+            // dragged to another display is kept visible on the right one.
+            pin.refresh_bounds();
             self.ivars()
                 .drag
                 .set(Some((pin.frame.get(), self.screen_point())));
@@ -224,14 +252,12 @@ define_class!(
             if let Some(window) = self.window() {
                 window.makeKeyWindow();
                 window.makeFirstResponder(Some(self));
-                log::debug!("pin: key {} first responder self {}", window.isKeyWindow(), window.firstResponder().is_some());
             }
             NSCursor::closedHandCursor().set();
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, _event: &NSEvent) {
-            log::debug!("pin: mouseDragged");
             let Some((start, anchor)) = self.ivars().drag.get() else {
                 return;
             };
@@ -254,12 +280,15 @@ define_class!(
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
             let delta = event.scrollingDeltaY();
-            log::debug!("pin: scrollWheel {delta}");
             if delta == 0.0 {
                 return;
             }
             let pin = self.pin();
-            let scale = pin_scale_step(pin.scale.get(), delta as f64);
+            let scale = pin_scroll_scale(
+                pin.scale.get(),
+                delta as f64,
+                event.hasPreciseScrollingDeltas(),
+            );
             pin.zoom_to(scale, self.screen_point());
         }
 
@@ -295,6 +324,7 @@ define_class!(
 
         #[unsafe(method(hideBadge:))]
         fn hide_badge(&self, _timer: Option<&NSTimer>) {
+            let _no_animations = NoAnimations::new();
             self.ivars().badge.setHidden(true);
             self.ivars().badge_bg.setHidden(true);
             self.ivars().badge_timer.replace(None);
@@ -330,14 +360,22 @@ impl PinView {
         badge.setHidden(true);
         root.addSublayer(&badge_bg);
         root.addSublayer(&badge);
+        disable_implicit_actions(&root);
+        disable_implicit_actions(&badge_bg);
+        disable_implicit_actions(&badge);
 
         let ivars = PinViewIvars {
             root,
             badge,
             badge_bg,
             badge_timer: RefCell::new(None),
+            badge_text: RefCell::new(String::new()),
             drag: Cell::new(None),
             primary_height: Cell::new(primary_height),
+            image: Cell::new(0),
+            root_size: Cell::new((0.0, 0.0)),
+            scale_cached: Cell::new(0.0),
+            nearest: Cell::new(None),
         };
         let view = Self::alloc(mtm).set_ivars(ivars);
         // SAFETY: NSView's designated initializer on the main thread.
@@ -377,50 +415,75 @@ impl PinView {
             return;
         };
         let ivars = self.ivars();
+        let _no_animations = NoAnimations::new();
         let bounds = self.bounds().size;
-        ivars.root.setFrame(CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(bounds.width, bounds.height),
-        ));
-        ivars.root.setContentsScale(pin.panel.backingScaleFactor());
-        let raw = CFRetained::as_ptr(&pin.image).as_ptr();
-        let object: &AnyObject = unsafe { &*(raw as *const AnyObject) };
-        // SAFETY: the layer retains its contents; the CGImage outlives it.
-        unsafe {
-            ivars.root.setContents(Some(object));
+        let size = (bounds.width, bounds.height);
+        let scale = pin.panel.backingScaleFactor();
+        let resized = ivars.root_size.get() != size;
+        if resized {
+            ivars.root.setFrame(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(size.0, size.1),
+            ));
+            ivars.root_size.set(size);
         }
-        let filter = if (pin.scale.get() - 1.0).abs() < 0.001 {
-            unsafe { kCAFilterNearest }
-        } else {
-            unsafe { kCAFilterLinear }
-        };
-        ivars.root.setMagnificationFilter(filter);
-        // The badge sits in the top-right corner, inside the image.
-        let x = (bounds.width - BADGE_SIZE.0 - 8.0).max(0.0);
-        let y = (bounds.height - BADGE_SIZE.1 - 8.0).max(0.0);
-        ivars.badge_bg.setFrame(CGRect::new(
-            CGPoint::new(x, y),
-            CGSize::new(BADGE_SIZE.0, BADGE_SIZE.1),
-        ));
-        ivars.badge.setFrame(CGRect::new(
-            CGPoint::new(x, y + 4.0),
-            CGSize::new(BADGE_SIZE.0, 14.0),
-        ));
+        if ivars.scale_cached.get() != scale {
+            ivars.root.setContentsScale(scale);
+            ivars.badge.setContentsScale(scale);
+            ivars.scale_cached.set(scale);
+        }
+        let pointer = CFRetained::as_ptr(&pin.image).as_ptr() as usize;
+        if ivars.image.get() != pointer {
+            // The pin's bitmap is submitted once; dragging or zooming the
+            // same image must not re-upload it every frame.
+            set_layer_image(&ivars.root, &pin.image);
+            ivars.image.set(pointer);
+        }
+        let nearest = (pin.scale.get() - 1.0).abs() < 0.001;
+        if ivars.nearest.get() != Some(nearest) {
+            let filter = if nearest {
+                unsafe { kCAFilterNearest }
+            } else {
+                unsafe { kCAFilterLinear }
+            };
+            ivars.root.setMagnificationFilter(filter);
+            ivars.nearest.set(Some(nearest));
+        }
+        // The badge sits in the top-right corner, inside the image. Its
+        // frames only depend on the view size, so a drag does not touch
+        // them; a zoom (which resizes the panel) does.
+        if resized || ivars.badge.frame().size.width == 0.0 {
+            let x = (bounds.width - BADGE_SIZE.0 - 8.0).max(0.0);
+            let y = (bounds.height - BADGE_SIZE.1 - 8.0).max(0.0);
+            ivars.badge_bg.setFrame(CGRect::new(
+                CGPoint::new(x, y),
+                CGSize::new(BADGE_SIZE.0, BADGE_SIZE.1),
+            ));
+            ivars.badge.setFrame(CGRect::new(
+                CGPoint::new(x, y + 4.0),
+                CGSize::new(BADGE_SIZE.0, 14.0),
+            ));
+        }
     }
 
     /// Shows "125%" for a moment, then hides it.
     fn show_badge(&self, text: &str) {
         let ivars = self.ivars();
+        let _no_animations = NoAnimations::new();
         ivars.badge_bg.setHidden(false);
         ivars.badge.setHidden(false);
-        let string = NSString::from_str(text);
-        // SAFETY: CATextLayer accepts an NSString and retains it.
-        unsafe {
-            ivars
-                .badge
-                .setString(Some(AsRef::<AnyObject>::as_ref(&*string)))
-        };
-        ivars.badge.setAlignmentMode(unsafe { kCAAlignmentCenter });
+        // Re-setting the same percentage restarts CoreText for nothing;
+        // trackpad zoom sends dozens of events per gesture.
+        if *ivars.badge_text.borrow() != text {
+            let string = NSString::from_str(text);
+            // SAFETY: CATextLayer accepts an NSString and retains it.
+            unsafe {
+                ivars
+                    .badge
+                    .setString(Some(AsRef::<AnyObject>::as_ref(&*string)))
+            };
+            *ivars.badge_text.borrow_mut() = text.to_owned();
+        }
         if let Some(timer) = ivars.badge_timer.borrow_mut().take() {
             timer.invalidate();
         }
@@ -627,6 +690,71 @@ fn load_image(path: &std::path::Path) -> Result<CFRetained<CGImage>, String> {
     Ok(image)
 }
 
+fn screen_bounds_at(point: Point) -> Rect {
+    let set = screens::screen_set();
+    set.screen_at(point)
+        .map(|s| s.frame)
+        .or_else(|| set.screens.first().map(|s| s.frame))
+        .unwrap_or(Rect::new(0.0, 0.0, 1800.0, 1200.0))
+}
+
+/// Measures the live pin's drag and zoom paths: 200 real `apply_frame`
+/// calls each (window frame + cached layer refresh), no synthetic layer
+/// tree. Enabled with `KOMA_PIN_PERF=1`; used by the performance gate.
+fn run_pin_perf(pin: &Pin) {
+    let base = pin.frame.get();
+    let mut drag = Vec::with_capacity(200);
+    for i in 0..200 {
+        let offset = i as f64 * 0.6;
+        let frame = Rect::new(base.x + offset, base.y + offset * 0.5, base.w, base.h);
+        let started = std::time::Instant::now();
+        pin.apply_frame(frame);
+        drag.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    pin.apply_frame(base);
+    let original = pin.scale.get();
+    let mut zoom = Vec::with_capacity(200);
+    for i in 0..200 {
+        let target = 0.6 + (i as f64 / 199.0) * 1.8;
+        let started = std::time::Instant::now();
+        let (frame, scale) = pin_zoom(
+            pin.natural,
+            pin.frame.get(),
+            pin.frame.get().center(),
+            target,
+        );
+        pin.scale.set(scale);
+        pin.apply_frame(frame);
+        zoom.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    pin.scale.set(original);
+    pin.apply_frame(base);
+    let (drag_median, drag_p99) = stats_ms(&mut drag);
+    let (zoom_median, zoom_p99) = stats_ms(&mut zoom);
+    log::info!("pin perf: drag median {drag_median:.3} ms   p99 {drag_p99:.3} ms");
+    log::info!("pin perf: zoom median {zoom_median:.3} ms   p99 {zoom_p99:.3} ms");
+    let ok = drag_median < 1.0 && zoom_median < 1.0 && drag_p99 < 8.3 && zoom_p99 < 8.3;
+    if ok {
+        log::info!(
+            "pin perf: PASS (drag {drag_median:.3}/{drag_p99:.3} ms, zoom {zoom_median:.3}/{zoom_p99:.3} ms)"
+        );
+    } else {
+        log::error!(
+            "pin perf: FAIL (drag {drag_median:.3}/{drag_p99:.3} ms, zoom {zoom_median:.3}/{zoom_p99:.3} ms; budget 1.0 / 8.3 ms)"
+        );
+    }
+    if !ok {
+        std::process::exit(3);
+    }
+}
+
+fn stats_ms(samples: &mut [f64]) -> (f64, f64) {
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = samples[samples.len() / 2];
+    let p99 = samples[((samples.len() as f64 * 0.99) as usize).min(samples.len() - 1)];
+    (median, p99)
+}
+
 /// Runs the pin helper. Must be called on the main thread.
 pub fn run_pin(argv: &[String]) -> std::process::ExitCode {
     let args = match parse(argv) {
@@ -720,6 +848,11 @@ pub fn run_pin(argv: &[String]) -> std::process::ExitCode {
         unsafe { msg_send![super(WindowDelegate::alloc(mtm).set_ivars(())), init] };
     panel.setDelegate(Some(&ProtocolObject::from_ref(&*delegate)));
 
+    let visible = screen_set
+        .screen_at(args.frame.center())
+        .map(|s| s.frame)
+        .or_else(|| screen_set.screens.first().map(|s| s.frame))
+        .unwrap_or(Rect::new(0.0, 0.0, 1800.0, 1200.0));
     let pin = Rc::new(Pin {
         panel: panel.clone(),
         view: view.clone(),
@@ -728,6 +861,7 @@ pub fn run_pin(argv: &[String]) -> std::process::ExitCode {
         frame: Cell::new(args.frame),
         scale: Cell::new(1.0),
         primary_height,
+        visible: Cell::new(visible),
         source: args.path.clone(),
     });
     PIN.with(|slot| *slot.borrow_mut() = Some(pin.clone()));
@@ -754,6 +888,10 @@ pub fn run_pin(argv: &[String]) -> std::process::ExitCode {
         (PIN_MAX_SCALE * 100.0) as i64
     );
     log::info!("pin: decoded and deleted {}", pin.source.display());
+    if std::env::var_os("KOMA_PIN_PERF").is_some() {
+        run_pin_perf(&pin);
+        std::process::exit(0);
+    }
     if let Some(ms) = args.auto_close_ms {
         // The memory script's handle: it measures, then the pin closes
         // itself exactly as Esc would.

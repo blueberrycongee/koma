@@ -75,6 +75,8 @@ pub enum MainAction {
     /// Raise the toolbar/style windows above the overlay (see
     /// [`raise_popups`]): NSH opens them at the overlay's window level.
     RaisePopups,
+    /// Drive the performance probe once the overlay is interactive.
+    PerfProbe,
 }
 
 /// Installs the session on the main thread (before NSH starts).
@@ -144,6 +146,7 @@ fn run_main(action: MainAction) {
             }
         }
         MainAction::RaisePopups => raise_popups(),
+        MainAction::PerfProbe => session.perf_probe(),
     }
 }
 
@@ -263,6 +266,9 @@ pub struct Session {
     /// Displays whose overlay was requested (the engine owns the windows).
     pub windows: RefCell<Vec<u32>>,
     pub windows_list: RefCell<Vec<WindowInfo>>,
+    /// The same windows as plain rectangles: snapping a new selection walks
+    /// this slice instead of allocating a `Vec` per mouse event.
+    pub window_rects: RefCell<Vec<Rect>>,
     /// Displays whose capture failed; the pointer tick does not retry them.
     pub failed: RefCell<Vec<u32>>,
     views: RefCell<Vec<Rc<dyn Fn()>>>,
@@ -276,6 +282,9 @@ pub struct Session {
     /// `--preview`: stop after the selection and show the toolbar with a
     /// tool active, for an automated screenshot of the UI.
     pub preview: bool,
+    /// `--perf-probe`: measure the interactive hot path and print per-frame
+    /// median/P99 timings before quitting.
+    pub perf_probe: bool,
     pub own_pid: i32,
 }
 
@@ -290,6 +299,7 @@ impl Session {
         auto: bool,
         demo: bool,
         preview: bool,
+        perf_probe: bool,
     ) -> Rc<Session> {
         Rc::new(Session {
             set,
@@ -323,6 +333,7 @@ impl Session {
             }),
             windows: RefCell::new(Vec::new()),
             windows_list: RefCell::new(Vec::new()),
+            window_rects: RefCell::new(Vec::new()),
             failed: RefCell::new(Vec::new()),
             views: RefCell::new(Vec::new()),
             started,
@@ -330,12 +341,20 @@ impl Session {
             auto,
             demo,
             preview,
+            perf_probe,
             own_pid: std::process::id() as i32,
         })
     }
 
     pub fn add_view(&self, refresh: Rc<dyn Fn()>) {
         self.views.borrow_mut().push(refresh);
+    }
+
+    /// Schedules one refresh after `ms`: the magnifier's text is throttled
+    /// to ~30 Hz, so a skipped update must still land when the pointer
+    /// stops between two frames.
+    pub fn refresh_later(&self, ms: u64) {
+        after(ms, MainAction::Refresh);
     }
 
     /// Refreshes every overlay view. The view closures are cloned first so
@@ -516,6 +535,7 @@ impl Session {
                 w.bounds.h
             );
         }
+        *self.window_rects.borrow_mut() = list.iter().map(|w| w.bounds).collect();
         *self.windows_list.borrow_mut() = list;
     }
 
@@ -571,6 +591,11 @@ impl Session {
             screen.scale
         );
         self.open_display(&screen);
+        if self.perf_probe {
+            after(400, MainAction::PerfProbe);
+            after(20_000, MainAction::Deadline);
+            return;
+        }
         if self.auto {
             after(250, MainAction::AutoSelect);
             if !self.preview {
@@ -641,6 +666,191 @@ impl Session {
             }
         }
         self.refresh();
+    }
+
+    /// `--perf-probe`: 200 synthetic moves through the real overlay for
+    /// hover + magnifier, a new selection, a pen stroke and a mosaic stroke.
+    /// Each sample is the wall time of the synchronous hot path (state +
+    /// layer updates); the compositor is asynchronous and not measured.
+    pub fn perf_probe(self: &Rc<Self>) {
+        let Some(screen) = self.set.screens.first().cloned() else {
+            crate::ui::push(crate::ui::UiCommand::Quit);
+            return;
+        };
+        let frame = screen.frame;
+        let hover = Rect::new(
+            frame.x + frame.w * 0.12,
+            frame.y + frame.h * 0.12,
+            frame.w * 0.55,
+            frame.h * 0.55,
+        );
+        // A deterministic window under the pointer, so the hover outline
+        // and its label are part of the measured path.
+        *self.windows_list.borrow_mut() = vec![WindowInfo {
+            id: 0x4b4f4d41,
+            bounds: hover,
+            layer: 0,
+            alpha: 1.0,
+            owner_pid: 0,
+            owner: "koma".to_owned(),
+            title: "perf".to_owned(),
+        }];
+        *self.window_rects.borrow_mut() = vec![hover];
+        {
+            let mut state = self.state.borrow_mut();
+            state.selection = None;
+            state.hover = None;
+            state.hover_window = None;
+            state.hover_label.clear();
+            state.drag = Drag::None;
+            state.tool = None;
+            state.draft = None;
+            state.draft_version += 1;
+            state.annotations.clear();
+            state.revision += 1;
+            state.magnifier = false;
+            state.toolbar_open = false;
+            state.phase = Phase::Selecting;
+        }
+        self.refresh();
+        let hover_at = |i: usize| {
+            Point::new(
+                frame.x + frame.w * 0.2 + (i as f64 * 1.7) % (frame.w * 0.5),
+                frame.y + frame.h * 0.2 + (i as f64 * 0.9) % (frame.h * 0.4),
+            )
+        };
+        for i in 0..20 {
+            self.mouse_moved(hover_at(i), false, false);
+        }
+        let hover_stats = perf_stats(|i| self.mouse_moved(hover_at(i), false, false), 200);
+
+        // A new selection drag, exactly what `mouseDragged:` feeds.
+        let anchor = Point::new(frame.x + frame.w * 0.18, frame.y + frame.h * 0.20);
+        {
+            let mut state = self.state.borrow_mut();
+            state.selection = None;
+            state.drag = Drag::New {
+                anchor,
+                window: None,
+            };
+            state.magnifier = true;
+        }
+        let select_at = |i: usize| {
+            Point::new(
+                anchor.x + 80.0 + i as f64 * 2.0,
+                anchor.y + 60.0 + (i as f64 * 0.6).sin() * 80.0 + 80.0,
+            )
+        };
+        for i in 0..5 {
+            self.mouse_dragged(select_at(i), false, false);
+        }
+        let select_stats = perf_stats(|i| self.mouse_dragged(select_at(i), false, false), 200);
+        let selection = self.state.borrow().selection.unwrap_or(Rect::new(
+            frame.x + frame.w * 0.15,
+            frame.y + frame.h * 0.15,
+            frame.w * 0.6,
+            frame.h * 0.6,
+        ));
+
+        // Pen: one draft layer whose path grows by one sample per event.
+        let style = Style {
+            color: annotations::PRESETS[0],
+            weight: Weight::Medium,
+        };
+        let pen_anchor = Point::new(selection.x + 12.0, selection.y + 12.0);
+        {
+            let mut state = self.state.borrow_mut();
+            state.selection = Some(selection);
+            state.annotations.clear();
+            state.revision += 1;
+            state.tool = Some(Tool::Pen);
+            state.style = style;
+            state.draft = Some(Shape::Pen {
+                points: vec![Point::new(12.0, 12.0)],
+                style,
+            });
+            state.draft_version += 1;
+            state.drag = Drag::Draw { anchor: pen_anchor };
+            state.magnifier = true;
+        }
+        let pen_at = |i: usize| {
+            Point::new(
+                selection.x + 12.0 + i as f64 * 2.5,
+                selection.y + selection.h * 0.5 + (i as f64 * 0.12).sin() * selection.h * 0.2,
+            )
+        };
+        for i in 0..10 {
+            self.mouse_dragged(pen_at(i), false, false);
+        }
+        let pen_stats = perf_stats(|i| self.mouse_dragged(pen_at(i), false, false), 200);
+
+        // Mosaic: fresh draft so the block cache starts empty, then the
+        // same per-event layer path.
+        {
+            let mut state = self.state.borrow_mut();
+            state.draft = None;
+            state.draft_version += 1;
+            state.drag = Drag::None;
+        }
+        self.refresh();
+        let mosaic_anchor = Point::new(selection.x + 12.0, selection.y + 16.0);
+        {
+            let mut state = self.state.borrow_mut();
+            state.tool = Some(Tool::Mosaic);
+            state.style = Style {
+                color: annotations::PRESETS[1],
+                weight: Weight::Medium,
+            };
+            state.draft = Some(Shape::Mosaic {
+                points: vec![Point::new(12.0, 16.0)],
+                brush: Weight::Medium.mosaic(),
+            });
+            state.draft_version += 1;
+            state.drag = Drag::Draw {
+                anchor: mosaic_anchor,
+            };
+            state.magnifier = true;
+        }
+        let mosaic_at = |i: usize| {
+            Point::new(
+                selection.x + 12.0 + i as f64 * 2.5,
+                selection.y + 16.0 + (i as f64 * 0.09).sin() * selection.h * 0.22,
+            )
+        };
+        for i in 0..10 {
+            self.mouse_dragged(mosaic_at(i), false, false);
+        }
+        let mosaic_stats = perf_stats(|i| self.mouse_dragged(mosaic_at(i), false, false), 200);
+
+        for (name, (median, p99)) in [
+            ("hover+magnifier", hover_stats),
+            ("selection drag", select_stats),
+            ("pen drag", pen_stats),
+            ("mosaic drag", mosaic_stats),
+        ] {
+            log::info!("perf: {name:16} median {median:.3} ms   p99 {p99:.3} ms   (200 frames)");
+        }
+        let worst_median = hover_stats
+            .0
+            .max(select_stats.0)
+            .max(pen_stats.0)
+            .max(mosaic_stats.0);
+        let worst_p99 = hover_stats
+            .1
+            .max(select_stats.1)
+            .max(pen_stats.1)
+            .max(mosaic_stats.1);
+        if worst_median < 1.0 && worst_p99 < 8.3 {
+            log::info!(
+                "perf: PASS (worst median {worst_median:.3} ms < 1.0 ms, worst p99 {worst_p99:.3} ms < 8.3 ms)"
+            );
+            crate::ui::push(crate::ui::UiCommand::Quit);
+        } else {
+            log::error!(
+                "perf: FAIL (worst median {worst_median:.3} ms, worst p99 {worst_p99:.3} ms; budget 1.0 / 8.3 ms)"
+            );
+            std::process::exit(3);
+        }
     }
 
     /// `--annotate`: one of every shape, spread across the selection, so the
@@ -925,33 +1135,44 @@ impl Session {
         if !matches!(drag, Drag::None) {
             return;
         }
+        // Once a selection is fixed, moving inside it changes nothing the
+        // overlay draws. Updating the cursor is the caller's job; skipping
+        // `refresh()` here keeps a 120 Hz pointer from touching any layer.
         if state.selection.is_some() {
-            state.hover = None;
+            let had_hover = state.hover.take().is_some();
+            state.hover_window = None;
+            if had_hover {
+                state.hover_label.clear();
+            }
             state.magnifier = false;
-        } else {
+            return;
+        }
+        state.magnifier = true;
+        // One window lookup instead of three, and the label (a `format!`)
+        // only when the hovered window actually changed.
+        let target = {
             let list = self.windows_list.borrow();
             let cycle = option.then_some(state.option_cycle);
-            state.hover = windows::window_at(&list, global, cycle).map(|w| w.bounds);
-            state.hover_window = windows::window_at(&list, global, cycle).map(|w| w.id);
-            state.hover_label = windows::window_at(&list, global, cycle)
-                .map(|w| {
-                    format!(
-                        "{}   {}",
-                        w.label(),
-                        size_label(w.bounds, screen_scale(&self.set, global))
-                    )
-                })
-                .unwrap_or_default();
-            drop(list);
-            state.magnifier = true;
-            log::debug!(
-                "capture: hover {:?} under ({:.0}, {:.0})",
-                state.hover_window,
-                global.x,
-                global.y
-            );
-            let _ = shift;
+            windows::window_at(&list, global, cycle).map(|w| (w.id, w.bounds, w.label()))
+        };
+        let same = state.hover_window == target.as_ref().map(|t| t.0)
+            && state.hover == target.as_ref().map(|t| t.1);
+        if !same {
+            if let Some((id, bounds, label)) = target {
+                state.hover = Some(bounds);
+                state.hover_window = Some(id);
+                state.hover_label = format!(
+                    "{}   {}",
+                    label,
+                    size_label(bounds, screen_scale(&self.set, global))
+                );
+            } else {
+                state.hover = None;
+                state.hover_window = None;
+                state.hover_label.clear();
+            }
         }
+        let _ = shift;
         drop(state);
         self.refresh();
     }
@@ -1079,18 +1300,15 @@ impl Session {
         // A drag is not half of a double-click, however quickly it ends.
         state.last_down = None;
         let drag = state.drag;
-        let screen_scale = screen_scale(&self.set, global);
+        let scale = screen_scale(&self.set, global);
+        let mut dirty = true;
         match drag {
             Drag::New { anchor, .. } => {
                 let mut rect = drag_rect(anchor, global, shift, option);
-                let targets: Vec<Rect> = self
-                    .windows_list
-                    .borrow()
-                    .iter()
-                    .map(|w| w.bounds)
-                    .collect();
-                rect = rect.snap_edges(&targets, 8.0);
-                let rect = self.set.clamp_to_virtual(rect.quantized(screen_scale));
+                // The rectangles were built with the window list: snapping
+                // does not allocate on every mouse event.
+                rect = rect.snap_edges(&self.window_rects.borrow(), 8.0);
+                let rect = self.set.clamp_to_virtual(rect.quantized(scale));
                 state.selection = (!rect.is_empty()).then_some(rect);
                 state.hover = None;
             }
@@ -1098,7 +1316,7 @@ impl Session {
                 let dx = global.x - anchor.x;
                 let dy = global.y - anchor.y;
                 let rect = Rect::new(start.x + dx, start.y + dy, start.w, start.h);
-                let rect = self.set.clamp_to_virtual(rect.quantized(screen_scale));
+                let rect = self.set.clamp_to_virtual(rect.quantized(scale));
                 state.selection = Some(rect);
             }
             Drag::Resize { start, handle } => {
@@ -1125,7 +1343,7 @@ impl Session {
                     out.w,
                     out.h,
                 );
-                let rect = self.set.clamp_to_virtual(rect.quantized(screen_scale));
+                let rect = self.set.clamp_to_virtual(rect.quantized(scale));
                 state.selection = Some(rect);
             }
             Drag::Draw { anchor } => {
@@ -1139,27 +1357,40 @@ impl Session {
                     (global.y - selection.y).clamp(0.0, selection.h),
                 );
                 let freehand = tool.map(|t| t.is_freehand()).unwrap_or(false);
+                let mut changed = false;
                 if let Some(shape) = state.draft.as_mut() {
                     match shape {
                         Shape::Pen { points, .. } | Shape::Mosaic { points, .. } => {
-                            annotations::push_point(points, current);
+                            // Below MIN_STEP the new sample is not part of
+                            // the stroke: no path, no bitmap, no refresh.
+                            changed = annotations::push_point(points, current);
                         }
                         Shape::Rect { rect, .. } | Shape::Ellipse { rect, .. } => {
                             *rect = drag_rect(anchor, current, shift, option)
                                 .intersect(&Rect::new(0.0, 0.0, selection.w, selection.h));
+                            changed = true;
                         }
-                        Shape::Arrow { to, .. } => *to = current,
+                        Shape::Arrow { to, .. } => {
+                            *to = current;
+                            changed = true;
+                        }
                         Shape::Text { .. } => {}
                     }
                 } else if !freehand && let Some(tool) = tool {
                     state.draft = Some(draft_shape(tool, anchor, current, style, selection));
+                    changed = true;
                 }
-                state.draft_version += 1;
+                if changed {
+                    state.draft_version += 1;
+                }
+                dirty = changed;
             }
-            Drag::None => {}
+            Drag::None => dirty = false,
         }
         drop(state);
-        self.refresh();
+        if dirty {
+            self.refresh();
+        }
     }
 
     pub fn mouse_up(self: &Rc<Self>, global: Point, shift: bool, option: bool) {
@@ -1730,6 +1961,23 @@ impl Session {
         crate::ui::push(crate::ui::UiCommand::Quit);
         Ok(())
     }
+}
+
+/// Runs `run` `frames` times and returns `(median, p99)` in milliseconds.
+fn perf_stats(mut run: impl FnMut(usize), frames: usize) -> (f64, f64) {
+    let mut samples = Vec::with_capacity(frames);
+    for i in 0..frames {
+        // Real pointer input is paced by the display; a tight loop would
+        // hide the throttled text path's true cost.
+        std::thread::sleep(Duration::from_micros(8_000));
+        let started = Instant::now();
+        run(i);
+        samples.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = samples[samples.len() / 2];
+    let p99 = samples[((samples.len() as f64 * 0.99) as usize).min(samples.len() - 1)];
+    (median, p99)
 }
 
 fn screen_scale(set: &ScreenSet, global: Point) -> f64 {
