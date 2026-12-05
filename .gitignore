@@ -1,0 +1,22 @@
+# Rust / Cargo
+/target
+Cargo.lock
+
+# Node / NSH build artifacts
+node_modules/
+dist/
+.nsh/
+
+# macOS
+.DS_Store
+*.xcworkspace
+*.xcodeproj
+xcuserdata/
+DerivedData/
+*.dSYM
+
+# Editor / IDE
+.idea/
+.vscode/
+*.swp
+*.swo
