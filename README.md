@@ -1,14 +1,23 @@
-# koma
+<p align="center">
+  <img src="assets/banner.png" alt="Koma — one frame. Nothing left behind." width="100%">
+</p>
 
-Ultra-low-memory native macOS screenshot, annotation, floating pin and local
-OCR tool, built with [NSH](https://nsh.dev) and Apple's native frameworks
-(`ScreenCaptureKit`, `AppKit`, `CoreGraphics`, `Vision`).
+<p align="center">
+  <a href="https://github.com/blueberrycongee/koma/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/blueberrycongee/koma/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111111?logo=apple&logoColor=white">
+  <img alt="idle footprint" src="https://img.shields.io/badge/idle%20footprint-11.3%20MiB-1F6FEB">
+  <img alt="MIT" src="https://img.shields.io/badge/license-MIT-2EA043">
+</p>
 
-The goal is to replace WeChat screenshot while keeping the resident menu-bar
-process at **10–15 MB** — no WebView, no Electron, no JavaScript VM in the
-resident process, and no `CGImage`/`IOSurface`/texture surviving a task.
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-## Architecture at a glance
+> **One frame. Nothing left behind.**
+>
+> Koma is a native macOS screenshot tool that idles at **11.3 MiB** — with the
+> full WeChat-style capture and annotation flow, scroll-to-zoom floating pins,
+> offline Vision OCR, and a one-shortcut hand-off path for AI coding agents.
 
 Two binaries, two process roles:
 
@@ -62,190 +71,351 @@ The 30 ms startup target is below the measured AppKit `NSStatusItem` floor
 (72.7 ms for a bare ObjC app on this machine); the launcher is already faster
 than that floor and within 0.13–0.21 MiB of its footprint. Details and the TCC
 subject proof are in [`docs/memory-profile.md`](docs/memory-profile.md).
+No WebView. No Electron. No JavaScript VM. A resident menu-bar agent written
+in Rust with `objc2`, `AppKit`, `CoreGraphics`, `ScreenCaptureKit` and `Vision`;
+every window lives in a short-lived helper process and takes its AppKit state
+with it when it exits.
+
+## Why Koma
+
+- **11.3 MiB resident, zero residue.** The menu-bar agent never creates a
+  window. Capture, pin and OCR run in helpers that exit; the agent returns to
+  its idle baseline after every one (measured −0.05 to −0.09 MiB). No
+  `CGImage`, `IOSurface`, WindowServer window or hand-off PNG survives a task.
+- **The whole WeChat capture flow, native.** Frozen multi-display overlay,
+  smart window snapping, an 8× pixel magnifier, six annotation tools with a
+  style bar and undo/redo, and pixel-exact Retina output.
+- **Pins that behave like windows.** Drag, scroll or pinch to zoom 20 %–400 %
+  around the cursor, `⌘0` to reset, copy/save/temp-path/OCR from the context
+  menu, or drop opacity to 50 % to trace underneath.
+- **OCR that is offline and free.** Apple's `Vision.framework`, no API key, no
+  network, no per-call cost. Simplified/traditional Chinese and English.
+  Vision's 100+ MiB working set belongs to a process that exits immediately.
+- **Built for the agent loop.** `⌘⇧C` writes the annotated PNG to
+  `/tmp/koma/…png` and puts the absolute path on the clipboard — paste it
+  straight into Claude Code, Codex, Cursor or any other agent without a save
+  dialog.
+- **A small, auditable surface.** One executable, ~7 MiB, no background
+  network access, no auto-updater, no telemetry. MIT licensed.
+
+## A 20-second tour
+
+1. Press <kbd>⌃</kbd><kbd>⌘</kbd><kbd>A</kbd>. The screen freezes; drag a
+   region or click a window.
+2. Draw a rectangle, arrow or text; tune colour and weight in the style bar.
+3. <kbd>Enter</kbd> or <kbd>⌘</kbd><kbd>C</kbd> copies the annotated pixels.
+   <kbd>P</kbd> pins them on screen. <kbd>O</kbd> reads them with Vision.
+4. <kbd>⌘</kbd><kbd>⇧</kbd><kbd>C</kbd> drops a PNG in `/tmp/koma` and copies
+   its path.
 
 ## Features
 
-### Capture (M1)
+### Capture
 
-- **Global hot key** — WeChat's `⌃⌘A` via Carbon (no Accessibility permission);
-  if the system/WeChat holds it, koma falls back to `⌥⌘A`, `⌃⇧A`, `⌘⇧A` and
-  shows the active one in the menu. The menu's **截取屏幕 / Capture Screen**
-  starts the same helper.
-- **ScreenCaptureKit capture** — one frozen frame per display, Retina-exact
-  (`points × backingScaleFactor`), the first frame captured on a background
-  thread while NSH starts; crossed displays are captured on demand.
-- **Frozen overlay** — one NSH `Overlay` window per display, all Spaces /
-  full-screen apps, native `CALayer` tree (no NSH `<Image>` cache): dark mask
-  with an even-odd hole, blue selection border, eight handles, live size.
-- **Smart window snapping** — `CGWindowListCopyWindowInfo` filtered list,
-  hover highlight + owner/title/size label, click selects the whole window,
-  `Option` cycles overlapping windows, drag edges snap within 8 pt.
-- **Selection** — free drag, eight resize handles, interior drag, `Shift`
-  square, `Option` from centre, `⌘A` whole display, arrow keys 1 px
-  (`Shift` 10 px), double-click/`Enter`/`⌘C` copy, right-click clears then
-  quits, `Esc` clears then quits.
-- **Pixel magnifier** — 15×15 sample, 8× nearest-neighbour grid, centre
-  crosshair, live pixel coordinates/RGB/HEX, `C` copies the colour with a
-  short “Copied #HEX” line; it flips at screen edges and hides when the
-  selection is made.
-- **Actions** — 复制 (PNG + TIFF on the pasteboard) / 保存 (`NSSavePanel`) /
-  临时 (writes `/tmp/koma/koma-YYYYMMDD-HHMMSS.png` and copies its absolute
-  path for coding agents) / 取消.
+- **Global hot key** — WeChat's `⌃⌘A` via Carbon, with no Accessibility
+  permission. If it is taken, Koma falls back to `⌥⌘A`, `⌃⇧A`, `⌘⇧A` and
+  shows the active one in the menu. The menu's **Capture Screen** starts the
+  same helper.
+- **ScreenCaptureKit, Retina-exact** — one frozen frame per display at
+  `points × backingScaleFactor`. The first frame is captured on a background
+  thread while the overlay starts; displays are captured lazily when crossed.
+- **Frozen overlay** — one overlay per display, above all Spaces and
+  full-screen apps. A native `CALayer` tree draws the mask, selection border,
+  eight handles and live size label; no image is cached in the UI engine.
+- **Smart window snapping** — `CGWindowListCopyWindowInfo` filtered to real
+  windows; hover highlights the window with owner/title/size. Click selects it,
+  `Option` cycles overlapping windows, and dragging near an edge snaps within
+  8 pt.
+- **Precise selection** — free drag, eight resize handles, interior drag,
+  `Shift` for a square, `Option` from the centre, `⌘A` for the whole display,
+  arrow keys to nudge 1 px (`Shift` 10 px), double-click/`Enter`/`⌘C` to copy,
+  right-click to clear then quit, `Esc` to clear then quit.
+- **Pixel magnifier** — a 15×15 sample at 8× nearest-neighbour, with a centre
+  crosshair, live pixel coordinates, RGB and HEX. `C` copies the colour with a
+  short “Copied #HEX” confirmation. It flips at screen edges and hides once
+  the selection is made.
+- **Actions** — Copy (PNG + TIFF on the pasteboard), Save (`NSSavePanel`),
+  Temp (write `/tmp/koma/koma-YYYYMMDD-HHMMSS.png` and copy its absolute
+  path), Cancel.
 
-### Annotations (M2)
+### Annotations
 
-- **Six tools** — rectangle, ellipse, arrow (solid shaft + triangular head
-  whose size follows the stroke), freehand pen (quadratic smoothing), mosaic
-  brush and text. `R` / `E` / `A` / `B` / `M` / `T` or the toolbar.
+- **Six tools** — rectangle, ellipse, arrow, freehand pen, mosaic brush and
+  text. `R` / `E` / `A` / `B` / `M` / `T`, or the toolbar.
 - **WeChat palette and weights** — red `#F44336` (default), amber, green,
-  blue, white, black; three weights (thin/medium/thick) that mean stroke
-  width, mosaic block size or text size depending on the tool. `Shift`
-  squares the rectangle/ellipse and draws from the anchor, `Option` from the
-  centre.
+  blue, white and black; three weights that mean stroke width, mosaic block
+  size or text size depending on the tool. `Shift` squares rectangles and
+  ellipses and draws from the anchor; `Option` draws from the centre.
 - **Style bar** — a compact second popup tucked under the toolbar with the
   three weights and six swatches, shown while a drawing tool is active.
 - **Text that survives Chinese input** — a borderless, transparent native
-  `NSTextView` opens exactly where you click; marked text, the IME candidate
+  `NSTextView` opens exactly where you click. Marked text, the IME candidate
   window and multi-character composition are AppKit's, so nothing is
-  swallowed. `⌘Enter` or a click outside commits, `Esc` cancels.
+  swallowed. `⌘Enter` or a click outside commits; `Esc` cancels.
 - **Undo/redo** — `⌘Z` / `⌘⇧Z` and the toolbar's ↶ ↷ buttons, which dim when
   there is nothing to undo/redo. History is shapes, i.e. kilobytes.
-- **Pixel-exact output** — copy/save/temp/pin all replay the same vector
-  paths, CoreText text bitmaps and mosaic block grids into one
-  premultiplied bitmap at the display's real scale, so Retina pixels match
-  the preview exactly.
+- **Pixel-exact output** — copy/save/temp/pin all replay the same vector paths,
+  CoreText text bitmaps and mosaic grids into one premultiplied bitmap at the
+  display's real scale. The Retina pixels match the preview exactly.
 
-### Floating pins (M2)
+### Floating pins
 
-- **Pin (`P` / `⌘P`)** writes the annotated selection to a temp PNG, starts
-  `koma --pin …` at the selection's exact logical position and exits — the
-  capture helper's frozen 3600 px frame and overlay are gone immediately.
-- Each pin is its own ~20 MiB process: borderless look (hidden title bar for
-  key equivalence), native shadow, hairline border, rounded corners,
-  above normal windows, all Spaces and full-screen apps.
-- **Drag** to move; **scroll/pinch** to zoom 20 %–400 % around the cursor with
-  a short-lived `125%` badge; **`⌘0`** back to 100 %; **`⌘C`** copy; **`⌘S`**
-  save; **`Esc`** close; right-click for copy / save / temp path / local OCR /
-  reset / 50 % or 100 % opacity / close.
-- Closing a pin exits its process: nothing is left behind.
+- **Pin** (`P` / `⌘P`) writes the annotated selection to a temp PNG, starts
+  `koma --pin …` at the selection's logical position and exits. The capture
+  helper's frozen 3600 px frame and overlay are gone immediately.
+- Each pin is its own ~20 MiB process: borderless, native shadow, hairline
+  border, rounded corners, above normal windows, on all Spaces and full-screen
+  apps.
+- **Drag** to move; **scroll or pinch** to zoom 20 %–400 % around the cursor
+  with a short-lived `125%` badge; **`⌘0`** resets to 100 %; **`⌘C`** copies;
+  **`⌘S`** saves; **`Esc`/`⌘W`** closes. Right-click for copy, save, temp path,
+  local OCR, reset, 50 %/100 % opacity, or close.
+- Closing a pin exits its process. Nothing is left behind.
 
-### Local OCR (M2)
+### Local OCR
 
-- **OCR (`O`)** crops the annotated selection, hands it to `koma --ocr` and
-  the capture helper exits; the OCR process decodes, recognises and shows its
-  panel (character count + milliseconds), so Vision's working set never
-  overlaps the overlay's.
+- **OCR** (`O`) crops the annotated selection, hands it to `koma --ocr`, and
+  the capture helper exits. The OCR process decodes, recognises and shows its
+  panel, so Vision's working set never overlaps the overlay's.
 - Apple `Vision.framework` only: `VNRecognizeTextRequest` at `.accurate`,
   `zh-Hans`, `zh-Hant`, `en-US`, language correction on, on a background
   thread inside an `autoreleasepool`. Offline, free, no API key.
-- Result panel: selectable/scrolling native `NSTextView`, 复制全部 (`⌘C`) and
-  关闭 (`Esc`); “未识别到文字” when there is nothing to show. Also available
+- Result panel: selectable/scrolling native `NSTextView`, copy all (`⌘C`) and
+  close (`Esc`); “未识别到文字” when there is nothing to show. Also available
   from a pin's context menu.
 
-## Measured numbers
+### Running with an agent
 
-macOS 27.0.1, arm64, 1800×1169 pt @2× (3600×2338 px) built-in display,
-release build, `scripts/measure-memory.sh` (M2, three consecutive runs):
+- **Temp path** (`⌘⇧C` inside a capture, or “临时” in the toolbar) writes the
+  composed PNG under `/tmp/koma` and copies the absolute path. There is no save
+  dialog and no file picker in the loop.
+- Pins expose the same path action in their context menu, so a screenshot can
+  go from screen to an agent prompt in one shortcut.
+- Images are deleted by the helper that consumed them. Stale hand-off files
+  are the only thing `/tmp/koma` accumulates, and they are plain PNGs you can
+  remove at any time.
 
-| | footprint | note |
-|---|---:|---|
-| agent idle (menu bar only) | **11.3–11.5 MiB** | RSS 45 MiB; gate ≤ 15 MiB |
-| capture helper, annotated, peak | **27–43 MiB** | frozen frame + composed bitmap; gate ≤ 96 MiB |
-| agent after the helper | 11.2–11.4 MiB | kept −0.05 to −0.09 MiB |
-| `--capture` → overlay interactive | **162–184 ms** median (150–203 range) | SCK precapture 122–141 ms, overlapped with NSH start; gate ≤ 200 ms |
-| pin (one, 1980×982 px image) | **19.9–20.0 MiB steady** | ready in 78–87 ms; gate ≤ 24 MiB; closing exits 0 |
-| agent after the pin | 11.2–11.4 MiB | no residue |
-| OCR helper, Vision warm | **330–390 ms** | ready in 331–393 ms |
-| OCR helper peak | 107–130 MiB | Vision's own buffers, in a short-lived process |
-| agent after OCR | 11.2–11.4 MiB | no residue |
-| binary | 11.0 MiB | fat LTO, `opt-level="z"` |
+## Measured, not marketed
+
+Environment: macOS 27.0.1, arm64, 1800×1169 pt @2× (3600×2338 px) built-in
+display, release build, three consecutive runs of
+`scripts/measure-memory.sh`. Physical footprint is `/usr/bin/footprint`'s
+`phys_footprint`, not RSS.
+
+| Stage | Footprint | Time | Note |
+|---|---:|---:|---|
+| Agent idle (menu bar only) | **11.3–11.5 MiB** | 56 ms cold start | RSS 45 MiB; hard gate ≤ 15 MiB |
+| Capture helper, annotated peak | **27–43 MiB** | **162–184 ms** to a live overlay | frozen frame + composed bitmap; gate ≤ 96 MiB |
+| Agent after capture | 11.2–11.4 MiB | — | kept −0.05 to −0.09 MiB |
+| One pin, 1980×982 px | **19.9–20.0 MiB** steady | **78–87 ms** to ready | gate ≤ 24 MiB; closing exits 0 |
+| Agent after pin | 11.2–11.4 MiB | — | no residue |
+| OCR helper, Vision warm | **107–130 MiB peak** | **330–390 ms** | Vision's own buffers, in a short-lived process |
+| Agent after OCR | 11.2–11.4 MiB | — | no residue |
+| App binary, stripped | **6.7 MiB** | — | fat LTO, `opt-level = "z"`; dSYM kept beside the bundle |
 
 The very first Vision call after a fresh build pays a one-time model compile
-(13.5–24 s on this machine) that macOS caches for the app's signature; warm
-calls are the 300 ms above. The pin footprint is the AppKit floor (~10.4 MiB)
-plus the decoded bitmap and its backing store, i.e. it scales with the pinned
-image, not with the screen.
+(13.5–24 s on this machine) that macOS caches for the app's signature; the
+330–390 ms above is the warm path users see afterwards. A 5K/6K display scales
+the capture peak with its own frame size (W×H×4 bytes), which is why the gate
+is 96 MiB rather than a fixed number. Re-run the script on your machine:
 
-## Measured M1 numbers
+```sh
+./scripts/measure-memory.sh
+```
 
-macOS 27.0.1, arm64, 1800×1169 pt @2× (3600×2338 px) built-in display,
-release build, `scripts/measure-memory.sh`:
+### Why the agent can stay this small
 
-| | footprint | note |
-|---|---:|---|
-| agent idle (menu bar only) | **11.25–11.44 MiB** | RSS 42–45 MiB; `⌃⌘A` registered |
-| capture helper peak | **23.4–42.1 MiB** | 23.4 = base + frozen image before CA; 42.1 = fully resident frame/CA |
-| helper after action | process exits 0 | no buffer survives |
-| agent after the helper | 11.25–11.36 MiB | kept −0.05 to −0.09 MiB |
-| `--capture` → overlay interactive | **149–197 ms** (median 164–192) | SCK precapture 106–136 ms, overlapped with NSH start; the gate uses the median of three |
-| synthetic frame → overlay | 131 ms | `--headless --synthetic` |
-| binary | 13.2 MiB | fat LTO, `opt-level="z"` |
+| Process model | Idle footprint | Binary | Verdict |
+|---|---:|---:|---|
+| Bare AppKit `NSStatusItem` (no engine) | 10.69 MiB | 50 KiB | the AppKit floor |
+| **Koma agent (this repo)** | **11.3–11.5 MiB** | 6.7 MiB | +0.6 MiB over the floor; all UI in helpers |
+| NSH Rust engine, no host window | 12.6 MiB | — | engine alone |
+| NSH Rust + NSH tray | 14.9 MiB | — | over the 15 MiB budget |
+| NSH `run_app` + tray | 19.9 MiB | — | hidden host window + app menu |
+| Packaged NSH/TSX menu-bar app | 23.24 MiB | 21 MiB | 2× Koma, JS VM resident |
 
-The M0 numbers remain the reference for the resident baseline; the capture
-peak is one frozen screen (W×H×4 ≈ 32 MiB here), so a 5K/6K panel scales with
-its own frame size.
+These are M0/M2 measurements from the same machine and methodology; the older
+NSH variants are kept because they explain the design. The point is not that
+`objc2` is magic — it is that the agent owns no windows and no engine at all.
 
 ## Keyboard
 
-| Key | Action |
-|---|---|
-| `⌃⌘A` (fallback `⌥⌘A`, `⌃⇧A`, `⌘⇧A`) | start a capture from anywhere |
-| drag / `Shift` / `Option` | select; square; from the centre |
-| `⌘A` | select the whole display |
-| arrows / `Shift`+arrows | nudge the selection 1 px / 10 px |
-| `R` `E` `A` `B` `M` `T` | rectangle, ellipse, arrow, brush, mosaic, text |
-| `⌘Z` / `⌘⇧Z` | undo / redo |
-| `⌘Enter` | commit the text annotation |
-| `Esc` | cancel text → leave the tool → clear the selection → quit |
-| `Enter` / `⌘C` | copy the annotated selection and exit |
-| `⌘S` / `⌘⇧C` | save… / write `/tmp/koma/*.png` and copy its path |
-| `O` / `P` (`⌘P`) | OCR / pin (both exit the capture helper) |
-| pin: drag / scroll / pinch | move / zoom 20 %–400 % |
-| pin: `⌘C` `⌘S` `⌘0` `Esc` | copy, save, reset 100 %, close |
+| Context | Key | Action |
+|---|---|---|
+| Anywhere | `⌃⌘A` | start a capture (`⌥⌘A`, `⌃⇧A`, `⌘⇧A` are fallbacks) |
+| Selection | drag / `Shift` / `Option` | select; square; from the centre |
+| Selection | `⌘A` | select the whole display |
+| Selection | arrows / `Shift`+arrows | nudge 1 px / 10 px |
+| Magnifier | `C` | copy the pixel colour as HEX |
+| Annotations | `R` `E` `A` `B` `M` `T` | rectangle, ellipse, arrow, brush, mosaic, text |
+| Annotations | `⌘Z` / `⌘⇧Z` | undo / redo |
+| Text | `⌘Enter` / click outside | commit the text annotation |
+| Text | `Esc` | cancel the text annotation |
+| Actions | `Enter` / `⌘C` | copy the annotated selection and exit |
+| Actions | `⌘S` | save… |
+| Actions | `⌘⇧C` | write `/tmp/koma/*.png` and copy its absolute path |
+| Actions | `O` | local Vision OCR, then exit the capture helper |
+| Actions | `P` / `⌘P` | pin the annotated selection, then exit |
+| Actions | `Esc` | cancel text → leave the tool → clear the selection → quit |
+| Actions | right-click | clear the selection, then quit |
+| Pin | drag | move |
+| Pin | scroll / pinch | zoom 20 %–400 % around the cursor |
+| Pin | `⌘0` | reset zoom to 100 % |
+| Pin | `⌘C` / `⌘S` | copy / save |
+| Pin | `Esc` / `⌘W` | close and exit the pin process |
+| OCR panel | `⌘C` / `Esc` | copy all text / close |
+
+## How it stays small
+
+AppKit leaves roughly **5 MiB of WindowServer/Core Animation state** in a
+process after its first window, even after that window is closed. A resident
+agent that opens the screenshot overlay itself pays that cost forever. Koma
+makes the constraint structural:
+
+| Process | Lifetime | Owns |
+|---|---|---|
+| `koma` agent | resident | `NSStatusItem`, Carbon hot key, helper supervision |
+| `koma --capture` | one capture | frozen frame, overlay, magnifier, annotations, toolbar |
+| `koma --pin <png>` | until closed | one decoded bitmap, one panel, zoom state |
+| `koma --ocr <png>` | one OCR | Vision request/observations, result panel |
+
+The agent never starts NSH, never creates a window and never retains a frame.
+Helpers are short-lived, delete their hand-off PNG and exit; the kernel returns
+their AppKit/Vision working sets. Koma also avoids the NSH engine in the agent
+because engine + tray costs 2–8 MiB on its own, and it draws screenshot pixels
+with native `CALayer`/CoreGraphics rather than an engine image cache (the
+high-frequency canvas path can add ~50 MiB of graphics memory).
+
+The full design — coordinates, TCC identity, lifecycle rules, memory budget
+and milestones — is in [`docs/architecture.md`](docs/architecture.md).
+
+## Install
+
+### DMG (Apple silicon)
+
+Download `Koma-<version>-arm64.dmg` from
+[Releases](https://github.com/blueberrycongee/koma/releases), open it, and drag
+**Koma** into **Applications**. The image contains the app and the usual
+`Applications` symlink; the volume is named `Koma`.
+
+On first capture, allow **Screen Recording** when macOS asks. Koma does not
+need Accessibility permission for its global hot key.
+
+> Preview builds are ad-hoc signed, not notarised (Developer ID signing and
+> notarisation are tracked for M3). If Gatekeeper refuses the first launch,
+> Control-click the app and choose **Open**, or clear the download quarantine:
+>
+> ```sh
+> xattr -dr com.apple.quarantine /Applications/Koma.app
+> ```
+
+### Homebrew
+
+A Cask template lives at
+[`packaging/homebrew/koma.rb`](packaging/homebrew/koma.rb). It is not submitted
+to `homebrew/cask` yet; fill in the release SHA256 and use it from a tap when a
+tag is published.
 
 ## Build and run
 
-The project builds against the local NSH checkout (`../nsh`):
+Requirements: macOS 14+, Xcode command line tools, Rust 1.97+ (edition 2024).
+The Cargo manifest consumes NSH through sibling path dependencies, so clone it
+next to Koma:
 
 ```sh
+git clone https://github.com/blueberrycongee/koma.git
+git clone https://github.com/longbridge/nsh.git
+cd koma
+
 cargo build --release
-cargo test                             # 67 unit/integration tests, incl. Vision
-./target/release/koma                  # resident agent (menu bar)
-./scripts/measure-memory.sh            # latency + memory + pin + OCR gates
-./scripts/perf-probe.sh                # 120 Hz hot path: 200 paced frames/phase
-./scripts/bundle-app.sh                # build/Koma.app (LSUIElement, ad-hoc)
+cargo build --release --bins               # koma (launcher) + koma-helper
+cargo test                                # unit/integration tests, incl. Vision & stitching
+./scripts/perf-probe.sh                   # 120 Hz hot path: 200 paced frames/phase
+./scripts/measure-memory.sh               # latency + footprint + capture/pin/ocr/scroll/settings gates
+./scripts/bundle-app.sh                   # build/Koma.app (LSUIElement, icon, ad-hoc)
+./scripts/build-dmg.sh                    # build/Koma-<version>-arm64.dmg + SHA256
+open build/Koma.app                       # resident menu-bar launcher
 ```
 
-Notes:
+CI pins NSH to the revision this tree was developed against,
+`440b2d2c5` (v0.8.0-397). If your local NSH is newer, update the path crates
+and `Cargo.lock` together.
 
-- `./target/release/koma --capture` opens the overlay. `--headless` selects
-  a region, annotates (with `--annotate`) and copies it, then exits (for CI);
-  `--synthetic` skips ScreenCaptureKit; `--preview` leaves the toolbar and
-  style bar on screen for a screenshot; `--perf-probe` drives 200 paced
-  moves/drags per phase and prints median/P99 hot-path latency.
-- `koma --pin <png> --x … --y … --w … --h … [--autoclose ms]` is a floating
-  pin; `koma --ocr <png> [--selftest]` runs Vision and (without `--selftest`)
-  shows the result panel.
-- `--m0-panel --selftest` is kept as the M0 diagnostic panel.
-- `--tcc-probe out.txt` reports the bundle id and Screen Recording preflight;
-  use it to see that a LaunchServices-launched bundle is a separate TCC
-  subject from the terminal that built it.
-- Builds need macOS 14+ at runtime (NSH's AppKit backend), Xcode command line
-  tools, and Rust 1.97+.
+### Package and verify
+
+```sh
+./scripts/build-dmg.sh
+# build/Koma-0.1.0-arm64.dmg
+# build/Koma-0.1.0-arm64.dmg.sha256
+
+./scripts/measure-memory.sh                # latency + footprint + pin + OCR gates
+./scripts/generate-icons.py --check        # icon/icns/template integrity (needs Pillow)
+```
+
+`bundle-app.sh` packages both Mach-Os (`koma` and `koma-helper`), writes the
+full `Info.plist` (icon, version, copyright, `LSMinimumSystemVersion = 14.0`,
+`LSUIElement = true`, screen-capture usage description), keeps symbols in
+`build/Koma.app.dSYM`, strips both shipped binaries, verifies both nested
+signatures, signs ad-hoc by default, and accepts a real identity:
+
+```sh
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+  ./scripts/bundle-app.sh
+```
+
+`build-dmg.sh` stages `Koma.app` and an `/Applications` symlink, creates a
+compressed UDZO image with `hdiutil`, mounts it read-only, verifies the app,
+icon, symlink, version and signature, detaches it, and writes SHA256.
+
+### Regenerate the artwork
+
+The app icon (`assets/icon.png`, `assets/Koma.icns`), the 18 pt menu-bar
+template (`assets/menubar-template.png`, `@2x`) and the README banner are
+generated from one script:
+
+```sh
+python3 -m pip install --user Pillow
+./scripts/generate-icons.py
+```
+
+The iconset is built with `iconutil` (10 representations, 16 → 1024 px at
+@1x/@2x) and verified by `--check`. The generated assets are committed, so
+building Koma never needs Python or Pillow.
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the development rules, the memory
+gates and the pieces of the process split.
+
+## CI and releases
+
+- **CI** (`.github/workflows/ci.yml`) checks out Koma and
+  `longbridge/nsh` side by side, installs stable Rust, runs
+  `cargo fmt -p koma --check`,
+  warms Vision's one-time model cache, runs `cargo test --locked` and
+  `cargo build --release`, packages `Koma.app`, then validates the plist, icon, LSUIElement and
+  signature.
+- **Release** (`.github/workflows/release.yml`) runs on a `v*` tag: tests,
+  builds `Koma.app`, wraps it in `Koma-<version>-arm64.dmg`, writes the
+  SHA256, and attaches both to the GitHub Release. The release job is arm64
+  because it runs on GitHub's `macos-15` Apple-silicon image.
+
+The workflows are intentionally credential-free: no signing certificate or
+notarisation secrets are required for the preview. A stable Developer ID build
+is an M3 deliverable.
 
 ## Status
 
 M0 (resident baseline), M1 (capture/selection/magnifier/toolbar) and **M2
-complete**: the full WeChat-style annotation set with a style bar and
-undo/redo, pixel-exact composition, floating pins as their own low-memory
-processes, offline Vision OCR in a short-lived helper, and the memory gates
-for all of it.
+complete**: the full WeChat-style annotation set, style bar and undo/redo,
+pixel-exact composition, floating pins as their own low-memory processes,
+offline Vision OCR, the memory gates, the icon set, app bundling, DMG
+packaging and CI.
 
-Next (M3): the settings window and hot-key rebinding, first-run/TCC
-onboarding, a stable Developer ID build with notarisation, scroll-capture
-(stitching), and packaging polish.
+Next (M3): settings and hot-key rebinding, first-run/TCC onboarding, Developer
+ID signing with notarisation, and scroll-capture stitching.
 
 ## License
 
-MIT. NSH is Apache-2.0; distributions that link it must keep its license and
-NOTICE.
+MIT © blueberrycongee. See [`LICENSE`](LICENSE).
+
+Koma links [NSH](https://github.com/longbridge/nsh) (Apache-2.0).
+Distributions that link NSH must keep its license and any NOTICE file.

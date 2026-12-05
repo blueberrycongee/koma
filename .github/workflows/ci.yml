@@ -1,0 +1,96 @@
+name: CI
+
+# Koma's Cargo.toml consumes NSH through sibling path dependencies
+# (`../nsh/crates/...`). Both repositories are checked out side by side so
+# the paths resolve exactly as they do in a developer's workspace.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: fmt · test · release build
+    # macos-15 is GitHub's arm64 (Apple silicon) hosted image.
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Koma
+        uses: actions/checkout@v4
+        with:
+          path: koma
+
+      # public repository, no token needed. Pinned to the NSH revision this
+      # tree was developed against: v0.8.0-397-g440b2d2c5. Update this SHA
+      # and Cargo.lock together when moving to a newer NSH.
+      - name: Checkout NSH (sibling path dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: longbridge/nsh
+          ref: 440b2d2c5d9596a663d67fd2a3112d3a5a06c002
+          path: nsh
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: koma
+
+      # `--all` would also format the sibling NSH checkout, whose rustfmt
+      # config targets nightly. Scope the gate to Koma's own package.
+      - name: Check formatting
+        working-directory: koma
+        run: cargo fmt -p koma --check
+
+      # A fresh runner's first Vision call compiles the recognition model
+      # (13.5–24 s); the end-to-end test asserts <10 s once warm. Run that
+      # test once to populate the cache, then run the real suite below.
+      - name: Warm the one-time Vision model cache
+        working-directory: koma
+        run: |
+          cargo test --locked \
+            ocr::tests::vision_reads_rendered_chinese_and_english_offline || true
+
+      - name: Test
+        working-directory: koma
+        run: cargo test --locked
+
+      - name: Build release binary
+        working-directory: koma
+        run: cargo build --release --locked
+
+      - name: Package Koma.app
+        working-directory: koma
+        env:
+          KOMA_SKIP_BUILD: "1"
+        run: ./scripts/bundle-app.sh
+
+      - name: Validate the bundle
+        working-directory: koma
+        run: |
+          plutil -lint build/Koma.app/Contents/Info.plist
+          test -x build/Koma.app/Contents/MacOS/koma
+          test -f build/Koma.app/Contents/Resources/Koma.icns
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' build/Koma.app/Contents/Info.plist)" = "Koma.icns"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' build/Koma.app/Contents/Info.plist)" = "14.0"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' build/Koma.app/Contents/Info.plist)" = "true"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' build/Koma.app/Contents/Info.plist)" = "com.blueberrycongee.koma"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSScreenCaptureUsageDescription' build/Koma.app/Contents/Info.plist)"
+          rm -rf /tmp/Koma.iconset
+          iconutil -c iconset assets/Koma.icns -o /tmp/Koma.iconset
+          test "$(find /tmp/Koma.iconset -name '*.png' | wc -l | tr -d ' ')" = "10"
+          codesign --verify --strict build/Koma.app
