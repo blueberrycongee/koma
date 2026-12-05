@@ -1,5 +1,5 @@
-//! The resident agent: an `NSStatusItem`, a Carbon hot key and the tiny
-//! amount of process management koma needs.
+//! The resident agent: an `NSStatusItem`, a Carbon hot key and process
+//! management.
 //!
 //! It deliberately does **not** start NSH or AppKit windows. Measurements
 //! on macOS 26/27 show that the first window a process ever shows leaves
@@ -7,10 +7,14 @@
 //! a resident screenshot tool that opened its overlay in-process could
 //! therefore never return to its 10–15 MB idle baseline. koma's overlay,
 //! pin and settings windows live in short-lived helper processes (this same
-//! binary with `--m0-panel`, and later `--capture`, `--pins`,
-//! `--settings`), which exit when their last window closes.
+//! binary with `--capture`, later `--pins`, `--settings`), which exit when
+//! their last window closes.
 
-use std::{ffi::c_void, ptr, sync::OnceLock};
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::{Mutex, OnceLock},
+};
 
 use nsh_platform_macos::{
     objc2::{
@@ -21,15 +25,50 @@ use nsh_platform_macos::{
         NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem,
         NSStatusBar, NSVariableStatusItemLength,
     },
-    objc2_foundation::{NSObject, NSObjectProtocol, NSString},
+    objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer},
     perf::ProcessSampler,
 };
 
-/// The screenshot shortcut: WeChat's ⌘⇧A.
-const HOTKEY: &str = "mod+shift+a";
+/// One candidate global shortcut. WeChat's screenshot shortcut is ⌃⌘A;
+/// when the system or WeChat already holds it, koma falls back in order.
+struct Hotkey {
+    key_code: u32,
+    modifiers: u32,
+    label: &'static str,
+}
+
 const VK_ANSI_A: u32 = 0x00;
 const CARBON_CMD: u32 = 1 << 8;
 const CARBON_SHIFT: u32 = 1 << 9;
+const CARBON_OPTION: u32 = 1 << 11;
+const CARBON_CONTROL: u32 = 1 << 12;
+
+const CANDIDATES: [Hotkey; 4] = [
+    Hotkey {
+        key_code: VK_ANSI_A,
+        modifiers: CARBON_CONTROL | CARBON_CMD,
+        label: "⌃⌘A",
+    },
+    Hotkey {
+        key_code: VK_ANSI_A,
+        modifiers: CARBON_OPTION | CARBON_CMD,
+        label: "⌥⌘A",
+    },
+    Hotkey {
+        key_code: VK_ANSI_A,
+        modifiers: CARBON_CONTROL | CARBON_SHIFT,
+        label: "⌃⇧A",
+    },
+    Hotkey {
+        key_code: VK_ANSI_A,
+        modifiers: CARBON_CMD | CARBON_SHIFT,
+        label: "⌘⇧A",
+    },
+];
+
+/// The one capture helper the agent may have running. Repeated presses of
+/// the shortcut must not stack overlays.
+static CAPTURE: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -41,6 +80,11 @@ define_class!(
     unsafe impl NSObjectProtocol for MenuTarget {}
 
     impl MenuTarget {
+        #[unsafe(method(captureScreen:))]
+        fn capture_screen(&self, _sender: Option<&NSMenuItem>) {
+            spawn_capture();
+        }
+
         #[unsafe(method(openPanel:))]
         fn open_panel(&self, _sender: Option<&NSMenuItem>) {
             spawn_helper("--m0-panel");
@@ -49,6 +93,19 @@ define_class!(
         #[unsafe(method(printFootprint:))]
         fn print_footprint(&self, _sender: Option<&NSMenuItem>) {
             log_footprint("agent");
+        }
+
+        #[unsafe(method(reapCapture:))]
+        fn reap_capture(&self, _timer: Option<&NSTimer>) {
+            let mut slot = CAPTURE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(child) = slot.as_mut()
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                log::info!("agent: capture helper exited ({status})");
+                *slot = None;
+            }
         }
 
         #[unsafe(method(quitKoma:))]
@@ -73,10 +130,20 @@ pub fn run() -> std::process::ExitCode {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let target = MenuTarget::new(mtm);
 
+    let hotkey = install_hotkey();
+    let hotkey_label = hotkey.unwrap_or("无可用快捷键");
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("koma"));
     menu.addItem(&action_item(
         mtm,
-        "打开 M0 面板",
+        &format!("截取屏幕 / Capture Screen   {hotkey_label}"),
+        sel!(captureScreen:),
+        &target,
+        "",
+    ));
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&action_item(
+        mtm,
+        "打开 M0 诊断面板",
         sel!(openPanel:),
         &target,
         "",
@@ -94,13 +161,27 @@ pub fn run() -> std::process::ExitCode {
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = status.button(mtm) {
         button.setTitle(&NSString::from_str("koma"));
-        button.setToolTip(Some(&NSString::from_str("koma — 极低内存截图（M0）")));
+        button.setToolTip(Some(&NSString::from_str(&format!(
+            "koma — 极低内存截图（{hotkey_label}）"
+        ))));
         button.setAccessibilityLabel(Some(&NSString::from_str("koma")));
     }
     status.setMenu(Some(&menu));
-    install_hotkey();
+    // Reap a finished capture helper even when the user never presses the
+    // shortcut again (a zombie would otherwise stay a kernel entry).
+    // SAFETY: Foundation's timer constructor on the main thread; `target`
+    // outlives the menu and the app's run loop.
+    let _ = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            2.0,
+            &target,
+            sel!(reapCapture:),
+            None,
+            true,
+        )
+    };
 
-    log::info!("koma agent: menu bar item and {HOTKEY} installed");
+    log::info!("koma agent: menu bar item and {hotkey_label} installed");
     log_footprint("agent idle");
     // The status bar retains the item and its menu; the target must outlive
     // the menu (items hold targets weakly), so it stays here until Quit.
@@ -138,17 +219,52 @@ fn action_item(
 
 /// Launches this executable in `role`, detached from the agent, with its
 /// output going to the same log destination.
-fn spawn_helper(role: &str) {
+fn spawn_helper(role: &str) -> Option<std::process::Child> {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
             log::error!("cannot find koma's own executable: {e}");
-            return;
+            return None;
         }
     };
     match std::process::Command::new(&exe).arg(role).spawn() {
-        Ok(child) => log::info!("agent: spawned {role} helper (pid {})", child.id()),
-        Err(e) => log::error!("agent: cannot spawn {role}: {e}"),
+        Ok(child) => {
+            log::info!("agent: spawned {role} helper (pid {})", child.id());
+            Some(child)
+        }
+        Err(e) => {
+            log::error!("agent: cannot spawn {role}: {e}");
+            None
+        }
+    }
+}
+
+/// Spawns `--capture` unless a helper from an earlier press is still alive.
+fn spawn_capture() {
+    let mut slot = CAPTURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(child) = slot.as_mut() {
+        match child.try_wait() {
+            Ok(None) => {
+                log::info!(
+                    "agent: a capture helper is already running (pid {}); not stacking another",
+                    child.id()
+                );
+                return;
+            }
+            Ok(Some(status)) => {
+                log::info!("agent: previous capture helper exited ({status})");
+                *slot = None;
+            }
+            Err(e) => {
+                log::warn!("agent: cannot check the capture helper: {e}");
+                *slot = None;
+            }
+        }
+    }
+    if let Some(child) = spawn_helper("--capture") {
+        *slot = Some(child);
     }
 }
 
@@ -219,29 +335,30 @@ unsafe extern "C" fn hotkey_pressed(
     _event: EventRef,
     _user_data: *mut c_void,
 ) -> OsStatus {
+    log::info!("agent: global shortcut pressed");
     if let Some(f) = ON_HOTKEY.get() {
         f();
     }
     EVENT_NOT_HANDLED
 }
 
-/// Registers ⌘⇧A with Carbon, and makes it spawn the capture helper.
-fn install_hotkey() {
-    let _ = ON_HOTKEY.set(|| spawn_helper("--m0-panel"));
-    // 'KOMA'
+/// Installs the event handler and registers the first shortcut the system
+/// grants. Returns the active label, or `None` when every candidate is
+/// taken (the menu still starts a capture).
+fn install_hotkey() -> Option<&'static str> {
+    let _ = ON_HOTKEY.set(spawn_capture);
     let signature = u32::from_be_bytes(*b"KOMA");
     let specs = [EventTypeSpec {
         event_class: EVENT_CLASS_KEYBOARD,
         event_kind: EVENT_HOT_KEY_PRESSED,
     }];
     let mut handler: EventHandlerRef = ptr::null_mut();
-    let mut hotkey: EventHotKeyRef = ptr::null_mut();
     // SAFETY: Carbon's application event target and documented calls; the
     // handler is a C function with the documented signature, and the out
     // pointers are valid stack slots.
-    let status = unsafe {
+    unsafe {
         let target = GetApplicationEventTarget();
-        InstallEventHandler(
+        let status = InstallEventHandler(
             target,
             Some(hotkey_pressed),
             specs.len(),
@@ -249,16 +366,38 @@ fn install_hotkey() {
             ptr::null_mut(),
             &mut handler,
         );
-        RegisterEventHotKey(
-            VK_ANSI_A,
-            CARBON_CMD | CARBON_SHIFT,
-            EventHotKeyId { signature, id: 1 },
-            target,
-            0,
-            &mut hotkey,
-        )
-    };
-    if status != 0 {
-        log::error!("agent: RegisterEventHotKey failed: {status}");
+        log::info!("agent: InstallEventHandler status {status}");
+        if status != 0 {
+            log::error!("agent: InstallEventHandler failed: {status}");
+            return None;
+        }
+        for (index, candidate) in CANDIDATES.iter().enumerate() {
+            let mut reference: EventHotKeyRef = ptr::null_mut();
+            let status = RegisterEventHotKey(
+                candidate.key_code,
+                candidate.modifiers,
+                EventHotKeyId {
+                    signature,
+                    id: index as u32 + 1,
+                },
+                target,
+                0,
+                &mut reference,
+            );
+            log::info!(
+                "agent: RegisterEventHotKey {} status {status}",
+                candidate.label
+            );
+            if status == 0 {
+                log::info!("agent: registered global shortcut {}", candidate.label);
+                return Some(candidate.label);
+            }
+            log::info!(
+                "agent: {} is taken (status {status}); trying the next fallback",
+                candidate.label
+            );
+        }
     }
+    log::error!("agent: no global shortcut could be registered");
+    None
 }

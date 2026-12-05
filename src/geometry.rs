@@ -1,0 +1,964 @@
+//! Pure screen geometry and selection logic.
+//!
+//! Everything the capture overlay decides is a number here: the coordinate
+//! conversion between AppKit's bottom-left global points, ScreenCaptureKit's
+//! top-left global points and Retina pixel rectangles; selection drags,
+//! handles and snapping; and where the magnifier sits near a screen edge.
+//!
+//! This module has no AppKit types on purpose, so the maths is unit tested
+//! without a window server. `docs/architecture.md` §3.3 is the contract.
+
+/// A point in a coordinate space whose origin is the primary display's
+/// top-left corner and whose y axis points down (ScreenCaptureKit's
+/// `CGWindow`/`SCDisplay` space). All values are points, never pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point {
+    pub const fn new(x: f64, y: f64) -> Self {
+        Point { x, y }
+    }
+}
+
+/// A rectangle in the same top-left global space as [`Point`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Rect {
+    pub const fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
+        Rect { x, y, w, h }
+    }
+
+    pub const fn from_points(a: Point, b: Point) -> Self {
+        Rect {
+            x: if a.x < b.x { a.x } else { b.x },
+            y: if a.y < b.y { a.y } else { b.y },
+            w: (a.x - b.x).abs(),
+            h: (a.y - b.y).abs(),
+        }
+    }
+
+    pub fn right(&self) -> f64 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f64 {
+        self.y + self.h
+    }
+
+    pub fn center(&self) -> Point {
+        Point::new(self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0.0 || self.h <= 0.0
+    }
+
+    pub fn contains(&self, p: Point) -> bool {
+        p.x >= self.x && p.x < self.right() && p.y >= self.y && p.y < self.bottom()
+    }
+
+    #[allow(dead_code)]
+    pub fn intersects(&self, other: &Rect) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+
+    pub fn intersect(&self, other: &Rect) -> Rect {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let r = self.right().min(other.right());
+        let b = self.bottom().min(other.bottom());
+        Rect::new(x, y, (r - x).max(0.0), (b - y).max(0.0))
+    }
+
+    pub fn union(&self, other: &Rect) -> Rect {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let r = self.right().max(other.right());
+        let b = self.bottom().max(other.bottom());
+        Rect::new(x, y, r - x, b - y)
+    }
+
+    /// Snaps every edge of `self` to the nearest edge in `targets` when it
+    /// is within `tolerance` points.
+    pub fn snap_edges(&self, targets: &[Rect], tolerance: f64) -> Rect {
+        let mut out = *self;
+        let mut left = self.x;
+        let mut right = self.right();
+        let mut top = self.y;
+        let mut bottom = self.bottom();
+        let mut left_d = tolerance;
+        let mut right_d = tolerance;
+        let mut top_d = tolerance;
+        let mut bottom_d = tolerance;
+        for t in targets {
+            for edge in [t.x, t.right(), t.center().x] {
+                let d = (edge - self.x).abs();
+                if d < left_d {
+                    left_d = d;
+                    left = edge;
+                }
+                let d = (edge - self.right()).abs();
+                if d < right_d {
+                    right_d = d;
+                    right = edge;
+                }
+            }
+            for edge in [t.y, t.bottom(), t.center().y] {
+                let d = (edge - self.y).abs();
+                if d < top_d {
+                    top_d = d;
+                    top = edge;
+                }
+                let d = (edge - self.bottom()).abs();
+                if d < bottom_d {
+                    bottom_d = d;
+                    bottom = edge;
+                }
+            }
+        }
+        // Only move an edge when it could keep the rectangle non-empty.
+        if right - left >= 1.0 {
+            out.x = left;
+            out.w = right - left;
+        }
+        if bottom - top >= 1.0 {
+            out.y = top;
+            out.h = bottom - top;
+        }
+        out
+    }
+
+    /// Rounds every edge to a whole physical pixel of a `scale` display.
+    /// Retina 2× therefore lands on half points, which is what makes a
+    /// copied screenshot pixel-exact instead of half a pixel soft.
+    pub fn quantized(&self, scale: f64) -> Rect {
+        if scale <= 0.0 {
+            return *self;
+        }
+        let step = 1.0 / scale;
+        let x = (self.x / step).round() * step;
+        let y = (self.y / step).round() * step;
+        let r = (self.right() / step).round() * step;
+        let b = (self.bottom() / step).round() * step;
+        Rect::new(x, y, (r - x).max(step), (b - y).max(step))
+    }
+
+    /// The pixel rectangle of this (already display-local) rectangle.
+    pub fn to_pixels(&self, scale: f64) -> PixelRect {
+        let x = (self.x * scale).round() as i64;
+        let y = (self.y * scale).round() as i64;
+        let w = (self.w * scale).round().max(1.0) as u32;
+        let h = (self.h * scale).round().max(1.0) as u32;
+        PixelRect { x, y, w, h }
+    }
+}
+
+/// A rectangle in device pixels, top-left origin. This is the unit every
+/// output path (crop, copy, save, OCR, pin) uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x: i64,
+    pub y: i64,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl PixelRect {
+    pub fn max_x(&self) -> i64 {
+        self.x + self.w as i64
+    }
+
+    pub fn max_y(&self) -> i64 {
+        self.y + self.h as i64
+    }
+
+    pub fn clamped(&self, width: u32, height: u32) -> PixelRect {
+        let x0 = self.x.clamp(0, width as i64);
+        let y0 = self.y.clamp(0, height as i64);
+        let x1 = self.max_x().clamp(0, width as i64);
+        let y1 = self.max_y().clamp(0, height as i64);
+        PixelRect {
+            x: x0,
+            y: y0,
+            w: (x1 - x0).max(1) as u32,
+            h: (y1 - y0).max(1) as u32,
+        }
+    }
+}
+
+/// One physical display. `frame` is top-left global points, matching
+/// `SCDisplay.frame`; `scale` is `NSScreen.backingScaleFactor`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Screen {
+    pub id: u32,
+    pub frame: Rect,
+    pub scale: f64,
+}
+
+impl Screen {
+    pub fn pixel_width(&self) -> u32 {
+        (self.frame.w * self.scale).round().max(1.0) as u32
+    }
+
+    pub fn pixel_height(&self) -> u32 {
+        (self.frame.h * self.scale).round().max(1.0) as u32
+    }
+
+    pub fn contains(&self, p: Point) -> bool {
+        self.frame.contains(p)
+    }
+
+    /// A global point to this display's local top-left points.
+    pub fn to_local(&self, p: Point) -> Point {
+        Point::new(p.x - self.frame.x, p.y - self.frame.y)
+    }
+
+    pub fn to_global(&self, p: Point) -> Point {
+        Point::new(p.x + self.frame.x, p.y + self.frame.y)
+    }
+
+    /// A global rectangle's part on this display, as local points.
+    pub fn local_part(&self, rect: Rect) -> Option<Rect> {
+        let part = rect.intersect(&self.frame);
+        (!part.is_empty())
+            .then(|| Rect::new(part.x - self.frame.x, part.y - self.frame.y, part.w, part.h))
+    }
+
+    /// The pixel rectangle of a local points rectangle, clamped to the
+    /// display's pixel grid.
+    pub fn local_pixels(&self, local: Rect) -> PixelRect {
+        local
+            .to_pixels(self.scale)
+            .clamped(self.pixel_width(), self.pixel_height())
+    }
+
+    /// The global pixel position of a global point, as `(x, y)` in the
+    /// display's frozen image.
+    pub fn pixel_at(&self, global: Point) -> Option<(u32, u32)> {
+        if !self.contains(global) {
+            return None;
+        }
+        let local = self.to_local(global);
+        let x = (local.x * self.scale).floor() as i64;
+        let y = (local.y * self.scale).floor() as i64;
+        Some((
+            x.clamp(0, self.pixel_width() as i64 - 1) as u32,
+            y.clamp(0, self.pixel_height() as i64 - 1) as u32,
+        ))
+    }
+}
+
+/// All displays, with the primary display's height for AppKit conversion.
+#[derive(Clone, Debug, Default)]
+pub struct ScreenSet {
+    pub screens: Vec<Screen>,
+    /// `NSScreen.screens[0].frame.height` in points.
+    pub primary_height: f64,
+}
+
+impl ScreenSet {
+    /// Converts an AppKit global point (primary display's bottom-left
+    /// origin, y up) to the top-left space used everywhere else.
+    pub fn from_appkit(&self, p: Point) -> Point {
+        Point::new(p.x, self.primary_height - p.y)
+    }
+
+    /// The inverse: top-left global to AppKit global.
+    pub fn to_appkit(&self, p: Point) -> Point {
+        Point::new(p.x, self.primary_height - p.y)
+    }
+
+    pub fn virtual_bounds(&self) -> Rect {
+        let mut it = self.screens.iter();
+        let Some(first) = it.next() else {
+            return Rect::default();
+        };
+        let mut out = first.frame;
+        for s in it {
+            out = out.union(&s.frame);
+        }
+        out
+    }
+
+    pub fn screen_at(&self, p: Point) -> Option<&Screen> {
+        self.screens.iter().find(|s| s.contains(p))
+    }
+
+    /// The display whose frame contains most of `rect` (ties go to the
+    /// earlier display, which is the primary one).
+    pub fn dominant_screen(&self, rect: Rect) -> Option<&Screen> {
+        self.screens
+            .iter()
+            .map(|s| {
+                let part = s.frame.intersect(&rect);
+                (s, part.w * part.h)
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(s, _)| s)
+    }
+
+    pub fn clamp_to_virtual(&self, rect: Rect) -> Rect {
+        let bounds = self.virtual_bounds();
+        let x = rect.x.clamp(bounds.x, (bounds.right() - 1.0).max(bounds.x));
+        let y = rect
+            .y
+            .clamp(bounds.y, (bounds.bottom() - 1.0).max(bounds.y));
+        let w = rect.w.min(bounds.right() - x).max(1.0);
+        let h = rect.h.min(bounds.bottom() - y).max(1.0);
+        Rect::new(x, y, w, h)
+    }
+}
+
+/// One of the eight resize handles around a selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handle {
+    North,
+    NorthEast,
+    East,
+    SouthEast,
+    South,
+    SouthWest,
+    West,
+    NorthWest,
+}
+
+impl Handle {
+    pub const ALL: [Handle; 8] = [
+        Handle::NorthWest,
+        Handle::North,
+        Handle::NorthEast,
+        Handle::East,
+        Handle::SouthEast,
+        Handle::South,
+        Handle::SouthWest,
+        Handle::West,
+    ];
+
+    /// The handle's centre in local (view) coordinates.
+    pub fn center(&self, rect: Rect) -> Point {
+        let (x, y) = match self {
+            Handle::NorthWest => (rect.x, rect.y),
+            Handle::North => (rect.x + rect.w / 2.0, rect.y),
+            Handle::NorthEast => (rect.right(), rect.y),
+            Handle::East => (rect.right(), rect.y + rect.h / 2.0),
+            Handle::SouthEast => (rect.right(), rect.bottom()),
+            Handle::South => (rect.x + rect.w / 2.0, rect.bottom()),
+            Handle::SouthWest => (rect.x, rect.bottom()),
+            Handle::West => (rect.x, rect.y + rect.h / 2.0),
+        };
+        Point::new(x, y)
+    }
+
+    pub fn moves_left(&self) -> bool {
+        matches!(self, Handle::West | Handle::NorthWest | Handle::SouthWest)
+    }
+
+    pub fn moves_right(&self) -> bool {
+        matches!(self, Handle::East | Handle::NorthEast | Handle::SouthEast)
+    }
+
+    pub fn moves_top(&self) -> bool {
+        matches!(self, Handle::North | Handle::NorthWest | Handle::NorthEast)
+    }
+
+    pub fn moves_bottom(&self) -> bool {
+        matches!(self, Handle::South | Handle::SouthWest | Handle::SouthEast)
+    }
+
+    /// The cursor AppKit uses for this direction.
+    pub fn cursor_kind(&self) -> CursorKind {
+        match self {
+            Handle::North | Handle::South => CursorKind::ResizeVertical,
+            Handle::East | Handle::West => CursorKind::ResizeHorizontal,
+            Handle::NorthWest | Handle::SouthEast => CursorKind::ResizeDiagonalDown,
+            Handle::NorthEast | Handle::SouthWest => CursorKind::ResizeDiagonalUp,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+    ResizeVertical,
+    ResizeHorizontal,
+    ResizeDiagonalDown,
+    ResizeDiagonalUp,
+}
+
+/// What a press at `point` (local points) starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    /// Start a new selection (or click a window under the pointer).
+    Outside,
+    Inside,
+    Handle(Handle),
+}
+
+/// The handle within `radius` points of `point`, if any.
+pub fn handle_at(rect: Rect, point: Point, radius: f64) -> Option<Handle> {
+    for h in Handle::ALL {
+        let c = h.center(rect);
+        if (point.x - c.x).abs() <= radius && (point.y - c.y).abs() <= radius {
+            return Some(h);
+        }
+    }
+    None
+}
+
+pub fn hit_test(rect: Option<Rect>, point: Point, radius: f64) -> Hit {
+    let Some(rect) = rect else {
+        return Hit::Outside;
+    };
+    if let Some(h) = handle_at(rect, point, radius) {
+        return Hit::Handle(h);
+    }
+    if rect.contains(point) {
+        Hit::Inside
+    } else {
+        Hit::Outside
+    }
+}
+
+/// A free drag from `anchor` to `current`. Shift keeps it square, Option
+/// draws from the centre; both honour the quadrant the pointer is in.
+pub fn drag_rect(anchor: Point, current: Point, shift: bool, option: bool) -> Rect {
+    if !option {
+        let mut rect = Rect::from_points(anchor, current);
+        if shift {
+            let side = rect.w.max(rect.h);
+            rect.x = if current.x < anchor.x {
+                anchor.x - side
+            } else {
+                anchor.x
+            };
+            rect.y = if current.y < anchor.y {
+                anchor.y - side
+            } else {
+                anchor.y
+            };
+            rect.w = side;
+            rect.h = side;
+        }
+        rect
+    } else {
+        let dx = (current.x - anchor.x).abs();
+        let dy = (current.y - anchor.y).abs();
+        let (mut w, mut h) = (dx * 2.0, dy * 2.0);
+        if shift {
+            w = w.max(h);
+            h = w;
+        }
+        Rect::new(anchor.x - w / 2.0, anchor.y - h / 2.0, w, h)
+    }
+}
+
+/// Resizes `rect` by dragging `handle` to `point` (local points). Shift
+/// keeps the aspect square for corner handles; Option keeps the centre.
+pub fn resize_rect(rect: Rect, handle: Handle, point: Point, shift: bool, option: bool) -> Rect {
+    let mut left = rect.x;
+    let mut right = rect.right();
+    let mut top = rect.y;
+    let mut bottom = rect.bottom();
+    if handle.moves_left() {
+        left = point.x.min(right - 1.0);
+    }
+    if handle.moves_right() {
+        right = point.x.max(left + 1.0);
+    }
+    if handle.moves_top() {
+        top = point.y.min(bottom - 1.0);
+    }
+    if handle.moves_bottom() {
+        bottom = point.y.max(top + 1.0);
+    }
+    let mut out = Rect::new(left, top, right - left, bottom - top);
+    if shift
+        && matches!(
+            handle,
+            Handle::NorthEast | Handle::NorthWest | Handle::SouthEast | Handle::SouthWest
+        )
+    {
+        let side = out.w.max(out.h);
+        if handle.moves_left() {
+            out.x = out.right() - side;
+        }
+        if handle.moves_top() {
+            out.y = out.bottom() - side;
+        }
+        out.w = side;
+        out.h = side;
+    }
+    if option {
+        // Mirror the dragged edges around the original centre. Using the
+        // resized rectangle's own centre would drift by the drag distance.
+        let center = rect.center();
+        let mut half_w = out.w / 2.0;
+        let mut half_h = out.h / 2.0;
+        if handle.moves_left() || handle.moves_right() {
+            half_w = (point.x - center.x).abs().max(0.5);
+        }
+        if handle.moves_top() || handle.moves_bottom() {
+            half_h = (point.y - center.y).abs().max(0.5);
+        }
+        if shift
+            && matches!(
+                handle,
+                Handle::NorthEast | Handle::NorthWest | Handle::SouthEast | Handle::SouthWest
+            )
+        {
+            let side = half_w.max(half_h);
+            half_w = side;
+            half_h = side;
+        }
+        out = Rect::new(
+            center.x - half_w,
+            center.y - half_h,
+            half_w * 2.0,
+            half_h * 2.0,
+        );
+    }
+    out
+}
+
+/// The top-left of the magnifier: beside the pointer, flipped to the other
+/// side (and above) when it would leave `view`.
+pub fn magnifier_origin(cursor: Point, view: (f64, f64), magnifier: (f64, f64), gap: f64) -> Point {
+    let mut x = cursor.x + gap;
+    let mut y = cursor.y + gap;
+    if x + magnifier.0 > view.0 - 4.0 {
+        x = cursor.x - gap - magnifier.0;
+    }
+    if y + magnifier.1 > view.1 - 4.0 {
+        y = cursor.y - gap - magnifier.1;
+    }
+    Point::new(
+        x.clamp(4.0, (view.0 - magnifier.0 - 4.0).max(4.0)),
+        y.clamp(4.0, (view.1 - magnifier.1 - 4.0).max(4.0)),
+    )
+}
+
+/// Where the toolbar goes for a selection: below it, above it when the
+/// screen is too short, and just inside its bottom edge as a last resort.
+pub fn toolbar_origin(selection: Rect, screen: Rect, toolbar: (f64, f64), gap: f64) -> Point {
+    let below = selection.bottom() + gap;
+    if below + toolbar.1 <= screen.bottom() - gap {
+        return Point::new(
+            (selection.x + selection.w / 2.0 - toolbar.0 / 2.0).clamp(
+                screen.x + gap,
+                (screen.right() - toolbar.0 - gap).max(screen.x + gap),
+            ),
+            below,
+        );
+    }
+    let above = selection.y - gap - toolbar.1;
+    if above >= screen.y + gap {
+        return Point::new(
+            (selection.x + selection.w / 2.0 - toolbar.0 / 2.0).clamp(
+                screen.x + gap,
+                (screen.right() - toolbar.0 - gap).max(screen.x + gap),
+            ),
+            above,
+        );
+    }
+    // Inside, at the bottom edge: it covers the least useful part of the
+    // selection and always fits.
+    Point::new(
+        (selection.x + selection.w / 2.0 - toolbar.0 / 2.0).clamp(
+            screen.x + gap,
+            (screen.right() - toolbar.0 - gap).max(screen.x + gap),
+        ),
+        (selection.bottom() - toolbar.1 - gap).max(screen.y + gap),
+    )
+}
+
+/// The sample rectangle in a frozen image around pixel `(px, py)`.
+pub fn magnifier_sample(
+    center: (u32, u32),
+    sample: u32,
+    width: u32,
+    height: u32,
+) -> (u32, u32, u32, u32) {
+    let half = sample as i64 / 2;
+    let cx = center.0 as i64;
+    let cy = center.1 as i64;
+    let mut x0 = cx - half;
+    let mut y0 = cy - half;
+    let x1 = x0 + sample as i64;
+    let y1 = y0 + sample as i64;
+    if x0 < 0 {
+        x0 = 0;
+    }
+    if y0 < 0 {
+        y0 = 0;
+    }
+    let x1 = x1.min(width as i64);
+    let y1 = y1.min(height as i64);
+    (
+        x0 as u32,
+        y0 as u32,
+        (x1 - x0).max(1) as u32,
+        (y1 - y0).max(1) as u32,
+    )
+}
+
+pub fn hex(rgb: (u8, u8, u8)) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb.0, rgb.1, rgb.2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "{a} != {b}");
+    }
+
+    #[test]
+    fn appkit_and_top_left_points_are_mirrored() {
+        let set = ScreenSet {
+            screens: vec![Screen {
+                id: 1,
+                frame: Rect::new(0.0, 0.0, 1800.0, 1169.0),
+                scale: 2.0,
+            }],
+            primary_height: 1169.0,
+        };
+        let top_left = set.from_appkit(Point::new(100.0, 1000.0));
+        approx(top_left.x, 100.0);
+        approx(top_left.y, 169.0);
+        let back = set.to_appkit(top_left);
+        approx(back.y, 1000.0);
+    }
+
+    #[test]
+    fn a_screen_above_the_primary_has_negative_top_left_y() {
+        let primary = Screen {
+            id: 1,
+            frame: Rect::new(0.0, 0.0, 1800.0, 1169.0),
+            scale: 2.0,
+        };
+        let upper = Screen {
+            id: 2,
+            // AppKit frame y=1169, h=900 => top-left y = -900.
+            frame: Rect::new(0.0, -900.0, 1800.0, 900.0),
+            scale: 2.0,
+        };
+        assert!(upper.contains(Point::new(10.0, -10.0)));
+        assert!(!upper.contains(Point::new(10.0, 10.0)));
+        assert!(primary.contains(Point::new(10.0, 10.0)));
+        approx(
+            upper.to_global(upper.to_local(Point::new(0.0, -100.0))).y,
+            -100.0,
+        );
+    }
+
+    #[test]
+    fn retina_pixels_are_exact() {
+        let screen = Screen {
+            id: 1,
+            frame: Rect::new(0.0, 0.0, 1800.0, 1169.0),
+            scale: 2.0,
+        };
+        let local = Rect::new(10.0, 20.0, 100.0, 50.0);
+        assert_eq!(
+            screen.local_pixels(local),
+            PixelRect {
+                x: 20,
+                y: 40,
+                w: 200,
+                h: 100
+            }
+        );
+        assert_eq!(screen.pixel_at(Point::new(10.0, 20.0)), Some((20, 40)));
+        assert_eq!(
+            screen.pixel_at(Point::new(1799.9, 1168.9)),
+            Some((3599, 2337))
+        );
+    }
+
+    #[test]
+    fn quantization_lands_on_half_points_at_two_x() {
+        let r = Rect::new(10.2, 20.3, 100.3, 50.7);
+        let q = r.quantized(2.0);
+        approx(q.x * 2.0, (r.x * 2.0).round());
+        approx((q.x + q.w) * 2.0, (r.right() * 2.0).round());
+        let one = r.quantized(1.0);
+        approx(one.x, 10.0);
+        approx(one.right(), 111.0);
+    }
+
+    #[test]
+    fn drag_builds_a_normalized_rectangle() {
+        let r = drag_rect(
+            Point::new(100.0, 100.0),
+            Point::new(20.0, 40.0),
+            false,
+            false,
+        );
+        assert_eq!(r, Rect::new(20.0, 40.0, 80.0, 60.0));
+    }
+
+    #[test]
+    fn shift_makes_a_square_toward_the_pointer() {
+        let r = drag_rect(
+            Point::new(100.0, 100.0),
+            Point::new(20.0, 40.0),
+            true,
+            false,
+        );
+        approx(r.w, 80.0);
+        approx(r.h, 80.0);
+        approx(r.right(), 100.0);
+        approx(r.bottom(), 100.0);
+    }
+
+    #[test]
+    fn option_draws_from_the_center() {
+        let r = drag_rect(
+            Point::new(100.0, 100.0),
+            Point::new(120.0, 140.0),
+            false,
+            true,
+        );
+        assert_eq!(r, Rect::new(80.0, 60.0, 40.0, 80.0));
+        let c = r.center();
+        approx(c.x, 100.0);
+        approx(c.y, 100.0);
+    }
+
+    #[test]
+    fn handles_resize_each_edge() {
+        let r = Rect::new(10.0, 20.0, 100.0, 50.0);
+        assert_eq!(
+            resize_rect(r, Handle::East, Point::new(200.0, 0.0), false, false),
+            Rect::new(10.0, 20.0, 190.0, 50.0)
+        );
+        assert_eq!(
+            resize_rect(r, Handle::NorthWest, Point::new(0.0, 0.0), false, false),
+            Rect::new(0.0, 0.0, 110.0, 70.0)
+        );
+        let moved = resize_rect(r, Handle::South, Point::new(0.0, 30.0), false, false);
+        assert_eq!(moved.h, 10.0);
+        // Crossing the opposite edge clamps at one point, never negative.
+        let tiny = resize_rect(r, Handle::East, Point::new(-100.0, 0.0), false, false);
+        approx(tiny.w, 1.0);
+    }
+
+    #[test]
+    fn option_resize_keeps_the_center() {
+        let r = Rect::new(10.0, 20.0, 100.0, 50.0);
+        let out = resize_rect(r, Handle::East, Point::new(120.0, 0.0), false, true);
+        let c = out.center();
+        approx(c.x, 60.0);
+        approx(c.y, 45.0);
+        approx(out.w, 120.0);
+        approx(out.x, 0.0);
+        // A vertical-only drag keeps the original height.
+        let out = resize_rect(r, Handle::South, Point::new(0.0, 100.0), false, true);
+        approx(out.center().x, 60.0);
+        approx(out.center().y, 45.0);
+        approx(out.h, 110.0);
+    }
+
+    #[test]
+    fn hit_testing_prefers_handles_then_the_interior() {
+        let r = Rect::new(10.0, 10.0, 100.0, 100.0);
+        assert_eq!(hit_test(None, Point::new(10.0, 10.0), 5.0), Hit::Outside);
+        assert_eq!(
+            hit_test(Some(r), Point::new(11.0, 11.0), 5.0),
+            Hit::Handle(Handle::NorthWest)
+        );
+        assert_eq!(hit_test(Some(r), Point::new(60.0, 60.0), 5.0), Hit::Inside);
+        assert_eq!(
+            hit_test(Some(r), Point::new(200.0, 200.0), 5.0),
+            Hit::Outside
+        );
+    }
+
+    #[test]
+    fn edges_snap_only_within_tolerance() {
+        let r = Rect::new(100.0, 100.0, 50.0, 50.0);
+        let target = Rect::new(96.0, 150.0, 200.0, 100.0);
+        let snapped = r.snap_edges(&[target], 8.0);
+        approx(snapped.x, 96.0);
+        approx(snapped.y, 100.0);
+        approx(snapped.bottom(), 150.0);
+        let far = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(r.snap_edges(&[far], 8.0), r);
+    }
+
+    #[test]
+    fn magnifier_flips_at_each_edge() {
+        let view = (1000.0, 800.0);
+        let mag = (150.0, 150.0);
+        let inner = magnifier_origin(Point::new(500.0, 400.0), view, mag, 16.0);
+        assert_eq!(inner, Point::new(516.0, 416.0));
+        let right = magnifier_origin(Point::new(990.0, 400.0), view, mag, 16.0);
+        assert!(right.x + mag.0 <= view.0);
+        assert!(right.x < 990.0);
+        let corner = magnifier_origin(Point::new(995.0, 795.0), view, mag, 16.0);
+        assert!(corner.x >= 4.0 && corner.y >= 4.0);
+        assert!(corner.x + mag.0 <= view.0 && corner.y + mag.1 <= view.1);
+    }
+
+    #[test]
+    fn toolbar_flips_above_and_then_inside() {
+        let screen = Rect::new(0.0, 0.0, 1800.0, 1169.0);
+        let toolbar = (400.0, 44.0);
+        let low = Rect::new(100.0, 100.0, 500.0, 200.0);
+        assert_eq!(
+            toolbar_origin(low, screen, toolbar, 8.0),
+            Point::new(150.0, 308.0)
+        );
+        let bottom = Rect::new(100.0, 1100.0, 500.0, 60.0);
+        let p = toolbar_origin(bottom, screen, toolbar, 8.0);
+        assert_eq!(p.y, 1048.0);
+        let full = Rect::new(0.0, 0.0, 1800.0, 1169.0);
+        let p = toolbar_origin(full, screen, toolbar, 8.0);
+        assert_eq!(p.y, 1169.0 - 44.0 - 8.0);
+    }
+
+    #[test]
+    fn magnifier_sampling_clamps_at_the_image_border() {
+        assert_eq!(magnifier_sample((0, 0), 15, 100, 100), (0, 0, 8, 8));
+        assert_eq!(magnifier_sample((50, 50), 15, 100, 100), (43, 43, 15, 15));
+        assert_eq!(magnifier_sample((99, 99), 15, 100, 100), (92, 92, 8, 8));
+    }
+
+    fn two_screens() -> ScreenSet {
+        ScreenSet {
+            // AppKit frames: primary (0,0,1800,1169), secondary to its
+            // right (1800,0,1920,1080), and one above the primary.
+            screens: vec![
+                Screen {
+                    id: 1,
+                    frame: Rect::new(0.0, 0.0, 1800.0, 1169.0),
+                    scale: 2.0,
+                },
+                Screen {
+                    id: 2,
+                    frame: Rect::new(1800.0, 0.0, 1920.0, 1080.0),
+                    scale: 2.0,
+                },
+                Screen {
+                    id: 3,
+                    frame: Rect::new(0.0, -900.0, 1800.0, 900.0),
+                    scale: 1.0,
+                },
+            ],
+            primary_height: 1169.0,
+        }
+    }
+
+    #[test]
+    fn finds_the_display_under_a_global_point() {
+        let set = two_screens();
+        assert_eq!(set.screen_at(Point::new(10.0, 10.0)).unwrap().id, 1);
+        assert_eq!(set.screen_at(Point::new(2000.0, 10.0)).unwrap().id, 2);
+        assert_eq!(set.screen_at(Point::new(10.0, -10.0)).unwrap().id, 3);
+        assert!(set.screen_at(Point::new(1900.0, -10.0)).is_none());
+    }
+
+    #[test]
+    fn a_selection_is_split_into_local_parts() {
+        let set = two_screens();
+        let selection = Rect::new(1700.0, 100.0, 300.0, 200.0);
+        let left = set.screen_at(Point::new(1700.0, 100.0)).unwrap();
+        let right = set.screen_at(Point::new(1900.0, 100.0)).unwrap();
+        assert_eq!(
+            left.local_part(selection),
+            Some(Rect::new(1700.0, 100.0, 100.0, 200.0))
+        );
+        assert_eq!(
+            right.local_part(selection),
+            Some(Rect::new(0.0, 100.0, 200.0, 200.0))
+        );
+        assert_eq!(set.dominant_screen(selection).unwrap().id, 2);
+        // 2× pixels, local to each display.
+        assert_eq!(
+            right.local_pixels(Rect::new(0.0, 100.0, 200.0, 200.0)),
+            PixelRect {
+                x: 0,
+                y: 200,
+                w: 400,
+                h: 400
+            }
+        );
+    }
+
+    #[test]
+    fn virtual_bounds_cover_every_display_and_clamp() {
+        let set = two_screens();
+        assert_eq!(set.virtual_bounds(), Rect::new(0.0, -900.0, 3720.0, 2069.0));
+        let clamped = set.clamp_to_virtual(Rect::new(-100.0, -2000.0, 5000.0, 5000.0));
+        assert_eq!(clamped, Rect::new(0.0, -900.0, 3720.0, 2069.0));
+    }
+
+    #[test]
+    fn all_eight_handles_hit_and_resize_their_edge() {
+        let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+        for handle in Handle::ALL.iter() {
+            let c = handle.center(r);
+            assert_eq!(
+                hit_test(Some(r), c, 5.0),
+                Hit::Handle(*handle),
+                "handle {handle:?} at {c:?}"
+            );
+        }
+        let cases = [
+            (
+                Handle::North,
+                Point::new(200.0, 50.0),
+                Rect::new(100.0, 50.0, 200.0, 250.0),
+            ),
+            (
+                Handle::South,
+                Point::new(200.0, 350.0),
+                Rect::new(100.0, 100.0, 200.0, 250.0),
+            ),
+            (
+                Handle::East,
+                Point::new(350.0, 200.0),
+                Rect::new(100.0, 100.0, 250.0, 200.0),
+            ),
+            (
+                Handle::West,
+                Point::new(50.0, 200.0),
+                Rect::new(50.0, 100.0, 250.0, 200.0),
+            ),
+        ];
+        for (handle, point, expected) in cases {
+            assert_eq!(
+                resize_rect(r, handle, point, false, false),
+                expected,
+                "{handle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resizing_past_the_opposite_edge_keeps_a_pixel() {
+        let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+        let out = resize_rect(r, Handle::West, Point::new(400.0, 0.0), false, false);
+        assert!(out.w >= 1.0);
+        assert!(out.x <= out.right());
+        let out = resize_rect(r, Handle::North, Point::new(0.0, 500.0), false, false);
+        assert!(out.h >= 1.0);
+    }
+
+    #[test]
+    fn hex_is_uppercase_rrggbb() {
+        assert_eq!(hex((0, 127, 255)), "#007FFF");
+    }
+}

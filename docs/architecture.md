@@ -1,7 +1,7 @@
 # koma 架构（V1）与 M0 内存基线
 
-> 状态：Phase 1 完成。本文档是 V1 的实现依据，不是愿景稿；所有结论都来自
-> 本机 NSH 0.8.0 源码、可运行 M0 骨架和实测数据。
+> 状态：**M0 完成，M1 完成**（见 §8）。本文档是 V1 的实现依据，不是愿景稿；
+> 所有结论都来自本机 NSH 0.8.0 源码、可运行的 M0/M1 和实测数据。
 >
 > 环境：macOS 27.0.1 (26A434) / arm64；rustc 1.100.1；cargo 1.102.0；
 > `nsh 0.8.0 (96acc34 nightly 2026-12-02)`；NSH 源码
@@ -496,15 +496,15 @@ M3 加 Pin 进程的创建/关闭。
 - [x] 关闭面板 → helper 退出；probe `Drop`；agent 回到基线。
 - [x] release 构建、启动延迟、footprint/RSS 基线与脚本。
 
-### M1：抓屏与选区（下一步）
+### M1：抓屏与选区（已完成，见 §8）
 
-- SCK 单帧抓屏（指针屏优先，跨屏延迟抓取）。
-- 多显示器 Overlay（NSH 窗口 + native `CaptureView`）。
-- 窗口列表、悬停高亮、边界吸附、Option 循环。
-- 十字准星、尺寸标签、放大镜检查（坐标/RGB/HEX）。
-- 工具栏骨架（NSH Popup）+ 复制 / 取消。
-- 退出路径：Esc、动作完成、deadline；内存脚本扩展。
-- 验收：常驻 ≤15 MiB；单屏截图峰值实测并记录；从热键到可框选 ≤200 ms。
+- [x] SCK 单帧抓屏（指针屏优先，跨屏延迟抓取）。
+- [x] 多显示器 Overlay（NSH 窗口 + native `CaptureView`）。
+- [x] 窗口列表、悬停高亮、边界吸附、Option 循环。
+- [x] 十字准星、尺寸标签、放大镜检查（坐标/RGB/HEX）。
+- [x] 工具栏（NSH Popup）+ 复制 / 保存 / 临时路径 / 取消。
+- [x] 退出路径：Esc、动作完成、60 s deadline；内存脚本扩展。
+- [x] 验收：常驻 ≤15 MiB；单屏峰值 23.6–42.1 MiB；overlay 162–198 ms。
 
 ### M2：标注与 OCR
 
@@ -562,3 +562,131 @@ M3 加 Pin 进程的创建/关闭。
 | D8 | OCR 只在 helper 内、只对选区 | Vision 模型/中间缓冲随进程退出 |
 | D9 | 临时文件放 `~/Library/Caches/koma/shots` | 路径稳定、可清理、适合喂给 AI Agent |
 | D10 | M0 用面板而不是 Overlay 验证 | 先验证进程/窗口/native 生命周期，再做像素 |
+
+## 8. M1 实现与实测（本轮）
+
+> 环境：macOS 27.0.1 / arm64；内置 1800×1169 pt @2×（3600×2338 px）；
+> rustc 1.100.1；release 构建。M1 代码为 `src/sc.rs`、`capture_view.rs`、
+> `session.rs`、`ui.rs`、`capture_app.rs`、`geometry.rs`、`windows.rs`。
+
+### 8.1 实测
+
+`scripts/measure-memory.sh`（三次完整运行 + 五次纯延迟运行）：
+
+| 指标 | 实测 | 门禁 |
+|---|---:|---|
+| agent 空闲 footprint | **11.25–11.44 MiB** | ≤ 15 MiB |
+| agent RSS | 42–45 MiB | — |
+| helper 抓屏峰值 footprint | **23.4–42.1 MiB** | ≤ 64 MiB（本机屏） |
+| helper 退出码 | 0 | 0 |
+| agent helper 退出后 | 11.25–11.36 MiB | 增量 ≤ 0.5 MiB |
+| 实测增量 | **−0.05 ~ −0.09 MiB** | ≤ 0.5 MiB |
+| `--capture` → overlay 可交互 | **149–197 ms**，中位 164–192 ms | 三次取中位 ≤ 200 ms |
+| SCK precapture | 106–136 ms | — |
+| `--synthetic` → overlay | 131 ms | — |
+| 二进制 | 13.2 MiB | — |
+
+峰值 23.6 与 42.1 的差异来自采样时机：ScreenCaptureKit 返回的
+`CGImage` 由 IOSurface 支撑，只有在 CA 合成/首次读取后才全部计入
+`phys_footprint`；42.1 MiB 是“冻结帧完全驻留 + CA display copy”的状态。
+两者都远低于 6K 估算的 240 MiB，因为 M1 只有一个冻结帧、一个标注层
+（矢量）和一个约 240×240 px 的放大镜上下文。
+
+### 8.2 SCK 实现要点
+
+- 显示器枚举用 CoreGraphics（`CGGetActiveDisplayList` +
+  `CGDisplayBounds` + `CGDisplayModeGetPixelWidth/GetWidth`），不用
+  `NSScreen.screens`：后者冷启动约 40 ms，而 CG 在 1 ms 内给出同样的
+  top-left points 和真实 backing scale（1800 pt / 3600 px = 2×）。
+  裸二进制（未打包）的 `CGDisplayPixelsWide` 会返回 1× 兼容尺寸，所以
+  scale 必须从 display mode 的 pixel/point 比值取，不能从
+  `CGDisplayPixelsWide` 取。
+- `SCShareableContent.getShareableContentExcludingDesktopWindows(true,
+  onScreenWindowsOnly: true)`；首次约 20–45 ms，之后约 15 ms。
+- `SCDisplay.width/height` 是 **points**（本机 1800×1169），而
+  `SCStreamConfiguration.width/height` 是 **pixels**：必须
+  `round(frame.w × backingScaleFactor)`（3600×2338），否则得到 1× 图。
+  `scalesToFit = false`, `showsCursor = false`。
+- `SCScreenshotManager.captureImage(filter:configuration:)` 单帧；本机
+  90–115 ms。不创建 `SCStream`、不建 IOSurface 池。
+- **预抓取与 NSH 启动重叠**：`--capture` 在 `run_app` 前启动
+  `sc::spawn_precapture`（后台线程 connect + capture），主线程同时初始化
+  NSH；`Session::begin` 只在需要时等待该 channel。这样 106–126 ms 的抓屏
+  与约 80–120 ms 的 NSH 启动重叠，overlay 在 162–198 ms 可交互。
+- 跨屏：首个 overlay 只覆盖指针屏；`Session::ensure_pointer_display` 由
+  120 ms tick 驱动，指针进入未冻结屏时懒连接 SCK、抓该屏并开第二个
+  overlay；拖拽跨屏时鼠标事件仍由起始窗口接收，选区是全局坐标。
+
+### 8.3 TCC 验证（同二进制 `--tcc-probe`）
+
+打包 `scripts/bundle-app.sh` 生成 `build/Koma.app`
+（`com.blueberrycongee.koma`, `LSUIElement=true`, ad-hoc signed）：
+
+| 启动方式 | 责任进程/TCC 主体 | `CGPreflightScreenCaptureAccess` |
+|---|---|---:|
+| Terminal 直接执行 `Koma.app/Contents/MacOS/koma --tcc-probe` | Terminal | **true**（继承 Terminal 授权） |
+| `open -n -a build/Koma.app --args --tcc-probe …` | LaunchServices → 该 bundle | **false**（独立 TCC 主体） |
+| 同 bundle 的 `--capture --headless`（Terminal 直接执行） | Terminal | true，完整截图/复制闭环 |
+
+结论：**Screen Recording 授权属于 bundle（bundle id + 代码签名），
+不属于“哪个进程角色”**。LaunchServices 首次启动的 Koma.app 需要用户
+在引导弹窗里批准一次；之后 agent spawn 的 `koma --capture` 是同一
+bundle/同一可执行文件，复用该授权，不需要第二次授权。ad-hoc 签名的
+cdhash 每次构建都变，系统会把它当成新 app（重新询问）；正式发布应使用
+稳定 Developer ID。M1 用 `permission::guide_and_exit` 在缺权限时显示
+原生引导（打开“系统设置 › 隐私与安全性 › 屏幕录制”），绝不静默返回
+空截图。
+
+### 8.4 Overlay、输入与工具栏的工程细节
+
+- **Overlay 窗口**：NSH `WindowKind::Overlay` + `pointer_events: Auto` +
+  `focusable: true`，`level: AboveDock`，`workspaces: All`
+  （`CanJoinAllSpaces | FullScreenAuxiliary`），每个显示器一个
+  `NSWindow`，frame 精确等于 `NSScreen.frame`。native 侧再次把
+  `NSWindow.level` 提到 `NSStatusWindowLevel`、`orderFrontRegardless()`
+  并 `activateIgnoringOtherApps(true)`——否则从 Terminal 启动时
+  overlay 可能只在本 app 内可见/得不到键盘。
+- **Native `CaptureView`**：layer-hosting `NSView`，root layer 的
+  `contents` 是冻结 `CGImage`；`shade` 是 even-odd `CAShapeLayer`
+  （整屏减选区），`hover`/`border` 是 `CAShapeLayer`，8 个手柄是
+  `CALayer`，尺寸/悬停标签是 `CATextLayer`。鼠标移动只改 layer 几何，
+  不重新栅格化整屏。`setFrameSize:` 里补一次 `refresh()`：首次布局发生
+  在 `viewDidMoveToWindow` 之后，否则 base layer 会在 0×0 时设置。
+- **放大镜**：`CGImageCreateWithImageInRect` 取 15×15 像素，画进一个
+  可复用的 `(15×8×scale)²` bitmap context（本机 240×240 px，约 230 KiB），
+  `interpolationQuality = .none` + layer `magnificationFilter = nearest`；
+  网格/中心格/十字线画在同一 context；RGB 由 1×1 context 读取。
+  位置由 `geometry::magnifier_origin` 四边翻转让位。
+- **键盘**：NSH 的 root view 占据 first responder，且 overlay 是非激活
+  panel，因此 `CaptureView.keyDown:` 不可靠。M1 在 helper 主线程安装
+  `NSEvent.addLocalMonitorForEventsMatchingMask([.keyDown,
+  .flagsChanged])`，在 responder 之前消费 koma 的快捷键（Esc/Enter/
+  ⌘A/⌘C/⌘S/⌘⇧C/方向键/C）。toolbar 的 `on_press` 在 NSH engine 线程，
+  通过 `session::dispatch(MainAction)` 回主线程；主线程的 AppKit 输出
+  动作绝不直接在 engine 线程调用。
+- **工具栏**：NSH `Popup` + `Backdrop::Hud` + 深色半透明内容，
+  `focusable: false`（不抢 overlay 的键盘、不出现焦点环）。
+  `session` 计算 `toolbar_origin`（下方→上方→选区内部底端），engine 侧
+  `ui::pump` 每 8 ms 处理 `OpenToolbar/MoveToolbar/CloseToolbar/
+  OpenOverlay/CloseOverlays/Quit`。`WindowRef` 永远只在 engine 线程持有。
+- **进程边界**：agent 只做 NSStatusItem/Carbon/进程管理；第一次
+  `spawn_capture` 后把 `Child` 存在 `Mutex` 里，`try_wait()` 仍在运行就
+  拒绝第二次 spawn。helper 60 s 无操作 deadline（headless 8 s），
+  动作/取消/最后窗口关闭都走 `quit()`；进程退出即回收所有 CGImage、
+  CA layer 和 NSH 窗口。
+
+### 8.5 已知限制与 M2 接口
+
+- 本机只有一块屏，跨屏拖拽/第二个 overlay 的实测留给多屏环境；坐标、
+  `local_part`、`dominant_screen` 和跨屏合成已有单元测试。
+- Carbon 热键注册返回 0（⌃⌘A 未被占用），菜单项已实测可拉起 helper；
+  macOS 不接受合成 `CGEvent` 触发 `RegisterEventHotKey`，因此热键的
+  物理按键验证留给真机手按（代码路径与 M0 一致）。
+- 全屏复制时 TIFF 是未压缩的（本机 3600×2338 约 33 MiB）——粘贴板
+  兼容性要求；它在 helper 的瞬时峰值内，进程退出即归还。
+- M2 槽位：`CaptureView` 已有 `border`/`handles`/`labels` 层，新增
+  `annotation` layer 不影响 base/遮罩；`output::compose` 已按像素
+  组合，标注重放只需在其后画 `Vec<Shape>`；工具栏标注组已灰显，
+  `MainAction` 可加 `Ocr/Pin/Undo`；Vision OCR 在选中区裁剪图上跑
+  `VNRecognizeTextRequest`（后台队列 + autoreleasepool），结果面板
+  走 NSH `Panel`。

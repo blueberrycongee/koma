@@ -16,11 +16,42 @@ mod agent;
 #[cfg(target_os = "macos")]
 mod app;
 #[cfg(target_os = "macos")]
+mod capture_app;
+#[cfg(target_os = "macos")]
+mod capture_view;
+#[cfg(target_os = "macos")]
+mod geometry;
+#[cfg(target_os = "macos")]
+mod output;
+#[cfg(target_os = "macos")]
+mod permission;
+#[cfg(target_os = "macos")]
 mod probe;
+#[cfg(target_os = "macos")]
+mod sc;
+#[cfg(target_os = "macos")]
+mod screens;
+#[cfg(target_os = "macos")]
+mod session;
+#[cfg(target_os = "macos")]
+mod ui;
+#[cfg(target_os = "macos")]
+mod windows;
 
 #[cfg(target_os = "macos")]
 pub fn run() -> std::process::ExitCode {
-    if std::env::args().any(|arg| arg == "--m0-panel") {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(index) = args.iter().position(|arg| arg == "--tcc-probe") {
+        let out = args
+            .get(index + 1)
+            .filter(|arg| !arg.starts_with("--"))
+            .map(std::path::PathBuf::from);
+        permission::probe(out.as_deref());
+        return std::process::ExitCode::SUCCESS;
+    }
+    if args.iter().any(|arg| arg == "--capture") {
+        capture_app::run_capture()
+    } else if args.iter().any(|arg| arg == "--m0-panel") {
         app::run_panel()
     } else {
         agent::run()

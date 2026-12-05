@@ -19,3 +19,6 @@ DerivedData/
 .vscode/
 *.swp
 *.swo
+
+# Local app bundle output
+/build

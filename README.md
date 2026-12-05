@@ -27,41 +27,55 @@ idle baseline.
 See [`docs/architecture.md`](docs/architecture.md) for the full design,
 coordinate handling, memory budget, lifecycle rules and milestones.
 
-## V1 features
+## M1 features
 
-- **Global hot key** — `⌘⇧A`, Carbon hot key, no Accessibility permission
-- **ScreenCaptureKit capture** — one frozen frame per display, Retina/multi-
-  display coordinate alignment, on-demand capture of crossed displays
-- **Smart window snapping** — hover highlight, click a window, drag edges snap
-  to window bounds; `Option` cycles overlapping windows; selection handles,
-  Shift for square, Option from center, ⌘A for the whole screen
-- **Pixel magnifier** — crosshair, live zoom, coordinates, RGB/HEX; `C` copies
-  the color; its small bitmap context is destroyed when the selection ends
-- **Annotations** — rectangle, ellipse, arrow, freehand pen, mosaic, text;
-  color/width, undo/redo
-- **One-click actions** — copy image, save, save to a temp file and copy its
-  path (for AI agents), local offline OCR via Apple Vision (Chinese/English)
-- **Floating pins** — always on top across Spaces/full screen, drag,
-  scroll-wheel zoom, right-click copy/save/OCR/close, `Esc` to close
-- **Settings** — configurable hot key, save paths, OCR languages
-- **Scrolling capture** — M3, with a chunked-to-disk long-image pipeline so it
-  never inflates the normal capture budget
+- **Global hot key** — WeChat's `⌃⌘A` via Carbon (no Accessibility permission);
+  if the system/WeChat holds it, koma falls back to `⌥⌘A`, `⌃⇧A`, `⌘⇧A` and
+  shows the active one in the menu. The menu's **截取屏幕 / Capture Screen**
+  starts the same helper.
+- **ScreenCaptureKit capture** — one frozen frame per display, Retina-exact
+  (`points × backingScaleFactor`), the first frame captured on a background
+  thread while NSH starts; crossed displays are captured on demand.
+- **Frozen overlay** — one NSH `Overlay` window per display, all Spaces /
+  full-screen apps, native `CALayer` tree (no NSH `<Image>` cache): dark mask
+  with an even-odd hole, blue selection border, eight handles, live size.
+- **Smart window snapping** — `CGWindowListCopyWindowInfo` filtered list,
+  hover highlight + owner/title/size label, click selects the whole window,
+  `Option` cycles overlapping windows, drag edges snap within 8 pt.
+- **Selection** — free drag, eight resize handles, interior drag, `Shift`
+  square, `Option` from centre, `⌘A` whole display, arrow keys 1 px
+  (`Shift` 10 px), double-click/`Enter`/`⌘C` copy, right-click clears then
+  quits, `Esc` clears then quits.
+- **Pixel magnifier** — 15×15 sample, 8× nearest-neighbour grid, centre
+  crosshair, live pixel coordinates/RGB/HEX, `C` copies the colour with a
+  short “Copied #HEX” line; it flips at screen edges and hides when the
+  selection is made.
+- **Toolbar** — compact NSH popup with HUD material: 复制 / 保存 / 临时 + 路径 /
+  取消. Copy is PNG + TIFF on the pasteboard; save opens the native
+  `NSSavePanel`; the temp action writes `/tmp/koma/koma-YYYYMMDD-HHMMSS.png`
+  and copies its absolute path for coding agents. The M2 annotation group
+  (rect/ellipse/arrow/pen/mosaic/text/undo/pin/OCR) is visible but greyed.
+- **Lifecycle** — one capture helper at a time, 60 s walk-away deadline,
+  helper exits after an action/cancel; no window survives it.
 
-## Measured M0 baseline
+## Measured M1 numbers
 
-macOS 27.0.1, arm64, release build, `scripts/measure-memory.sh`:
+macOS 27.0.1, arm64, 1800×1169 pt @2× (3600×2338 px) built-in display,
+release build, `scripts/measure-memory.sh`:
 
-| | footprint | RSS |
-|---|---:|---:|
-| agent idle (menu bar only) | **11.2–11.4 MiB** | 45 MiB |
-| helper peak (M0 panel open) | 23.6–23.9 MiB | 96 MiB |
-| agent after the helper exits | **11.1–11.3 MiB** | 45 MiB |
-| agent start → ready | 56 ms | |
-| helper start → panel open | 77 ms | |
+| | footprint | note |
+|---|---:|---|
+| agent idle (menu bar only) | **11.25–11.44 MiB** | RSS 42–45 MiB; `⌃⌘A` registered |
+| capture helper peak | **23.4–42.1 MiB** | 23.4 = base + frozen image before CA; 42.1 = fully resident frame/CA |
+| helper after action | process exits 0 | no buffer survives |
+| agent after the helper | 11.25–11.36 MiB | kept −0.05 to −0.09 MiB |
+| `--capture` → overlay interactive | **149–197 ms** (median 164–192) | SCK precapture 106–136 ms, overlapped with NSH start; the gate uses the median of three |
+| synthetic frame → overlay | 131 ms | `--headless --synthetic` |
+| binary | 13.2 MiB | fat LTO, `opt-level="z"` |
 
-For comparison, a packaged NSH/TSX menu-bar app measured 23.24 MiB footprint /
-102.8 MiB RSS / 21 MiB binary; a bare ObjC `NSStatusItem` app measured
-10.69 MiB / 43.5 MiB.
+The M0 numbers remain the reference for the resident baseline; the capture
+peak is one frozen screen (W×H×4 ≈ 32 MiB here), so a 5K/6K panel scales with
+its own frame size.
 
 ## Build and run
 
@@ -70,25 +84,28 @@ The project builds against the local NSH checkout (`../nsh`):
 ```sh
 cargo build --release
 ./target/release/koma                  # resident agent (menu bar)
-./scripts/measure-memory.sh            # M0 memory gate
+./scripts/measure-memory.sh            # M1 latency + memory gates
+./scripts/bundle-app.sh                # build/Koma.app (LSUIElement, ad-hoc)
 ```
 
-M0 notes:
+M1 notes:
 
-- The menu bar item shows **koma**; its menu opens the M0 panel, prints the
-  footprint to the log, and quits.
-- `⌘⇧A` opens the M0 panel in a helper process. Closing the panel exits the
-  helper.
-- `./target/release/koma --m0-panel --selftest` opens and closes the panel by
-  itself, then exits — used by the memory script and CI.
+- `./target/release/koma --capture` opens the overlay. `--headless` selects
+  a region, copies it and exits (for CI); `--synthetic` skips ScreenCaptureKit;
+  `--selftest` does the same but keeps the overlay visible for a moment.
+- `--m0-panel --selftest` is kept as the M0 diagnostic panel.
+- `--tcc-probe out.txt` reports the bundle id and Screen Recording preflight;
+  use it to see that a LaunchServices-launched bundle is a separate TCC
+  subject from the terminal that built it.
 - Builds need macOS 14+ at runtime (NSH's AppKit backend), Xcode command line
   tools, and Rust 1.97+.
 
 ## Status
 
-Phase 1 complete: NSH research, V1 architecture, M0 skeleton and memory
-baseline. Next: M1 (ScreenCaptureKit capture + multi-display overlay +
-selection + magnifier).
+M0 complete (resident baseline). **M1 complete**: ScreenCaptureKit capture,
+permission guide, multi-display overlay, window snapping, magnifier, toolbar
+and copy/save/temp actions, hot-key fallback and measurement gates. Next:
+M2 (annotation set, floating pins, Vision OCR).
 
 ## License
 
