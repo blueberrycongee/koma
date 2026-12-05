@@ -1,0 +1,43 @@
+[package]
+name = "koma"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+description = "An ultra-low-memory macOS screenshot tool: NSH for chrome, AppKit/CoreGraphics for pixels."
+repository = "https://github.com/blueberrycongee/koma"
+publish = false
+
+[[bin]]
+name = "koma"
+path = "src/main.rs"
+
+[dependencies]
+log = "0.4"
+env_logger = "0.11"
+
+# Pinned to the local NSH checkout while koma is developed against 0.8.0
+# (`../nsh`). Only the crates a Rust-only, menu-bar app needs: no `js`
+# feature, so no QuickJS, and no editor/plot/term/svg parts of nsh-base.
+nsh-core = { path = "../nsh/crates/nsh-core" }
+nsh-base = { path = "../nsh/crates/nsh-base", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { path = "../nsh/crates/nsh-platform-macos", default-features = false }
+# The same objc2 generation as NSH (re-exported below) for koma's own
+# native views and, from M1, ScreenCaptureKit/Vision.
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-app-kit = "0.3.2"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = "z"
+# No `strip = true`: the installed cargo's rust-objcopy cannot load
+# libLLVM.dylib here. Packaging runs dsymutil + strip on the app bundle.
+
+[profile.dev]
+# NSH's own recommendation for AppKit hosts: debug builds link far faster
+# with the dependencies built once.
+opt-level = 1
