@@ -157,7 +157,8 @@ pub fn run_ocr(path: Option<PathBuf>) -> std::process::ExitCode {
         title: "koma OCR".to_owned(),
         size: (1, 1),
         activation_policy: ActivationPolicy::Accessory,
-        appearance: Appearance::Dark,
+        // The result panel is a pale frosted card, like the capture toolbar.
+        appearance: Appearance::Light,
         components,
         ..AppOptions::default()
     };
@@ -188,6 +189,10 @@ fn open_panel() {
     attributes.resizable = Some(false);
     attributes.close_on_escape = Some(true);
     attributes.shadow = Some(true);
+    // A rounded card: the window itself must be see-through so only the
+    // card and its shadow show.
+    attributes.transparent = Some(true);
+    attributes.backdrop = Some(nsh_core::desktop::Backdrop::None);
     let opened = open_window(
         window()
             .id(PANEL)
@@ -203,39 +208,48 @@ fn open_panel() {
                 }
             })
             .content(move || {
-                let mut body = view().flex_1().rounded(px(8.0)).bg(rgba(0xffffff0a));
+                let mut body = view()
+                    .flex_1()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgba(0x00000014))
+                    .bg(rgba(0xFFFFFFFF))
+                    .overflow_hidden();
                 if empty {
                     body = body.items_center().justify_center().child(
                         text("未识别到文字")
                             .text_size(px(13.0))
-                            .text_color(rgba(0xffffff73)),
+                            .text_color(rgba(0x6E6E73FF)),
                     );
                 } else {
-                    body = body
-                        .overflow_hidden()
-                        .child(native(TEXT_NAME).w_full().h_full());
+                    body = body.child(native(TEXT_NAME).w_full().h_full());
                 }
                 view()
                     .flex_col()
                     .flex_1()
                     .gap_3()
                     .p_4()
-                    .bg(rgba(0x1c1c1eee))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgba(0x00000018))
+                    .bg(rgba(0xF8F9FBF2))
+                    .macos_backdrop(capsule_backdrop())
                     .child(
                         view()
                             .flex_row()
                             .items_center()
                             .gap_3()
                             .child(
-                                text("OCR 识别结果")
+                                text("识别文字")
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgba(0xfffffff2)),
+                                    .text_color(rgba(0x1D1D1FFF)),
                             )
                             .child(
                                 text(summary.clone())
                                     .text_size(px(11.0))
-                                    .text_color(rgba(0xffffff8c)),
+                                    .text_color(rgba(0x6E6E73FF)),
                             ),
                     )
                     .child(body)
@@ -251,6 +265,7 @@ fn open_panel() {
                                 } else {
                                     "复制全部  ⌘C"
                                 },
+                                true,
                                 move || {
                                     copy_all();
                                     if empty {
@@ -258,7 +273,7 @@ fn open_panel() {
                                     }
                                 },
                             ))
-                            .child(tool_button("关闭  Esc", || quit())),
+                            .child(tool_button("关闭  Esc", false, || quit())),
                     )
             }),
     );
@@ -280,15 +295,40 @@ fn copy_all() {
     });
 }
 
-fn tool_button(label: &'static str, action: impl Fn() + 'static) -> impl IntoElement {
+/// The panel's frosted body: the popover material, blending what the
+/// transparent window lets through.
+fn capsule_backdrop() -> MacOsBackdrop {
+    let mut backdrop = MacOsBackdrop::default();
+    backdrop.material = MacOsBackdropMaterial::Popover;
+    backdrop.blending = MacOsBackdropBlending::BehindWindow;
+    backdrop.state = MacOsBackdropState::Active;
+    backdrop
+}
+
+/// A compact pill: `accent` marks the panel's primary action (copy), the
+/// plain one is the quiet dismissal.
+fn tool_button(label: &'static str, accent: bool, action: impl Fn() + 'static) -> impl IntoElement {
     button()
         .px_3()
         .py_1()
-        .rounded(px(7.0))
-        .bg(rgba(0xffffff14))
-        .active(|s| s.bg(rgba(0xffffff2b)))
+        .rounded(px(6.0))
+        .bg(if accent {
+            rgba(0x007AFF14)
+        } else {
+            rgba(0xF2F2F7FF)
+        })
+        .active(|s| s.bg(rgba(0x0000001A)))
         .on_press(action)
-        .child(text(label).text_size(px(12.0)).text_color(rgba(0xfffffff2)))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if accent {
+                    rgba(0x007AFFFF)
+                } else {
+                    rgba(0x1D1D1FFF)
+                }),
+        )
 }
 
 /// ⌘C copies the whole text; Esc closes through NSH's `close_on_escape`.

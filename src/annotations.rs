@@ -1,6 +1,6 @@
 //! The annotation model: what the user drew, in selection-local points.
 //!
-//! Everything a shape needs is a number in this file: the six WeChat-style
+//! Everything a shape needs is a number in this file: the six Apple-style
 //! preset colours, the three weight steps (stroke width, mosaic block size,
 //! text size), the arrow's head geometry, the pen's smoothing, the mosaic
 //! block grid, and the undo/redo stacks.
@@ -66,10 +66,10 @@ impl Color {
 pub const PRESETS: [Color; 6] = [
     Color::rgb(0xF4, 0x43, 0x36),
     Color::rgb(0xFF, 0xC1, 0x07),
-    Color::rgb(0x4C, 0xAF, 0x50),
-    Color::rgb(0x21, 0x96, 0xF3),
+    Color::rgb(0x07, 0xC1, 0x60),
+    Color::rgb(0x00, 0x7A, 0xFF),
     Color::rgb(0xFF, 0xFF, 0xFF),
-    Color::rgb(0x11, 0x11, 0x11),
+    Color::rgb(0x1C, 0x1C, 0x1E),
 ];
 
 /// The default: WeChat red.
@@ -182,18 +182,6 @@ impl Tool {
             Tool::Pen => "画笔",
             Tool::Mosaic => "马赛克",
             Tool::Text => "文字",
-        }
-    }
-
-    /// The glyph drawn on the toolbar button.
-    pub fn glyph(self) -> &'static str {
-        match self {
-            Tool::Rect => "▭",
-            Tool::Ellipse => "◯",
-            Tool::Arrow => "↗",
-            Tool::Pen => "✎",
-            Tool::Mosaic => "▦",
-            Tool::Text => "T",
         }
     }
 
@@ -695,14 +683,14 @@ mod tests {
     }
 
     #[test]
-    fn the_preset_palette_is_wechat() {
+    fn the_preset_palette_is_apple_native() {
         assert_eq!(PRESETS.len(), 6);
         assert_eq!(PRESETS[0].css(), "#F44336");
         assert_eq!(PRESETS[1].css(), "#FFC107");
-        assert_eq!(PRESETS[2].css(), "#4CAF50");
-        assert_eq!(PRESETS[3].css(), "#2196F3");
+        assert_eq!(PRESETS[2].css(), "#07C160");
+        assert_eq!(PRESETS[3].css(), "#007AFF");
         assert_eq!(PRESETS[4].css(), "#FFFFFF");
-        assert_eq!(PRESETS[5].css(), "#111111");
+        assert_eq!(PRESETS[5].css(), "#1C1C1E");
         assert_eq!(DEFAULT_COLOR, PRESETS[0]);
     }
 

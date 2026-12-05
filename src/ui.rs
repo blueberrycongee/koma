@@ -93,15 +93,27 @@ struct UiState {
 
 /// Signal handles for state the toolbar displays. They are created by the
 /// toolbar's component (on the engine thread) and updated by [`pump`].
+///
+/// The last values are kept too: a tool chosen (or a history change made)
+/// before the toolbar's component ran would otherwise be lost, leaving the
+/// toolbar one state behind — a real race for the `--preview` selftest,
+/// which selects and picks a tool in the same main-thread turn the toolbar
+/// opens.
 #[derive(Default)]
 struct Signals {
     can_undo: Option<Signal<bool>>,
     can_redo: Option<Signal<bool>>,
     tool: Option<Signal<u8>>,
+    can_undo_value: bool,
+    can_redo_value: bool,
+    /// `None`: no tool has been chosen yet (the toolbar's `u8::MAX`).
+    tool_value: Option<u8>,
 }
 
 impl Signals {
-    fn set_history(&self, can_undo: bool, can_redo: bool) {
+    fn set_history(&mut self, can_undo: bool, can_redo: bool) {
+        self.can_undo_value = can_undo;
+        self.can_redo_value = can_redo;
         if let Some(signal) = self.can_undo {
             signal.set(can_undo);
         }
@@ -110,7 +122,8 @@ impl Signals {
         }
     }
 
-    fn set_tool(&self, tool: u8) {
+    fn set_tool(&mut self, tool: u8) {
+        self.tool_value = Some(tool);
         if let Some(signal) = self.tool {
             signal.set(tool);
         }
@@ -125,6 +138,13 @@ thread_local! {
 pub(crate) fn register_signals(can_undo: Signal<bool>, can_redo: Signal<bool>, tool: Signal<u8>) {
     UI.with(|ui| {
         let mut ui = ui.borrow_mut();
+        // A fresh signal starts at its default; give it what the session
+        // already decided before this component existed.
+        can_undo.set(ui.signals.can_undo_value);
+        can_redo.set(ui.signals.can_redo_value);
+        if let Some(chosen) = ui.signals.tool_value {
+            tool.set(chosen);
+        }
         ui.signals.can_undo = Some(can_undo);
         ui.signals.can_redo = Some(can_redo);
         ui.signals.tool = Some(tool);
@@ -215,9 +235,10 @@ fn apply(command: UiCommand) {
                 }
                 let mut attributes = WindowAttributes::default();
                 attributes.frame = Some(nsh_core::desktop::WindowFrameStyle::None);
-                // No window material: the toolbar draws its own rounded,
-                // translucent panel, so a backdrop would only add a halo
-                // around it (and it does not follow koma's dark appearance).
+                // No window material: the toolbar's own rounded view draws
+                // the pale capsule and its `macos_backdrop` material inside
+                // that shape; a window backdrop would only add a square
+                // halo around it.
                 attributes.backdrop = Some(nsh_core::desktop::Backdrop::None);
                 attributes.transparent = Some(true);
                 attributes.shadow = Some(true);

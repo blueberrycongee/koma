@@ -165,15 +165,18 @@ with it when it exits.
   the selection is made.
 - **Actions** — Copy (PNG + TIFF on the pasteboard), Save (`NSSavePanel`),
   Temp (write `/tmp/koma/koma-YYYYMMDD-HHMMSS.png` and copy its absolute
-  path), Cancel.
+  path), Cancel. The bar itself is a pale 40 pt frosted capsule of 15 AppKit
+  SF Symbols: no image assets, sharp at every Retina scale, with the system's
+  own tooltips naming each action and its key.
 
 ### Annotations
 
 - **Six tools** — rectangle, ellipse, arrow, freehand pen, mosaic brush and
   text. `R` / `E` / `A` / `B` / `M` / `T`, or the toolbar.
-- **WeChat palette and weights** — red `#F44336` (default), amber, green,
-  blue, white and black; three weights that mean stroke width, mosaic block
-  size or text size depending on the tool. `Shift` squares rectangles and
+- **Apple palette and weights** — red `#F44336` (default), amber, WeChat
+  green `#07C160`, system blue `#007AFF`, white and black `#1C1C1E`; three
+  weights that mean stroke width, mosaic block size or text size depending
+  on the tool. `Shift` squares rectangles and
   ellipses and draws from the anchor; `Option` draws from the centre.
 - **Style bar** — a compact second popup tucked under the toolbar with the
   three weights and six swatches, shown while a drawing tool is active.
@@ -181,8 +184,8 @@ with it when it exits.
   `NSTextView` opens exactly where you click. Marked text, the IME candidate
   window and multi-character composition are AppKit's, so nothing is
   swallowed. `⌘Enter` or a click outside commits; `Esc` cancels.
-- **Undo/redo** — `⌘Z` / `⌘⇧Z` and the toolbar's ↶ ↷ buttons, which dim when
-  there is nothing to undo/redo. History is shapes, i.e. kilobytes.
+- **Undo/redo** — `⌘Z` / `⌘⇧Z` and the toolbar's undo/redo icons, which dim
+  when there is nothing to undo/redo. History is shapes, i.e. kilobytes.
 - **Pixel-exact output** — copy/save/temp/pin all replay the same vector paths,
   CoreText text bitmaps and mosaic grids into one premultiplied bitmap at the
   display's real scale. The Retina pixels match the preview exactly.
@@ -244,7 +247,7 @@ with it when it exits.
 
 ### Running with an agent
 
-- **Temp path** (`⌘⇧C` inside a capture, or “临时” in the toolbar) writes the
+- **Temp path** (`⌘⇧C` inside a capture, or the toolbar's link icon) writes the
   composed image under the configured temp directory (`/tmp/koma` by default)
   and copies the absolute path. There is no save dialog and no file picker in
   the loop; PNG or JPEG follows the configured format.

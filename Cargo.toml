@@ -125,6 +125,12 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSGraphics",
   "NSGraphicsContext",
   "NSImage",
+  # The toolbar's SF Symbols: one `NSImageView` per icon (`src/sf_icon.rs`),
+  # centred and scaled through its cell. The bindings are the same
+  # framework; nothing extra is linked.
+  "NSImageView",
+  "NSImageCell",
+  "NSCell",
   "NSImageRep",
   "NSLayoutConstraint",
   "NSMenu",

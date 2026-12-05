@@ -12,6 +12,13 @@
 //! hot key without a restart. `--settings --selftest` opens the panel,
 //! exercises a config read/write round trip in a temp directory (never the
 //! user's file), then closes itself — the memory gate's mode.
+//!
+//! The panel follows macOS's grouped inset form: the system's pale gray
+//! page, white cards with a hairline, one row per setting (a label, its
+//! control on the right), and the system blue and white segmented controls
+//! instead of koma's own dark chrome. Nothing here is a label that only
+//! explains the implementation: a row exists only if the user can change
+//! something with it.
 
 use std::{
     path::PathBuf,
@@ -20,16 +27,16 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{button, input, theme};
+use nsh_base::{button, input};
 use nsh_core::{
     Checked,
     desktop::{WindowAttributes, WindowKind},
-    element::desktop::{current_window, open_window, quit, window},
+    element::desktop::{open_window, quit, window},
     file_dialog::OpenDialog,
     prelude::*,
 };
 use nsh_platform_macos::{
-    ActivationPolicy, AppOptions, AppSource, Components, Root, perf::ProcessSampler,
+    ActivationPolicy, AppOptions, AppSource, Appearance, Components, Root, perf::ProcessSampler,
 };
 
 use crate::{
@@ -43,8 +50,37 @@ use crate::{
 
 /// The settings window's id.
 const PANEL: &str = "koma-settings";
-/// The window's size in points.
-const PANEL_SIZE: (f32, f32) = (560.0, 700.0);
+/// The window's content size in points: three cards fit without scrolling,
+/// including the JPEG quality row (which only shows for JPEG).
+const PANEL_SIZE: (f32, f32) = (448.0, 468.0);
+
+// The macOS system palette the panel is drawn with.
+/// The page: system gray 6 (`#F5F5F7`).
+const PAGE: u32 = 0xF5F5F7FF;
+/// A group's card.
+const CARD: u32 = 0xFFFFFFFF;
+/// The card's hairline (`rgba(0, 0, 0, 0.06)`).
+const CARD_BORDER: u32 = 0x0000000F;
+/// The rule between rows, inset from the card's sides.
+const RULE: u32 = 0x0000000F;
+/// A label's text: `#1D1D1F`.
+const LABEL: u32 = 0x1D1D1FFF;
+/// A control's resting text and the group captions: `#6E6E73`.
+const SECONDARY: u32 = 0x6E6E73FF;
+/// The fill of a secondary control (the hotkey pill, `更改…`, an input).
+const CONTROL_BG: u32 = 0xF2F2F7FF;
+/// The trough of a segmented control.
+const SEGMENT_BG: u32 = 0xEFEFF4FF;
+/// A switch that is off.
+const SWITCH_OFF: u32 = 0xE5E5EAFF;
+/// The system blue: `#007AFF`.
+const ACCENT: u32 = 0x007AFFFF;
+/// The wash behind the recording hotkey: `rgba(0, 122, 255, 0.08)`.
+const ACCENT_WASH: u32 = 0x007AFF14;
+/// An input's hairline.
+const INPUT_BORDER: u32 = 0x00000014;
+/// The row height every setting shares.
+const ROW_H: f32 = 38.0;
 
 /// Whether the selftest's config round trip passed; the process' exit code
 /// follows it after the window closes.
@@ -65,6 +101,9 @@ pub fn run_settings() -> std::process::ExitCode {
         title: "koma 设置".to_owned(),
         size: (1, 1),
         activation_policy: ActivationPolicy::Regular,
+        // The panel is drawn with the light system palette (the cards,
+        // switches and sample chips assume Aqua).
+        appearance: Appearance::Light,
         components: Components::default(),
         ..AppOptions::default()
     };
@@ -135,7 +174,7 @@ fn open_settings_window() -> Option<nsh_core::element::desktop::WindowRef> {
     opened
 }
 
-/// The window's content.
+/// The window's content: three grouped cards, every row one setting.
 fn content() -> impl IntoElement {
     let mut config = Config::load();
     config.normalize();
@@ -145,7 +184,10 @@ fn content() -> impl IntoElement {
     let save_dir = signal(config.save_dir.to_string_lossy().into_owned());
     let prefix = signal(config.file_prefix.clone());
     let format = signal(config.image_format);
+    // The segmented control's index for the format and the quality.
+    let format_index = signal(u8::from(config.image_format == ImageFormat::Jpeg));
     let quality = signal(config.jpeg_quality);
+    let quality_index = signal(quality_index(config.jpeg_quality));
     let color_index = signal(config.default_color);
     let weight_index = signal(config.default_weight);
     let magnifier = signal(config.show_magnifier);
@@ -153,172 +195,168 @@ fn content() -> impl IntoElement {
     // login; show and reuse the real state.
     let launch_at_login = signal(launch_agent::is_enabled());
     let recording = signal(false);
-    let status = signal("改动即时保存，并在当前 koma 中生效。".to_owned());
     let recorder = element_ref();
 
     state.with(|config| config.launch_at_login = launch_at_login.get_untracked());
 
-    let save = move || save_now(state, status);
+    // Every control writes the same three lines; one shared closure keeps
+    // them from drifting apart.
+    let persist: Rc<dyn Fn()> = Rc::new(move || save_now(state));
 
-    let apply_hotkey = move |next: Hotkey| {
-        hotkey.set(next.to_string());
-        state.with(|config| config.hotkey = next);
-        save();
-        status.set(format!("快捷键已更新为 {}", next.label()));
+    let apply_hotkey: Rc<dyn Fn(Hotkey)> = {
+        let persist = persist.clone();
+        Rc::new(move |next: Hotkey| {
+            hotkey.set(next.to_string());
+            state.with(|config| config.hotkey = next);
+            persist();
+            log::info!("settings: hotkey {}", next.label());
+        })
     };
 
-    let apply_color = move |index: u8| {
-        color_index.set(index);
-        state.with(|config| config.default_color = index);
-        save();
-    };
-
-    let apply_weight = move |index: u8| {
-        weight_index.set(index);
-        state.with(|config| config.default_weight = index);
-        save();
-    };
-
-    let apply_format = move |next: ImageFormat| {
-        format.set(next);
-        state.with(|config| config.image_format = next);
-        save();
-    };
-
-    let apply_quality = move |next: u8| {
-        quality.set(next);
-        state.with(|config| config.jpeg_quality = next);
-        save();
-    };
-
-    // The presets: one chip each, lit when it is the configured shortcut.
-    let mut hotkey_chips = view().flex_row().flex_wrap().items_center().gap(px(4.0));
-    for preset in Hotkey::PRESETS {
-        let apply = apply_hotkey;
-        hotkey_chips = hotkey_chips.child(chip(
-            preset.label(),
-            move || hotkey.get() == preset.to_string(),
-            move || apply(preset),
-        ));
-    }
-    let current = text(move || match hotkey.get().parse::<Hotkey>() {
-        Ok(hotkey) => format!("当前 {}", hotkey.label()),
-        Err(_) => format!("当前 {}", hotkey.get()),
-    })
-    .text_size(px(11.0))
-    .text_color(move || theme().muted_foreground);
-    let record = chip(
-        "录制…",
-        move || recording.get(),
-        move || {
-            recording.set(true);
-            set_timeout(Duration::from_millis(20), move || recorder.focus());
-        },
-    );
-
-    let hotkey_controls = view().flex_col().gap(px(6.0)).child(hotkey_chips).child(
+    // --- 通用 ------------------------------------------------------------
+    let record_pill = {
+        let apply = apply_hotkey.clone();
+        let label = move || match hotkey.get().parse::<Hotkey>() {
+            Ok(hotkey) => hotkey.label(),
+            Err(_) => hotkey.get(),
+        };
         view()
             .flex_row()
+            .h(px(26.0))
+            .px(px(10.0))
             .items_center()
-            .gap(px(8.0))
-            .child(current)
-            .child(record),
-    );
-
-    // Format and JPEG quality.
-    let mut format_chips = view().flex_row().items_center().gap(px(4.0));
-    for option in [ImageFormat::Png, ImageFormat::Jpeg] {
-        let apply = apply_format;
-        format_chips = format_chips.child(chip(
-            option.as_str().to_uppercase(),
-            move || format.get() == option,
-            move || apply(option),
-        ));
-    }
-    let mut quality_chips = view().flex_row().items_center().gap(px(4.0));
-    for option in [70u8, 80, 90, 95] {
-        let apply = apply_quality;
-        quality_chips = quality_chips.child(chip(
-            option.to_string(),
-            move || quality.get() == option,
-            move || apply(option),
-        ));
-    }
-    let format_controls = view()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(format_chips)
-        .child(
-            text("质量")
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(quality_chips);
-
-    // The six preset colours and three weights.
-    let mut swatches = view().flex_row().items_center().gap(px(6.0));
-    for (index, preset) in PRESETS.iter().enumerate() {
-        let index = index as u8;
-        let apply = apply_color;
-        let hex = ((preset.r as u32) << 16) | ((preset.g as u32) << 8) | preset.b as u32;
-        swatches = swatches.child(
-            view()
-                .size(px(18.0))
-                .rounded(px(9.0))
-                .border_2()
-                .border_color(move || {
-                    if color_index.get() == index {
-                        theme().foreground
+            .justify_center()
+            .rounded(px(6.0))
+            .role(AccessibilityRole::Button)
+            .label("截图快捷键")
+            .bg(move || {
+                if recording.get() {
+                    AdaptiveColor::from(rgba(ACCENT_WASH))
+                } else {
+                    AdaptiveColor::from(rgba(CONTROL_BG))
+                }
+            })
+            .border_1()
+            .border_color(move || {
+                if recording.get() {
+                    AdaptiveColor::from(rgba(ACCENT))
+                } else {
+                    AdaptiveColor::from(rgba(0x00000000))
+                }
+            })
+            .element_ref(&recorder)
+            .focusable(true)
+            .capture_keys(move || {
+                if recording.get() {
+                    KeyCapture::All
+                } else {
+                    KeyCapture::None
+                }
+            })
+            .on_press(move || {
+                recording.set(true);
+                set_timeout(Duration::from_millis(20), move || recorder.focus());
+            })
+            .on_key_down(move |event: &KeyEvent| {
+                if event.repeat || !recording.get_untracked() {
+                    return;
+                }
+                let code = event.code.as_str();
+                if matches!(
+                    code,
+                    "" | "CapsLock"
+                        | "ShiftLeft"
+                        | "ShiftRight"
+                        | "ControlLeft"
+                        | "ControlRight"
+                        | "AltLeft"
+                        | "AltRight"
+                        | "MetaLeft"
+                        | "MetaRight"
+                ) {
+                    // Keep listening: the chord is not complete yet.
+                    return;
+                }
+                if code == "Escape" {
+                    recording.set(false);
+                    return;
+                }
+                let mut modifiers = 0;
+                if event.modifiers.ctrl {
+                    modifiers |= MOD_CONTROL;
+                }
+                if event.modifiers.alt {
+                    modifiers |= MOD_OPTION;
+                }
+                if event.modifiers.shift {
+                    modifiers |= MOD_SHIFT;
+                }
+                if event.modifiers.cmd {
+                    modifiers |= MOD_CMD;
+                }
+                match Hotkey::from_dom_code(code, modifiers) {
+                    Some(next) => {
+                        recording.set(false);
+                        apply(next);
+                    }
+                    None => log::info!("settings: `{code}` is not a usable shortcut key"),
+                }
+            })
+            .on_blur(move || recording.set(false))
+            .child(
+                text(move || {
+                    if recording.get() {
+                        "按下快捷键…".to_owned()
                     } else {
-                        theme().border
+                        label()
                     }
                 })
-                .bg(AdaptiveColor::rgb(hex, hex))
-                .role(AccessibilityRole::Button)
-                .label(format!("标注颜色 {}", index + 1))
-                .focusable(true)
-                .on_press(move || apply(index))
-                .into_element(),
-        );
-    }
-    let mut weight_chips = view().flex_row().items_center().gap(px(4.0));
-    for (index, weight) in Weight::ALL.iter().enumerate() {
-        let index = index as u8;
-        let label = match weight {
-            Weight::Thin => "细",
-            Weight::Medium => "中",
-            Weight::Thick => "粗",
-        };
-        let apply = apply_weight;
-        weight_chips = weight_chips.child(chip(
-            label,
-            move || weight_index.get() == index,
-            move || apply(index),
-        ));
-    }
-    let annotate_controls = view()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if recording.get() {
+                        AdaptiveColor::from(rgba(ACCENT))
+                    } else {
+                        AdaptiveColor::from(rgba(LABEL))
+                    }
+                }),
+            )
+    };
+    let reset = {
+        let apply = apply_hotkey.clone();
+        when(
+            move || hotkey.get() != DEFAULT_HOTKEY.to_string(),
+            move || {
+                let apply = apply.clone();
+                button()
+                    .px(px(4.0))
+                    .on_press(move || apply(DEFAULT_HOTKEY))
+                    .child(
+                        text("恢复默认")
+                            .text_size(px(11.0))
+                            .text_color(rgba(ACCENT)),
+                    )
+            },
+        )
+        .into_element()
+    };
+    let hotkey_control = view()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
-        .child(swatches)
-        .child(weight_chips);
+        .gap(px(8.0))
+        .child(record_pill)
+        .child(reset)
+        .into_element();
 
-    // Toggles write immediately, including the LaunchAgent.
-    let magnifier_switch = toggle_switch(
-        "放大镜",
-        "框选时在选区旁显示像素放大镜。",
-        magnifier,
+    let magnifier_switch = switch(magnifier, "取景放大镜", {
+        let persist = persist.clone();
         move |next| {
             state.with(|config| config.show_magnifier = next);
-            save();
-        },
-    );
-
-    let login_switch = toggle_switch(
-        "登录时启动",
-        "写入 ~/Library/LaunchAgents 的标准 LaunchAgent。",
-        launch_at_login,
+            persist();
+        }
+    });
+    let login_switch = switch(launch_at_login, "登录时启动", {
+        let persist = persist.clone();
         move |next| match if next {
             launch_agent::enable()
         } else {
@@ -326,401 +364,402 @@ fn content() -> impl IntoElement {
         } {
             Ok(()) => {
                 state.with(|config| config.launch_at_login = next);
-                save();
+                persist();
             }
             Err(error) => {
                 launch_at_login.set(!next);
                 state.with(|config| config.launch_at_login = !next);
                 log::error!("settings: login item: {error}");
-                status.set(format!("登录项设置失败：{error}"));
             }
-        },
+        }
+    });
+
+    let general = card(
+        vec![
+            row("截图快捷键", hotkey_control),
+            row("取景放大镜", magnifier_switch),
+            row("登录时启动", login_switch),
+        ],
+        None,
     );
 
-    // The save directory: editable and pickable.
-    let path_input = input()
-        .value(move || save_dir.get())
-        .on_change(move |value: &str| {
-            let value = value.to_owned();
-            save_dir.set(value.clone());
-            state.with(|config| config.save_dir = PathBuf::from(value));
-            save();
-        })
-        .h(px(26.0))
-        .px(px(7.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || theme().input)
-        .bg(move || theme().background)
-        .text_size(px(12.0))
-        .text_color(move || theme().foreground)
-        .flex_1();
-    let browse = move || {
-        let start = config::expand_tilde(&PathBuf::from(save_dir.get_untracked()));
-        spawn(async move {
-            let mut dialog = OpenDialog::folders().button_label("选择");
-            if start.is_dir() {
-                dialog = dialog.directory(start);
-            }
-            match pick_paths(dialog).await {
-                Ok(Some(paths)) => {
-                    if let Some(path) = paths.first() {
-                        let text = path.to_string_lossy().into_owned();
-                        save_dir.set(text.clone());
-                        state.with(|config| config.save_dir = PathBuf::from(text));
-                        save_now(state, status);
+    // --- 保存 ------------------------------------------------------------
+    let path_label = text(move || fold_home(&save_dir.get()))
+        .w(px(196.0))
+        .truncate()
+        .text_size(px(12.5))
+        .text_color(rgba(SECONDARY));
+    let browse = {
+        let persist = persist.clone();
+        move || {
+            let persist = persist.clone();
+            let start = config::expand_tilde(&PathBuf::from(save_dir.get_untracked()));
+            spawn(async move {
+                let mut dialog = OpenDialog::folders().button_label("选择");
+                if start.is_dir() {
+                    dialog = dialog.directory(start);
+                }
+                match pick_paths(dialog).await {
+                    Ok(Some(paths)) => {
+                        if let Some(path) = paths.first() {
+                            let text = path.to_string_lossy().into_owned();
+                            save_dir.set(text.clone());
+                            state.with(|config| config.save_dir = PathBuf::from(text));
+                            persist();
+                        }
                     }
+                    Ok(None) => {}
+                    Err(error) => log::warn!("settings: folder picker: {error}"),
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    log::warn!("settings: folder picker: {error}");
-                    status.set(format!("无法打开目录选择器：{error}"));
-                }
-            }
-        });
+            });
+        }
     };
-    let path_controls = view()
+    let path_control = view()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
-        .w_full()
-        .child(path_input)
-        .child(
-            button()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .bg(move || theme().muted)
-                .active(|style| style.opacity(0.7))
-                .on_press(browse)
-                .child(
-                    text("选择…")
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground),
-                ),
-        );
+        .gap(px(8.0))
+        .child(path_label)
+        .child(secondary_button("更改…", browse))
+        .into_element();
 
     let prefix_input = input()
         .value(move || prefix.get())
-        .on_change(move |value: &str| {
-            let value = value.to_owned();
-            prefix.set(value.clone());
-            state.with(|config| config.file_prefix = value);
-            save();
+        .on_change({
+            let persist = persist.clone();
+            move |value: &str| {
+                let value = value.to_owned();
+                prefix.set(value.clone());
+                state.with(|config| config.file_prefix = value);
+                persist();
+            }
         })
-        .w(px(150.0))
-        .h(px(26.0))
-        .px(px(7.0))
+        .w(px(124.0))
+        .h(px(28.0))
+        .px(px(8.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(move || theme().input)
-        .bg(move || theme().background)
-        .text_size(px(12.0))
-        .text_color(move || theme().foreground);
+        .border_color(rgba(INPUT_BORDER))
+        .bg(rgba(PAGE))
+        .text_size(px(12.5))
+        .text_color(rgba(LABEL));
 
-    // A footer that says where the config is and whether the last write
-    // succeeded.
-    let config_path = Config::path();
-    let footer = view()
-        .flex_col()
-        .gap(px(3.0))
-        .pt(px(2.0))
-        .child(
-            text(move || status.get())
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
+    let format_control = {
+        let persist = persist.clone();
+        segmented(
+            &["PNG", "JPEG"],
+            format_index,
+            50.0,
+            Rc::new(move |index| {
+                let next = if index == 0 {
+                    ImageFormat::Png
+                } else {
+                    ImageFormat::Jpeg
+                };
+                format_index.set(index);
+                format.set(next);
+                state.with(|config| config.image_format = next);
+                persist();
+            }),
         )
-        .child(
-            text(format!("配置文件：{}", config_path.display()))
-                .text_size(px(10.0))
-                .text_color(move || theme().muted_foreground),
-        );
-
-    let done = button()
-        .px(px(14.0))
-        .py(px(5.0))
-        .rounded(px(7.0))
-        .bg(move || theme().primary)
-        .active(|style| style.opacity(0.7))
-        .on_press(|| current_window().close())
-        .child(
-            text("完成")
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().primary_foreground),
-        );
-
-    let mut general_rows = vec![stacked_row(
-        "全局快捷键",
-        "截图时在任何 app 中都可用；录制时按 Esc 取消。",
-        hotkey_controls.into_element(),
-    )];
-    general_rows.push(
+    };
+    // The quality only means something for JPEG: the row (and its rule)
+    // exists only while the format is JPEG, and is built when it appears
+    // (a `when` closure runs again each time its condition turns true).
+    let quality_row = {
+        let persist = persist.clone();
         when(
-            move || recording.get(),
-            move || record_pad(recorder, recording, status, apply_hotkey),
+            move || format.get() == ImageFormat::Jpeg,
+            move || {
+                let persist = persist.clone();
+                let control = segmented(
+                    &["70%", "80%", "90%", "95%"],
+                    quality_index,
+                    44.0,
+                    Rc::new(move |index| {
+                        let next = QUALITIES[index as usize];
+                        quality_index.set(index);
+                        quality.set(next);
+                        state.with(|config| config.jpeg_quality = next);
+                        persist();
+                    }),
+                );
+                view()
+                    .flex_col()
+                    .w_full()
+                    .child(rule())
+                    .child(row("图片质量", control))
+                    .into_element()
+            },
         )
-        .into_element(),
+        .into_element()
+    };
+    let save = card(
+        vec![
+            row("保存位置", path_control),
+            row("文件名前缀", prefix_input.into_element()),
+            row("图片格式", format_control),
+        ],
+        Some(quality_row),
     );
-    general_rows.push(stacked_row(
-        "保存目录",
-        "保存截图时的默认位置（仍可在保存面板中更改）。",
-        path_controls.into_element(),
-    ));
-    general_rows.push(row(
-        "文件名前缀",
-        Some("保存文件按 前缀-日期-时间 命名。"),
-        prefix_input.into_element(),
-    ));
-    general_rows.push(row(
-        "图片格式",
-        Some("PNG 无损；JPEG 更小，质量越高越清晰。"),
-        format_controls.into_element(),
-    ));
 
-    let annotate_rows = vec![
-        row(
-            "默认颜色",
-            Some("新标注使用的颜色。"),
-            annotate_controls.into_element(),
-        ),
-        magnifier_switch,
-    ];
-
-    let startup_rows = vec![login_switch];
+    // --- 标注 ------------------------------------------------------------
+    let swatches = swatch_row(color_index, {
+        let persist = persist.clone();
+        move |index| {
+            color_index.set(index);
+            state.with(|config| config.default_color = index);
+            persist();
+        }
+    });
+    let weights = {
+        let persist = persist.clone();
+        segmented(
+            &["细", "中", "粗"],
+            weight_index,
+            42.0,
+            Rc::new(move |index| {
+                weight_index.set(index);
+                state.with(|config| config.default_weight = index);
+                let weight = Weight::from_index(index as usize);
+                log::info!("settings: default weight {}", weight.label());
+                persist();
+            }),
+        )
+    };
+    let annotate = card(
+        vec![row("默认颜色", swatches), row("默认粗细", weights)],
+        None,
+    );
 
     view()
         .flex_col()
         .flex_1()
-        .bg(move || theme().background)
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .flex_col()
-                    .gap(px(16.0))
-                    .p(px(18.0))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text("koma 设置")
-                                    .text_size(px(17.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(done),
-                    )
-                    .child(section("通用", general_rows))
-                    .child(section("标注", annotate_rows))
-                    .child(section("启动", startup_rows))
-                    .child(footer),
-            ),
-        )
+        .w_full()
+        .bg(rgba(PAGE))
+        .p(px(16.0))
+        .gap(px(12.0))
+        .child(section("通用", general))
+        .child(section("保存", save))
+        .child(section("标注", annotate))
 }
 
-/// The recorder: a focusable field that takes the next chord; Escape
-/// cancels. `KeyCapture::All` keeps the panel's buttons from acting on the
-/// keys while it is focused.
-fn record_pad(
-    recorder: ElementRef,
-    recording: Signal<bool>,
-    status: Signal<String>,
-    apply: impl Fn(Hotkey) + 'static,
-) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .p(px(8.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || theme().ring)
-        .bg(move || theme().muted)
-        .element_ref(&recorder)
-        .focusable(true)
-        .capture_keys(KeyCapture::All)
-        .on_key_down(move |event: &KeyEvent| {
-            if event.repeat {
-                return;
-            }
-            let code = event.code.as_str();
-            if matches!(
-                code,
-                "" | "CapsLock"
-                    | "ShiftLeft"
-                    | "ShiftRight"
-                    | "ControlLeft"
-                    | "ControlRight"
-                    | "AltLeft"
-                    | "AltRight"
-                    | "MetaLeft"
-                    | "MetaRight"
-            ) {
-                status.set("请同时按住 ⌃、⌥ 或 ⌘，再按一个键。".to_owned());
-                return;
-            }
-            if code == "Escape" {
-                recording.set(false);
-                status.set("已取消录制。".to_owned());
-                return;
-            }
-            let mut modifiers = 0;
-            if event.modifiers.ctrl {
-                modifiers |= MOD_CONTROL;
-            }
-            if event.modifiers.alt {
-                modifiers |= MOD_OPTION;
-            }
-            if event.modifiers.shift {
-                modifiers |= MOD_SHIFT;
-            }
-            if event.modifiers.cmd {
-                modifiers |= MOD_CMD;
-            }
-            match Hotkey::from_dom_code(code, modifiers) {
-                Some(next) => {
-                    recording.set(false);
-                    apply(next);
-                }
-                None if modifiers & (MOD_CONTROL | MOD_OPTION | MOD_CMD) == 0 => status
-                    .set("需要 ⌃、⌥ 或 ⌘ 作为修饰键（只按 Shift 会抢走正常输入）。".to_owned()),
-                None => status.set("这个键暂不支持作为全局快捷键。".to_owned()),
-            }
-        })
-        .on_blur(move || recording.set(false))
-        .child(
-            text("请按下新的快捷键…（Esc 取消）")
-                .text_size(px(12.0))
-                .text_color(move || theme().foreground),
-        )
+/// The JPEG qualities the segmented control offers.
+const QUALITIES: [u8; 4] = [70, 80, 90, 95];
+
+/// The segment a quality value highlights. A value set by hand that is not
+/// one of the four highlights none of them, rather than lying about it.
+fn quality_index(quality: u8) -> u8 {
+    QUALITIES
+        .iter()
+        .position(|option| *option == quality)
+        .map_or(u8::MAX, |index| index as u8)
 }
 
-/// A settings block whose control needs the card's full width: the title
-/// and explanation, then the control underneath.
-fn stacked_row(title: &'static str, detail: &'static str, control: AnyElement) -> AnyElement {
+/// A path with the home directory folded to `~`, as Finder and the shell
+/// show it.
+fn fold_home(path: &str) -> String {
+    let Some(home) = config::home_dir() else {
+        return path.to_owned();
+    };
+    let home = home.to_string_lossy();
+    match path.strip_prefix(home.as_ref()) {
+        Some("") => "~".to_owned(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_owned(),
+    }
+}
+
+/// A group's caption and its white card.
+fn section(title: &'static str, card: AnyElement) -> AnyElement {
     view()
         .flex_col()
-        .gap(px(3.0))
-        .py(px(9.0))
+        .w_full()
+        .gap(px(6.0))
         .child(
             text(title)
-                .text_size(px(13.0))
+                .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().foreground),
+                .text_color(rgba(SECONDARY))
+                .pl(px(4.0)),
         )
-        .child(
-            text(detail)
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(view().pt(px(4.0)).child(control))
+        .child(card)
         .into_element()
 }
 
-/// A labelled settings row: a title and an explanation, then the control.
-fn row(title: &'static str, detail: Option<&'static str>, control: AnyElement) -> AnyElement {
+/// One setting: its label on the left, its control on the right.
+fn row(label: &'static str, control: AnyElement) -> AnyElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(14.0))
-        .py(px(9.0))
-        .child(
-            view()
-                .flex_col()
-                .gap(px(2.0))
-                .flex_1()
-                .child(
-                    text(title)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground),
-                )
-                .children(detail.map(|detail| {
-                    text(detail)
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground)
-                        .into_element()
-                })),
-        )
+        .justify_between()
+        .gap(px(12.0))
+        .h(px(ROW_H))
+        .px(px(14.0))
+        .child(text(label).text_size(px(13.0)).text_color(rgba(LABEL)))
         .child(control)
         .into_element()
 }
 
-/// A grouped section: a small uppercase-ish heading and a card of rows.
-fn section(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
+/// The hairline between two rows, inset from the card's sides.
+fn rule() -> AnyElement {
     view()
+        .h(px(1.0))
+        .mx(px(14.0))
+        .w_full()
+        .bg(rgba(RULE))
+        .into_element()
+}
+
+/// A white card of rows, with a `0.5 pt` hairline between them and an
+/// optional reactive row after the last one (the JPEG quality).
+fn card(rows: Vec<AnyElement>, trailing: Option<AnyElement>) -> AnyElement {
+    let mut card = view()
         .flex_col()
-        .gap(px(5.0))
-        .child(
-            text(title)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(
-            view()
-                .flex_col()
-                .px(px(14.0))
-                .py(px(2.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().card)
-                .children(rows),
-        )
-        .into_element()
+        .w_full()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(rgba(CARD_BORDER))
+        .bg(rgba(CARD));
+    for (index, row) in rows.into_iter().enumerate() {
+        if index > 0 {
+            card = card.child(rule());
+        }
+        card = card.child(row);
+    }
+    if let Some(trailing) = trailing {
+        card = card.child(trailing);
+    }
+    card.into_element()
 }
 
-/// A compact segmented-control chip.
-fn chip(
-    label: impl Into<SharedString>,
-    selected: impl Fn() -> bool + 'static,
-    on_press: impl Fn() + 'static,
+/// A macOS segmented control: a tinted trough with a white, hairline-edged
+/// segment for the choice.
+fn segmented(
+    labels: &'static [&'static str],
+    selected: Signal<u8>,
+    width: f32,
+    on_select: Rc<dyn Fn(u8)>,
 ) -> AnyElement {
-    let label: SharedString = label.into();
-    let selected: Rc<dyn Fn() -> bool> = Rc::new(selected);
-    let background = selected.clone();
-    let foreground = selected;
-    button()
-        .px(px(9.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .bg(move || {
-            if background() {
-                theme().primary
-            } else {
-                theme().muted
-            }
-        })
-        .active(|style| style.opacity(0.7))
-        .on_press(on_press)
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if foreground() {
-                        theme().primary_foreground
+    let mut control = view()
+        .flex_row()
+        .items_center()
+        .h(px(26.0))
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .bg(rgba(SEGMENT_BG));
+    for (index, label) in labels.iter().enumerate() {
+        let index = index as u8;
+        let on_select = on_select.clone();
+        control = control.child(
+            button()
+                .w(px(width))
+                .h(px(22.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .bg(move || {
+                    if selected.get() == index {
+                        AdaptiveColor::from(rgba(CARD))
                     } else {
-                        theme().foreground
+                        AdaptiveColor::from(rgba(0x00000000))
                     }
-                }),
-        )
+                })
+                .border_1()
+                .border_color(move || {
+                    if selected.get() == index {
+                        AdaptiveColor::from(rgba(0x00000014))
+                    } else {
+                        AdaptiveColor::from(rgba(0x00000000))
+                    }
+                })
+                .shadow_xs()
+                .on_press(move || on_select(index))
+                .child(
+                    text(*label)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if selected.get() == index {
+                                AdaptiveColor::from(rgba(LABEL))
+                            } else {
+                                AdaptiveColor::from(rgba(0x3C3C43E0))
+                            }
+                        }),
+                ),
+        );
+    }
+    control.into_element()
+}
+
+/// A secondary, quiet button (`更改…`).
+fn secondary_button(label: &'static str, action: impl Fn() + 'static) -> AnyElement {
+    button()
+        .h(px(26.0))
+        .px(px(10.0))
+        .items_center()
+        .rounded(px(6.0))
+        .bg(rgba(CONTROL_BG))
+        .active(|style| style.bg(rgba(0x0000001A)))
+        .on_press(action)
+        .child(text(label).text_size(px(12.0)).text_color(rgba(LABEL)))
         .into_element()
 }
 
-/// An on/off row with a native-looking switch. The switch is a real
-/// `switch` for assistive technologies and takes Space / Return too.
-fn toggle_switch(
-    title: &'static str,
-    detail: &'static str,
+/// The six preset colours: round sample chips, the chosen one ringed in the
+/// system blue.
+fn swatch_row(selected: Signal<u8>, on_select: impl Fn(u8) + 'static) -> AnyElement {
+    let on_select: Rc<dyn Fn(u8)> = Rc::new(on_select);
+    let mut row = view().flex_row().items_center().gap(px(9.0));
+    for (index, preset) in PRESETS.iter().enumerate() {
+        let index = index as u8;
+        let on_select = on_select.clone();
+        let fill =
+            (preset.r as u32) << 24 | (preset.g as u32) << 16 | (preset.b as u32) << 8 | 0xFF;
+        // The white sample needs a rim to read as a colour, not a hole.
+        let border_color = if preset.r == 0xFF && preset.g == 0xFF && preset.b == 0xFF {
+            rgba(0x00000024)
+        } else {
+            rgba(0x00000000)
+        };
+        row = row.child(
+            button()
+                .w(px(22.0))
+                .h(px(22.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(11.0))
+                .border_2()
+                .border_color(move || {
+                    if selected.get() == index {
+                        AdaptiveColor::from(rgba(ACCENT))
+                    } else {
+                        AdaptiveColor::from(rgba(0x00000000))
+                    }
+                })
+                .on_press(move || on_select(index))
+                .child(
+                    view()
+                        .size(px(18.0))
+                        .rounded(px(9.0))
+                        .border_1()
+                        .border_color(border_color)
+                        .bg(AdaptiveColor::from(rgba(fill))),
+                ),
+        );
+    }
+    row.into_element()
+}
+
+/// A system switch: a blue capsule when on, the system gray when off, and
+/// a white knob that slides. It reports as a switch to VoiceOver and takes
+/// Space/Return like one.
+fn switch(
     value: Signal<bool>,
+    label: &'static str,
     on_change: impl Fn(bool) + 'static,
 ) -> AnyElement {
     let change: Rc<dyn Fn(bool)> = Rc::new(on_change);
-    let pressed = {
+    let toggle = {
         let change = change.clone();
         move || {
             let next = !value.get_untracked();
@@ -738,67 +777,56 @@ fn toggle_switch(
             change(next);
         }
     };
-    row(
-        title,
-        Some(detail),
-        view()
-            .flex_row()
-            .items_center()
-            .w(px(38.0))
-            .h(px(22.0))
-            .p(px(2.0))
-            .rounded(px(11.0))
-            .bg(move || {
-                if value.get() {
-                    theme().primary
-                } else {
-                    theme().muted
-                }
-            })
-            .border_1()
-            .border_color(move || theme().border)
-            .role(AccessibilityRole::Switch)
-            .label(title)
-            .accessibility_state(move || AccessibilityState {
-                checked: Some(if value.get() {
-                    Checked::True
-                } else {
-                    Checked::False
-                }),
-                ..AccessibilityState::default()
-            })
-            .focusable(true)
-            .on_press(pressed)
-            .on_key_down(keyed)
-            .child(
-                view()
-                    .size(px(18.0))
-                    .rounded(px(9.0))
-                    .bg(move || theme().background)
-                    .ml(move || if value.get() { px(16.0) } else { px(0.0) }),
-            )
-            .into_element(),
-    )
+    view()
+        .w(px(38.0))
+        .h(px(22.0))
+        .p(px(2.0))
+        .rounded(px(11.0))
+        .bg(move || {
+            if value.get() {
+                AdaptiveColor::from(rgba(ACCENT))
+            } else {
+                AdaptiveColor::from(rgba(SWITCH_OFF))
+            }
+        })
+        .role(AccessibilityRole::Switch)
+        .label(label)
+        .accessibility_state(move || AccessibilityState {
+            checked: Some(if value.get() {
+                Checked::True
+            } else {
+                Checked::False
+            }),
+            ..AccessibilityState::default()
+        })
+        .focusable(true)
+        .on_press(toggle)
+        .on_key_down(keyed)
+        .child(
+            view()
+                .size(px(18.0))
+                .rounded(px(9.0))
+                .bg(rgba(CARD))
+                .shadow_xs()
+                .ml(move || if value.get() { px(16.0) } else { px(0.0) }),
+        )
+        .into_element()
 }
 
 /// Writes the current state to the config and asks the agent to reload.
-fn save_now(state: Stored<Config>, status: Signal<String>) {
+fn save_now(state: Stored<Config>) {
     let result = state.with(|config| {
         config.normalize();
         config.save()
     });
     match result {
         Ok(()) => match config::notify_reload() {
-            Ok(()) => status.set("已保存".to_owned()),
-            Err(error) => {
-                log::warn!("settings: config saved but reload stamp failed: {error}");
-                status.set("已保存（koma 将在下次启动时读取）".to_owned());
-            }
+            Ok(()) => log::debug!("settings: saved"),
+            Err(error) => log::warn!(
+                "settings: config saved but reload stamp failed: {error} (the agent reads it next start)"
+            ),
         },
-        Err(error) => {
-            log::error!("settings: cannot save config: {error}");
-            status.set(format!("保存失败：{error}"));
-        }
+        Err(error) => log::error!("settings: cannot save config: {error}"),
     }
 }
 
@@ -865,5 +893,26 @@ mod tests {
     #[test]
     fn the_selftest_round_trip_passes() {
         super::selftest_config().expect("the settings selftest must pass");
+    }
+
+    #[test]
+    fn the_home_directory_folds_to_a_tilde() {
+        let Some(home) = crate::config::home_dir() else {
+            return;
+        };
+        let home = home.to_string_lossy();
+        assert_eq!(super::fold_home(home.as_ref()), "~");
+        assert_eq!(super::fold_home(&format!("{home}/Desktop")), "~/Desktop");
+        assert_eq!(super::fold_home("/tmp/shots"), "/tmp/shots");
+    }
+
+    #[test]
+    fn every_quality_has_a_segment() {
+        for (index, quality) in super::QUALITIES.iter().enumerate() {
+            assert_eq!(super::quality_index(*quality), index as u8);
+        }
+        // A hand-edited config value shows no segment rather than the wrong
+        // one.
+        assert_eq!(super::quality_index(81), u8::MAX);
     }
 }

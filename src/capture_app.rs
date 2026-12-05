@@ -98,9 +98,10 @@ pub fn run_capture() -> std::process::ExitCode {
         title: "koma".to_owned(),
         size: (1, 1),
         activation_policy: ActivationPolicy::Accessory,
-        // The toolbar's HUD material should be the dark one whatever the
-        // system theme, like a screenshot tool's.
-        appearance: Appearance::Dark,
+        // The toolbar and the style bar are pale frosted capsules: force the
+        // light appearance so their popover material and symbol inks match
+        // at any system theme (the overlay is native layers, unaffected).
+        appearance: Appearance::Light,
         components,
         ..AppOptions::default()
     };
