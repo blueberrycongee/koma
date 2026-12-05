@@ -597,34 +597,42 @@ pub fn toolbar_origin(selection: Rect, screen: Rect, toolbar: (f64, f64), gap: f
     )
 }
 
-/// The sample rectangle in a frozen image around pixel `(px, py)`.
+/// The magnifier's source window in a frozen image: `cols × rows` pixels
+/// centred on `center`, clamped to the image.
+///
+/// `x`/`y`/`w`/`h` are the crop; `ox`/`oy` say where that crop starts
+/// inside the full window, so a sample that runs off the screen keeps its
+/// pixels in place instead of stretching them over the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MagnifierSample {
+    pub x: i64,
+    pub y: i64,
+    pub w: u32,
+    pub h: u32,
+    pub ox: i64,
+    pub oy: i64,
+}
+
 pub fn magnifier_sample(
     center: (u32, u32),
-    sample: u32,
+    window: (u32, u32),
     width: u32,
     height: u32,
-) -> (u32, u32, u32, u32) {
-    let half = sample as i64 / 2;
-    let cx = center.0 as i64;
-    let cy = center.1 as i64;
-    let mut x0 = cx - half;
-    let mut y0 = cy - half;
-    let x1 = x0 + sample as i64;
-    let y1 = y0 + sample as i64;
-    if x0 < 0 {
-        x0 = 0;
+) -> MagnifierSample {
+    let (cx, cy) = (center.0 as i64, center.1 as i64);
+    let (want_x, want_y) = (cx - window.0 as i64 / 2, cy - window.1 as i64 / 2);
+    let x = want_x.clamp(0, width as i64 - 1);
+    let y = want_y.clamp(0, height as i64 - 1);
+    let right = (want_x + window.0 as i64).clamp(x + 1, width as i64);
+    let bottom = (want_y + window.1 as i64).clamp(y + 1, height as i64);
+    MagnifierSample {
+        x,
+        y,
+        w: (right - x) as u32,
+        h: (bottom - y) as u32,
+        ox: x - want_x,
+        oy: y - want_y,
     }
-    if y0 < 0 {
-        y0 = 0;
-    }
-    let x1 = x1.min(width as i64);
-    let y1 = y1.min(height as i64);
-    (
-        x0 as u32,
-        y0 as u32,
-        (x1 - x0).max(1) as u32,
-        (y1 - y0).max(1) as u32,
-    )
 }
 
 pub fn hex(rgb: (u8, u8, u8)) -> String {
@@ -917,9 +925,44 @@ mod tests {
 
     #[test]
     fn magnifier_sampling_clamps_at_the_image_border() {
-        assert_eq!(magnifier_sample((0, 0), 15, 100, 100), (0, 0, 8, 8));
-        assert_eq!(magnifier_sample((50, 50), 15, 100, 100), (43, 43, 15, 15));
-        assert_eq!(magnifier_sample((99, 99), 15, 100, 100), (92, 92, 8, 8));
+        // Away from the edges the window is the full 15×13 and keeps its
+        // pixels exactly where they are in the preview.
+        assert_eq!(
+            magnifier_sample((50, 50), (15, 13), 100, 100),
+            MagnifierSample {
+                x: 43,
+                y: 44,
+                w: 15,
+                h: 13,
+                ox: 0,
+                oy: 0
+            }
+        );
+        // At the top-left corner the window shrinks and slides inwards, so
+        // the sampled pixel stays at the centre of the preview.
+        assert_eq!(
+            magnifier_sample((0, 0), (15, 13), 100, 100),
+            MagnifierSample {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 7,
+                ox: 7,
+                oy: 6
+            }
+        );
+        // …and at the bottom-right corner the crop stops at the image.
+        assert_eq!(
+            magnifier_sample((99, 99), (15, 13), 100, 100),
+            MagnifierSample {
+                x: 92,
+                y: 93,
+                w: 8,
+                h: 7,
+                ox: 0,
+                oy: 0
+            }
+        );
     }
 
     fn two_screens() -> ScreenSet {

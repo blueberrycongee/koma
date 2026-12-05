@@ -2,10 +2,15 @@
 //! frozen frame.
 //!
 //! Layers, not a redrawn bitmap: the full-screen freeze is a single
-//! `CALayer.contents`, the dimming is a `CAShapeLayer` with an even-odd
-//! hole, the selection/handles/labels are vector layers, and the magnifier
-//! is one ~240×240 px context. Mouse moves change layer geometry only, so
-//! nothing re-rasterizes the screen.
+//! `CALayer.contents`, the dimming is four rectangles around a hole (the
+//! even-odd result, built without re-tessellating a full-screen path), the
+//! selection/handles/labels are vector layers, and the magnifier is one
+//! 15×13 px context. Mouse moves change layer geometry only, so nothing
+//! re-rasterizes the screen.
+//
+//! The look is deliberately the native one: a soft 36 % scrim, a crisp
+//! 1.5 pt system-blue outline, round white handles, a frosted `W × H`
+//! pill and a pale floating magnifier card.
 
 use std::{
     cell::{Cell, RefCell},
@@ -25,39 +30,63 @@ use nsh_platform_macos::{
     },
     objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString},
 };
-use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetData, CGColor,
     CGColorSpace, CGContext, CGImage, CGMutablePath, CGPath,
 };
+use objc2_core_text::{
+    CTFont, CTFontDescriptor, CTFontUIFontType, kCTFontTraitsAttribute, kCTFontWeightTrait,
+};
 use objc2_quartz_core::{
-    CALayer, CAShapeLayer, CATextLayer, kCAAlignmentLeft, kCAFilterNearest, kCAGravityResize,
-    kCALineCapRound, kCALineJoinRound, kCATruncationEnd,
+    CALayer, CAShapeLayer, CATextLayer, kCAAlignmentCenter, kCAAlignmentLeft, kCAFilterNearest,
+    kCAGravityResize, kCALineCapRound, kCALineJoinRound, kCATruncationEnd,
 };
 
 use crate::{
     annotations::{Block, Paint, Shape, ViewTransform},
     ca::{NoAnimations, disable_implicit_actions, set_layer_image},
     geometry::{
-        Handle, Hit, Point, Rect, Screen, hex, hit_test, magnifier_origin, magnifier_sample,
+        Handle, Hit, MagnifierSample, Point, Rect, Screen, hex, hit_test, magnifier_origin,
+        magnifier_sample,
     },
     render,
     session::{Drag, Session},
 };
 
-/// The number of source pixels the magnifier samples.
-const SAMPLE: u32 = 15;
+/// The number of source pixels the magnifier samples horizontally.
+const SAMPLE_W: u32 = 15;
+/// …and vertically. Thirteen rows keep the sample square: 15×8 = 120 wide,
+/// 13×8 = 104 tall, the whole preview area.
+const SAMPLE_H: u32 = 13;
 /// The zoom factor: one source pixel becomes eight points.
 const ZOOM: f64 = 8.0;
-const MAG_IMAGE: f64 = SAMPLE as f64 * ZOOM;
-const MAG_PADDING: f64 = 10.0;
-const MAG_TEXT_H: f64 = 64.0;
-const MAG_SIZE: (f64, f64) = (
-    MAG_IMAGE + MAG_PADDING * 2.0,
-    MAG_IMAGE + MAG_TEXT_H + MAG_PADDING * 2.0,
-);
+const MAG_PREVIEW: (f64, f64) = (SAMPLE_W as f64 * ZOOM, SAMPLE_H as f64 * ZOOM);
+/// The three-line readout under the preview.
+const MAG_INFO_H: f64 = 56.0;
+const MAG_SIZE: (f64, f64) = (MAG_PREVIEW.0, MAG_PREVIEW.1 + MAG_INFO_H);
+const MAG_PAD_X: f64 = 10.0;
+const MAG_LINE_H: f64 = 14.0;
+/// The three rows sit 8 pt above the card's bottom edge, 14 pt apart.
+const MAG_ROW_BOTTOM: f64 = 8.0;
+const MAG_ROW_MIDDLE: f64 = MAG_ROW_BOTTOM + MAG_LINE_H;
+const MAG_ROW_TOP: f64 = MAG_ROW_BOTTOM + MAG_LINE_H * 2.0;
+const MAG_SWATCH: f64 = 8.0;
+const MAG_FONT: f64 = 10.5;
 const HANDLE_SIZE: f64 = 8.0;
-const LABEL_H: f64 = 21.0;
+const LABEL_H: f64 = 22.0;
+const LABEL_PAD: f64 = 8.0;
+const LABEL_FONT: f64 = 11.5;
+/// Where the pill's text layer starts inside the pill (layer coordinates,
+/// y-up): the line is top-aligned in its own box, so the box is raised to
+/// put the digits' optical centre on the pill's centre line.
+const LABEL_TEXT_DY: f64 = 2.2;
+
+/// The system blue every outline and handle is drawn in (#2985FF).
+const BLUE: (f64, f64, f64) = (0.16, 0.52, 1.0);
+/// The scrim: dark enough to lift the selection, light enough to keep the
+/// desktop readable underneath.
+const SHADE_ALPHA: f64 = 0.36;
 
 pub struct Ivars {
     session: Rc<Session>,
@@ -67,7 +96,9 @@ pub struct Ivars {
     /// far cheaper than rebuilding a full-screen even-odd path every drag
     /// frame, which Core Animation re-tessellates synchronously.
     shade: [Retained<CALayer>; 4],
-    hover: Retained<CAShapeLayer>,
+    /// The hovered window's outline: a plain bordered layer over the hole
+    /// the scrim leaves, so the window reads as already lifted out.
+    hover: Retained<CALayer>,
     /// A plain bordered layer: like the mask, a frame change instead of a
     /// re-tessellated path on every selection drag frame.
     border: Retained<CALayer>,
@@ -76,11 +107,16 @@ pub struct Ivars {
     sel_text: Retained<CATextLayer>,
     hover_bg: Retained<CALayer>,
     hover_text: Retained<CATextLayer>,
-    cross_h: Retained<CALayer>,
-    cross_v: Retained<CALayer>,
+    /// The magnifier's outer shell: pale card, hairline border and shadow.
+    /// Its clipped preview and crosshair are built once in
+    /// [`magnifier_layers`] and owned by the tree, so only the layers the
+    /// hot path writes are kept here.
     mag: Retained<CALayer>,
     mag_image: Retained<CALayer>,
-    mag_text: Retained<CATextLayer>,
+    mag_swatch: Retained<CALayer>,
+    mag_coord: Retained<CATextLayer>,
+    mag_color: Retained<CATextLayer>,
+    mag_hint: Retained<CATextLayer>,
     tracking: RefCell<Option<Retained<NSTrackingArea>>>,
     mag_ctx: RefCell<Option<CFRetained<CGContext>>>,
     did_appear: Cell<bool>,
@@ -104,11 +140,16 @@ pub struct Ivars {
     sel_text_cache: RefCell<String>,
     sel_text_updated: Cell<Option<Instant>>,
     sel_text_pending: Cell<bool>,
-    cross_visible: Cell<bool>,
     /// Which pixel the magnifier bitmap holds, so a refresh triggered by
     /// something else does not rebuild it.
     mag_pixel: Cell<Option<(usize, u32, u32)>>,
-    mag_text_cache: RefCell<String>,
+    /// The three readout lines and the swatch colour last committed: the
+    /// card follows the pointer every frame, the CoreText strings and the
+    /// swatch only when a value really changed (and at most every 33 ms).
+    mag_coord_cache: RefCell<String>,
+    mag_color_cache: RefCell<String>,
+    mag_hint_cache: RefCell<String>,
+    mag_swatch_cache: Cell<u32>,
     /// CoreText layout through `CATextLayer.setString` costs milliseconds;
     /// the 120 Hz magnifier image can update every move while the numeric
     /// readout is throttled to ~30 Hz. A pending refresh lands the last
@@ -317,35 +358,58 @@ impl CaptureView {
             NSSize::new(display.frame.w, display.frame.h),
         );
         let root = CALayer::new();
-        let blue = CGColor::new_generic_rgb(0.04, 0.52, 1.0, 1.0);
+        let blue = CGColor::new_generic_rgb(BLUE.0, BLUE.1, BLUE.2, 1.0);
         let white = CGColor::new_generic_rgb(1.0, 1.0, 1.0, 1.0);
-        let dim = CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.5);
-        let shade_color = CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.62);
+        let shade_color = CGColor::new_generic_rgb(0.0, 0.0, 0.0, SHADE_ALPHA);
         let shade: [Retained<CALayer>; 4] = std::array::from_fn(|index| {
             let layer = CALayer::new();
             layer.setBackgroundColor(Some(&shade_color));
-            // Without a selection one full-screen rectangle is enough; the
-            // other three only appear around a hole.
+            // Without a hole one full-screen rectangle is enough; the other
+            // three only appear around a selection or a hovered window.
             layer.setHidden(index != 0);
             layer
         });
-        let hover = CAShapeLayer::new();
-        hover.setFillColor(None);
-        hover.setStrokeColor(Some(&blue));
-        hover.setLineWidth(1.5);
+        // The hovered window is lifted out of the scrim by the hole, so its
+        // outline is just the crisp system-blue hairline.
+        let hover = CALayer::new();
+        hover.setBackgroundColor(None);
+        hover.setBorderColor(Some(&blue));
+        hover.setBorderWidth(1.5);
         hover.setHidden(true);
         let border = CALayer::new();
         border.setBackgroundColor(None);
         border.setBorderColor(Some(&blue));
-        border.setBorderWidth(1.0);
+        border.setBorderWidth(1.5);
         border.setHidden(true);
         let handles: Vec<Retained<CALayer>> = (0..8)
             .map(|_| {
+                // A crisp white dot with a system-blue rim: the shadow path
+                // is a circle in the layer's own 8×8 box, so Core Animation
+                // never derives it from the alpha channel per frame.
                 let h = CALayer::new();
                 h.setBackgroundColor(Some(&white));
                 h.setBorderColor(Some(&blue));
-                h.setBorderWidth(1.0);
-                h.setCornerRadius(1.0);
+                h.setBorderWidth(1.5);
+                h.setCornerRadius(HANDLE_SIZE / 2.0);
+                h.setShadowColor(Some(&CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.28)));
+                h.setShadowOpacity(1.0);
+                h.setShadowRadius(2.0);
+                h.setShadowOffset(CGSize::new(0.0, -0.5));
+                // SAFETY: a small immutable rounded-rect path; the
+                // transform pointer is null (identity).
+                let circle = unsafe {
+                    CGPath::with_rounded_rect(
+                        CGRect::new(
+                            CGPoint::new(0.0, 0.0),
+                            CGSize::new(HANDLE_SIZE, HANDLE_SIZE),
+                        ),
+                        HANDLE_SIZE / 2.0,
+                        HANDLE_SIZE / 2.0,
+                        std::ptr::null(),
+                    )
+                };
+                h.setShadowPath(Some(&circle));
+                h.setMasksToBounds(false);
                 h.setHidden(true);
                 h
             })
@@ -354,95 +418,18 @@ impl CaptureView {
         let sel_text = label_text(display.scale);
         let hover_bg = label_background();
         let hover_text = label_text(display.scale);
-        let cross_h = CALayer::new();
-        cross_h.setBackgroundColor(Some(&dim));
-        cross_h.setHidden(true);
-        let cross_v = CALayer::new();
-        cross_v.setBackgroundColor(Some(&dim));
-        cross_v.setHidden(true);
-        let mag = CALayer::new();
-        mag.setBackgroundColor(Some(&shade_color));
-        mag.setBorderColor(Some(&white));
-        mag.setBorderWidth(1.0);
-        mag.setCornerRadius(10.0);
-        mag.setMasksToBounds(true);
-        mag.setShadowColor(Some(&shade_color));
-        mag.setShadowOpacity(0.35);
-        mag.setShadowRadius(14.0);
-        mag.setShadowOffset(CGSize::new(0.0, -4.0));
-        mag.setHidden(true);
-        let mag_image = CALayer::new();
-        mag_image.setContentsGravity(unsafe { kCAGravityResize });
-        mag_image.setMagnificationFilter(unsafe { kCAFilterNearest });
-        mag_image.setMinificationFilter(unsafe { kCAFilterNearest });
-        mag_image.setMasksToBounds(true);
-        let mag_text = label_text(display.scale);
-        mag_text.setFontSize(10.0);
-        mag_text.setWrapped(true);
 
-        // The grid and centre marker never move with the pointer: build
-        // their paths once, then the per-move bitmap is only 15×15 pixels.
-        let mag_grid = CAShapeLayer::new();
-        let grid_path = CGMutablePath::new();
-        let cell = MAG_IMAGE / SAMPLE as f64;
-        for i in 0..=SAMPLE {
-            let p = i as f64 * cell;
-            // SAFETY: a mutable path koma owns; every coordinate is finite.
-            unsafe {
-                CGMutablePath::move_to_point(Some(&grid_path), std::ptr::null(), p, 0.0);
-                CGMutablePath::add_line_to_point(Some(&grid_path), std::ptr::null(), p, MAG_IMAGE);
-                CGMutablePath::move_to_point(Some(&grid_path), std::ptr::null(), 0.0, p);
-                CGMutablePath::add_line_to_point(Some(&grid_path), std::ptr::null(), MAG_IMAGE, p);
-            }
-        }
-        let grid_path = unsafe { CFRetained::cast_unchecked::<CGPath>(grid_path) };
-        mag_grid.setFrame(CGRect::new(
-            CGPoint::new(MAG_PADDING, MAG_TEXT_H + MAG_PADDING),
-            CGSize::new(MAG_IMAGE, MAG_IMAGE),
-        ));
-        mag_grid.setPath(Some(&grid_path));
-        mag_grid.setFillColor(None);
-        mag_grid.setStrokeColor(Some(&CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.13)));
-        mag_grid.setLineWidth(1.0 / display.scale);
-        mag_grid.setContentsScale(display.scale);
-        mag_grid.setShouldRasterize(false);
-
-        let mag_cross = CAShapeLayer::new();
-        let cross_path = CGMutablePath::new();
-        let centre = (SAMPLE / 2) as f64 * cell;
-        // SAFETY: our own path, finite coordinates.
-        unsafe {
-            CGMutablePath::add_rect(
-                Some(&cross_path),
-                std::ptr::null(),
-                CGRect::new(CGPoint::new(centre, centre), CGSize::new(cell, cell)),
-            );
-            let mid = centre + cell / 2.0;
-            CGMutablePath::move_to_point(Some(&cross_path), std::ptr::null(), centre, mid);
-            CGMutablePath::add_line_to_point(
-                Some(&cross_path),
-                std::ptr::null(),
-                centre + cell,
-                mid,
-            );
-            CGMutablePath::move_to_point(Some(&cross_path), std::ptr::null(), mid, centre);
-            CGMutablePath::add_line_to_point(
-                Some(&cross_path),
-                std::ptr::null(),
-                mid,
-                centre + cell,
-            );
-        }
-        let cross_path = unsafe { CFRetained::cast_unchecked::<CGPath>(cross_path) };
-        mag_cross.setFrame(CGRect::new(
-            CGPoint::new(MAG_PADDING, MAG_TEXT_H + MAG_PADDING),
-            CGSize::new(MAG_IMAGE, MAG_IMAGE),
-        ));
-        mag_cross.setPath(Some(&cross_path));
-        mag_cross.setFillColor(None);
-        mag_cross.setStrokeColor(Some(&CGColor::new_generic_rgb(0.16, 0.62, 1.0, 1.0)));
-        mag_cross.setLineWidth(1.5 / display.scale);
-        mag_cross.setContentsScale(display.scale);
+        let Magnifier {
+            shell: mag,
+            clip: mag_clip,
+            image: mag_image,
+            cross: mag_cross,
+            centre: mag_centre,
+            swatch: mag_swatch,
+            coord: mag_coord,
+            color: mag_color,
+            hint: mag_hint,
+        } = magnifier_layers(display.scale);
 
         let anno_root = CALayer::new();
         let committed_root = CALayer::new();
@@ -472,16 +459,10 @@ impl CaptureView {
         root.addSublayer(&hover_text);
         root.addSublayer(&sel_bg);
         root.addSublayer(&sel_text);
-        root.addSublayer(&cross_h);
-        root.addSublayer(&cross_v);
         root.addSublayer(&mag);
-        mag.addSublayer(&mag_image);
-        mag.addSublayer(&mag_grid);
-        mag.addSublayer(&mag_cross);
-        mag.addSublayer(&mag_text);
 
         // No implicit 0.25 s animations on anything the pointer moves.
-        let animated: [&CALayer; 17] = [
+        let animated: [&CALayer; 14] = [
             &root,
             &shade[0],
             &shade[1],
@@ -491,14 +472,11 @@ impl CaptureView {
             &border,
             &sel_bg,
             &hover_bg,
-            &cross_h,
-            &cross_v,
             &mag,
+            &mag_clip,
             &mag_image,
             &anno_root,
             &committed_root,
-            &draft_root,
-            &draft_mosaic,
         ];
         for layer in animated {
             disable_implicit_actions(layer);
@@ -506,11 +484,15 @@ impl CaptureView {
         for layer in &handles {
             disable_implicit_actions(layer);
         }
-        disable_implicit_actions(&sel_text);
-        disable_implicit_actions(&hover_text);
-        disable_implicit_actions(&mag_text);
-        disable_implicit_actions(&mag_grid);
-        disable_implicit_actions(&mag_cross);
+        for layer in [&draft_root, &draft_mosaic] {
+            disable_implicit_actions(layer);
+        }
+        for text in [&sel_text, &hover_text, &mag_coord, &mag_color, &mag_hint] {
+            disable_implicit_actions(text);
+        }
+        for layer in [&mag_cross as &CALayer, &mag_centre, &mag_swatch] {
+            disable_implicit_actions(layer);
+        }
         disable_implicit_actions(&draft_vector);
 
         let ivars = Ivars {
@@ -525,11 +507,12 @@ impl CaptureView {
             sel_text,
             hover_bg,
             hover_text,
-            cross_h,
-            cross_v,
             mag,
             mag_image,
-            mag_text,
+            mag_swatch,
+            mag_coord,
+            mag_color,
+            mag_hint,
             tracking: RefCell::new(None),
             mag_ctx: RefCell::new(None),
             did_appear: Cell::new(false),
@@ -546,9 +529,11 @@ impl CaptureView {
             sel_text_cache: RefCell::new(String::new()),
             sel_text_updated: Cell::new(None),
             sel_text_pending: Cell::new(false),
-            cross_visible: Cell::new(false),
             mag_pixel: Cell::new(None),
-            mag_text_cache: RefCell::new(String::new()),
+            mag_coord_cache: RefCell::new(String::new()),
+            mag_color_cache: RefCell::new(String::new()),
+            mag_hint_cache: RefCell::new(String::new()),
+            mag_swatch_cache: Cell::new(u32::MAX),
             mag_text_updated: Cell::new(None),
             mag_text_pending: Cell::new(false),
             anno_root,
@@ -671,11 +656,24 @@ impl CaptureView {
         let selection = state.selection;
         let sel_local = selection.and_then(|s| ivars.display.local_part(s));
         let full = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(vw, vh));
+        // The hovered window is only a highlight while no selection is
+        // fixed; once one exists the pointer describes the selection.
+        let hover_key = if selection.is_none() {
+            state.hover
+        } else {
+            None
+        };
+        let hover_local = hover_key.and_then(|s| ivars.display.local_part(s));
+        // The scrim's hole: `sel_local.or(hover_local)`. Two rectangles can
+        // never both apply (session clears the hover once a selection
+        // exists), so this is exactly one even-odd hole — expressed as four
+        // plain frame changes instead of a re-tessellated full-screen path.
+        let hole = sel_local.or(hover_local);
 
-        // Dimming: four rectangles around the selection. Plain frame
-        // changes, no per-frame path tessellation.
-        if ivars.shade_key.get() != Some(selection) {
-            if let Some(local) = sel_local {
+        // Dimming: four rectangles around the hole. Plain frame changes, no
+        // per-frame path tessellation.
+        if ivars.shade_key.get() != Some(hole) {
+            if let Some(local) = hole {
                 if !ivars.shade_hole.replace(true) {
                     for layer in &ivars.shade[1..] {
                         layer.setHidden(false);
@@ -703,34 +701,18 @@ impl CaptureView {
                 }
                 ivars.shade[0].setFrame(full);
             }
-            ivars.shade_key.set(Some(selection));
+            ivars.shade_key.set(Some(hole));
         }
 
-        // Window hover outline: an unchanged hover window is left alone.
-        let hover_key = if selection.is_none() {
-            state.hover
-        } else {
-            None
-        };
+        // Window hover outline over the hole: an unchanged hover window is
+        // left alone entirely.
         if ivars.hover_key.get() != Some(hover_key) {
-            if let Some(local) = hover_key.and_then(|s| ivars.display.local_part(s)) {
-                let path = CGMutablePath::new();
-                unsafe {
-                    CGMutablePath::add_rect(Some(&path), std::ptr::null(), flip(local, vh));
-                }
-                let path = unsafe { CFRetained::cast_unchecked::<CGPath>(path) };
-                ivars.hover.setPath(Some(&path));
-                ivars.hover.setFrame(full);
+            if let Some(local) = hover_local {
+                ivars.hover.setFrame(flip(local, vh));
                 ivars.hover.setHidden(false);
-                let label = if state.hover_label.is_empty() {
-                    format!(
-                        "{} × {}",
-                        (local.w * scale).round() as i64,
-                        (local.h * scale).round() as i64
-                    )
-                } else {
-                    state.hover_label.clone()
-                };
+                // Only the size: the owner/title lives in the window list,
+                // not in a pill over the shot.
+                let label = size_label(local, scale);
                 place_label(
                     &ivars.hover_bg,
                     &ivars.hover_text,
@@ -791,11 +773,7 @@ impl CaptureView {
                         ivars.sel_bg.setHidden(false);
                         ivars.sel_text.setHidden(false);
                     }
-                    let label = format!(
-                        "{} × {}",
-                        (local.w * scale).round() as i64,
-                        (local.h * scale).round() as i64
-                    );
+                    let label = size_label(local, scale);
                     // Same 30 Hz throttle as the magnifier readout: the
                     // pill follows the pointer every frame, the CoreText
                     // string only when its window elapsed.
@@ -843,27 +821,11 @@ impl CaptureView {
             ivars.border_key.set(Some(selection));
         }
 
-        // Crosshair while choosing.
+        // No crosshair: the frozen frame stays completely clean. The
+        // hovered window's hole, the selection outline and the magnifier
+        // carry all the position feedback the pointer needs.
         let pointer_local = ivars.display.to_local(state.last_pointer);
         let pointer_here = ivars.display.contains(state.last_pointer);
-        if selection.is_none() && pointer_here && !state.toolbar_open {
-            if !ivars.cross_visible.replace(true) {
-                ivars.cross_v.setHidden(false);
-                ivars.cross_h.setHidden(false);
-            }
-            let x = pointer_local.x.round();
-            let y = pointer_local.y.round();
-            ivars
-                .cross_v
-                .setFrame(CGRect::new(CGPoint::new(x, 0.0), CGSize::new(1.0, vh)));
-            ivars
-                .cross_h
-                .setFrame(CGRect::new(CGPoint::new(0.0, vh - y), CGSize::new(vw, 1.0)));
-        } else if ivars.cross_visible.replace(false) {
-            ivars.cross_v.setHidden(true);
-            ivars.cross_h.setHidden(true);
-        }
-
         self.refresh_magnifier(&state, pointer_local, pointer_here);
     }
 
@@ -897,86 +859,51 @@ impl CaptureView {
         let _no_animations = NoAnimations::new();
         if !ivars.mag_visible.replace(true) {
             ivars.mag.setHidden(false);
-            ivars.mag_text.setHidden(false);
             log::debug!("view: magnifier shown");
         }
         let image_w = CGImage::width(Some(image)) as u32;
         let image_h = CGImage::height(Some(image)) as u32;
         let scale = ivars.display.scale;
         let origin = magnifier_origin(pointer_local, (size.width, size.height), MAG_SIZE, 18.0);
+        // The card's contents never move: only the shell's position is
+        // written per pointer move, so a 120 Hz drag touches one frame.
         ivars.mag.setFrame(CGRect::new(
             CGPoint::new(origin.x, size.height - origin.y - MAG_SIZE.1),
             CGSize::new(MAG_SIZE.0, MAG_SIZE.1),
         ));
         ivars.mag.setContentsScale(scale);
-        ivars.mag_image.setFrame(CGRect::new(
-            CGPoint::new(MAG_PADDING, MAG_TEXT_H + MAG_PADDING),
-            CGSize::new(MAG_IMAGE, MAG_IMAGE),
-        ));
-        ivars.mag_image.setContentsScale(scale);
-        ivars.mag_text.setFrame(CGRect::new(
-            CGPoint::new(MAG_PADDING, 2.0),
-            CGSize::new(MAG_IMAGE, MAG_TEXT_H - 2.0),
-        ));
-        ivars.mag_text.setContentsScale(scale);
 
-        // The bitmap is 15×15 pixels, drawn at 1:1; the GPU enlarges it to
-        // 120×120 points with nearest-neighbour filtering. The grid and the
-        // centre marker are static layers above it, so no CPU path work
+        // The bitmap is 15×13 pixels drawn at 1:1; the GPU enlarges it to
+        // 120×104 points with nearest-neighbour filtering. The crosshair and
+        // the centre box are static layers above it, so no CPU path work
         // happens per pointer move.
         let Some(ctx) = self.magnifier_context() else {
             ivars.mag.setHidden(true);
             return;
         };
+        let crop = magnifier_sample((px, py), (SAMPLE_W, SAMPLE_H), image_w, image_h);
         let key = (CFRetained::as_ptr(image).as_ptr() as usize, px, py);
         if ivars.mag_pixel.get() != Some(key) {
-            let side = SAMPLE as f64;
-            let full = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(side, side));
-            // SAFETY: our own 15×15 bitmap context; drawing a crop of the
-            // frozen frame does not mutate the frame.
-            {
-                CGContext::clear_rect(Some(&ctx), full);
-                let dark = CGColor::new_generic_rgb(0.06, 0.07, 0.09, 1.0);
-                CGContext::set_fill_color_with_color(Some(&ctx), Some(&dark));
-                CGContext::fill_rect(Some(&ctx), full);
-                let (sx, sy, sw, sh) = magnifier_sample((px, py), SAMPLE, image_w, image_h);
-                let centre = (SAMPLE / 2) as i64;
-                let ox = sx as i64 - (px as i64 - centre);
-                let oy = sy as i64 - (py as i64 - centre);
-                let rect = CGRect::new(
-                    CGPoint::new(sx as f64, sy as f64),
-                    CGSize::new(sw as f64, sh as f64),
-                );
-                if let Some(cropped) = CGImage::with_image_in_rect(Some(image), rect) {
-                    let dest = CGRect::new(
-                        CGPoint::new(ox as f64, side - (oy as f64 + sh as f64)),
-                        CGSize::new(sw as f64, sh as f64),
-                    );
-                    CGContext::set_interpolation_quality(
-                        Some(&ctx),
-                        objc2_core_graphics::CGInterpolationQuality::None,
-                    );
-                    CGContext::draw_image(Some(&ctx), dest, Some(&cropped));
-                }
-            }
+            draw_magnifier(&ctx, image, &crop);
             if let Some(img) = CGBitmapContextCreateImage(Some(&ctx)) {
                 set_layer_image(&ivars.mag_image, &img);
             }
             ivars.mag_pixel.set(Some(key));
         }
 
-        // The centre pixel comes from the same 15×15 buffer: no new colour
-        // space, no 1×1 context and no allocation per mouse move.
+        // The colour under the pointer comes from the same 15×13 buffer: no
+        // new colour space, no 1×1 context and no allocation per move.
         let (r, g, b) = {
             let data = CGBitmapContextGetData(Some(&ctx)) as *const u8;
             if data.is_null() {
                 (0, 0, 0)
             } else {
-                let row = objc2_core_graphics::CGBitmapContextGetBytesPerRow(Some(&ctx));
-                let centre = (SAMPLE / 2) as usize;
-                let offset = centre * row + centre * 4;
-                // SAFETY: our context's backing memory is `SAMPLE × SAMPLE ×
-                // 4` bytes and the centre cell is always inside it.
+                let stride = objc2_core_graphics::CGBitmapContextGetBytesPerRow(Some(&ctx));
+                let col = (px as i64 - crop.x).clamp(0, crop.w as i64 - 1) as usize;
+                let row = (py as i64 - crop.y).clamp(0, crop.h as i64 - 1) as usize;
+                let offset = row * stride + col * 4;
+                // SAFETY: our context's backing memory holds `SAMPLE_W ×
+                // SAMPLE_H × 4` bytes and the sampled cell is inside it.
                 unsafe {
                     (
                         *data.add(offset),
@@ -986,32 +913,58 @@ impl CaptureView {
                 }
             }
         };
-        let size_text = state
-            .selection
-            .map(|s| ((s.w * scale).round() as i64, (s.h * scale).round() as i64))
-            .map(|(w, h)| format!("{w} × {h}"))
-            .unwrap_or_else(|| "—".to_owned());
         let colour = hex((r, g, b));
+        let coord = format!("坐标: ({px}, {py})");
+        let color_line = format!("色值: {colour}");
         let copied = state
             .copied_hex
             .as_ref()
-            .filter(|(_, when)| when.elapsed() < Duration::from_millis(900))
-            .map(|(value, _)| format!("\nCopied {value}"))
-            .unwrap_or_default();
-        let text = format!(
-            "x {}   y {}   {}\nRGB {r}, {g}, {b}   {colour}{copied}",
-            px, py, size_text
-        );
-        // CoreText relayout is not free; only touch the layer when the
-        // string really changed.
-        if *ivars.mag_text_cache.borrow() != text {
+            .filter(|(_, when)| when.elapsed() < Duration::from_millis(900));
+        let (hint, hint_green) = match copied {
+            Some((value, _)) => (format!("已复制 {value}"), true),
+            None => ("按C复制色号".to_owned(), false),
+        };
+        let swatch = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+        // CoreText relayout is not free; only touch the layers when a value
+        // really changed, and at most every 33 ms while the pointer moves.
+        let changed = *ivars.mag_coord_cache.borrow() != coord
+            || *ivars.mag_color_cache.borrow() != color_line
+            || *ivars.mag_hint_cache.borrow() != hint
+            || ivars.mag_swatch_cache.get() != swatch;
+        if changed {
             let now = Instant::now();
             let due = ivars.mag_text_updated.get().map_or(true, |last| {
                 now.duration_since(last) >= Duration::from_millis(33)
             });
             if due {
-                ivars.mag_text.set_text(&text);
-                *ivars.mag_text_cache.borrow_mut() = text;
+                if *ivars.mag_coord_cache.borrow() != coord {
+                    ivars.mag_coord.set_text(&coord);
+                    *ivars.mag_coord_cache.borrow_mut() = coord;
+                }
+                if *ivars.mag_color_cache.borrow() != color_line {
+                    ivars.mag_color.set_text(&color_line);
+                    *ivars.mag_color_cache.borrow_mut() = color_line;
+                }
+                if *ivars.mag_hint_cache.borrow() != hint {
+                    ivars.mag_hint.set_text(&hint);
+                    *ivars.mag_hint_cache.borrow_mut() = hint;
+                }
+                let tint = if hint_green {
+                    CGColor::new_generic_rgb(7.0 / 255.0, 193.0 / 255.0, 96.0 / 255.0, 1.0)
+                } else {
+                    CGColor::new_generic_rgb(0.549, 0.573, 0.616, 1.0)
+                };
+                ivars.mag_hint.setForegroundColor(Some(&tint));
+                if ivars.mag_swatch_cache.get() != swatch {
+                    let fill = CGColor::new_generic_rgb(
+                        r as f64 / 255.0,
+                        g as f64 / 255.0,
+                        b as f64 / 255.0,
+                        1.0,
+                    );
+                    ivars.mag_swatch.setBackgroundColor(Some(&fill));
+                    ivars.mag_swatch_cache.set(swatch);
+                }
                 ivars.mag_text_updated.set(Some(now));
                 ivars.mag_text_pending.set(false);
             } else if !ivars.mag_text_pending.replace(true) {
@@ -1192,24 +1145,10 @@ impl CaptureView {
     }
 
     fn magnifier_context(&self) -> Option<CFRetained<CGContext>> {
-        let side = SAMPLE as usize;
         if let Some(ctx) = self.ivars().mag_ctx.borrow().as_ref() {
             return Some(CFRetained::clone(ctx));
         }
-        let space = CGColorSpace::new_device_rgb()?;
-        let bitmap_info = objc2_core_graphics::CGImageAlphaInfo::PremultipliedLast.0
-            | objc2_core_graphics::CGImageByteOrderInfo::Order32Big.0;
-        let ctx = unsafe {
-            CGBitmapContextCreate(
-                std::ptr::null_mut(),
-                side,
-                side,
-                8,
-                side * 4,
-                Some(&space),
-                bitmap_info,
-            )
-        }?;
+        let ctx = magnifier_bitmap()?;
         *self.ivars().mag_ctx.borrow_mut() = Some(ctx.clone());
         Some(ctx)
     }
@@ -1376,10 +1315,246 @@ fn apply_paint(layer: &CAShapeLayer, paint: Paint) {
     }
 }
 
+/// The magnifier card: a pale floating shell with a hairline rim and a
+/// soft native shadow, a clipped preview with a static crosshair, and the
+/// three-line readout underneath.
+struct Magnifier {
+    shell: Retained<CALayer>,
+    clip: Retained<CALayer>,
+    image: Retained<CALayer>,
+    cross: Retained<CAShapeLayer>,
+    centre: Retained<CAShapeLayer>,
+    swatch: Retained<CALayer>,
+    coord: Retained<CATextLayer>,
+    color: Retained<CATextLayer>,
+    hint: Retained<CATextLayer>,
+}
+
+fn magnifier_layers(scale: f64) -> Magnifier {
+    let blue = CGColor::new_generic_rgb(BLUE.0, BLUE.1, BLUE.2, 1.0);
+    // The shell carries the pale fill, the hairline rim and the shadow; the
+    // clip rounds the preview's top corners. Nothing in the card is a grid.
+    let shell = CALayer::new();
+    shell.setBackgroundColor(Some(&CGColor::new_generic_rgb(
+        248.0 / 255.0,
+        249.0 / 255.0,
+        251.0 / 255.0,
+        0.95,
+    )));
+    shell.setBorderColor(Some(&CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.10)));
+    shell.setBorderWidth(0.5);
+    shell.setCornerRadius(10.0);
+    shell.setMasksToBounds(false);
+    shell.setShadowColor(Some(&CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.20)));
+    shell.setShadowOpacity(1.0);
+    shell.setShadowRadius(16.0);
+    shell.setShadowOffset(CGSize::new(0.0, -6.0));
+    shell.setHidden(true);
+
+    let clip = CALayer::new();
+    clip.setCornerRadius(10.0);
+    clip.setMasksToBounds(true);
+    clip.setContentsScale(scale);
+    clip.setFrame(CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(MAG_SIZE.0, MAG_SIZE.1),
+    ));
+
+    let image = CALayer::new();
+    image.setContentsGravity(unsafe { kCAGravityResize });
+    image.setMagnificationFilter(unsafe { kCAFilterNearest });
+    image.setMinificationFilter(unsafe { kCAFilterNearest });
+    image.setMasksToBounds(true);
+    image.setFrame(CGRect::new(
+        CGPoint::new(0.0, MAG_INFO_H),
+        CGSize::new(MAG_PREVIEW.0, MAG_PREVIEW.1),
+    ));
+    image.setContentsScale(scale);
+
+    // The crosshair and the centre pixel box never move with the pointer:
+    // one static path above the 15×13 bitmap.
+    let cross = CAShapeLayer::new();
+    let cross_path = CGMutablePath::new();
+    let mid_x = MAG_PREVIEW.0 / 2.0;
+    let mid_y = MAG_PREVIEW.1 / 2.0;
+    // SAFETY: our own path, finite coordinates.
+    unsafe {
+        CGMutablePath::move_to_point(Some(&cross_path), std::ptr::null(), mid_x, 0.0);
+        CGMutablePath::add_line_to_point(Some(&cross_path), std::ptr::null(), mid_x, MAG_PREVIEW.1);
+        CGMutablePath::move_to_point(Some(&cross_path), std::ptr::null(), 0.0, mid_y);
+        CGMutablePath::add_line_to_point(Some(&cross_path), std::ptr::null(), MAG_PREVIEW.0, mid_y);
+    }
+    let cross_path = unsafe { CFRetained::cast_unchecked::<CGPath>(cross_path) };
+    cross.setFrame(CGRect::new(
+        CGPoint::new(0.0, MAG_INFO_H),
+        CGSize::new(MAG_PREVIEW.0, MAG_PREVIEW.1),
+    ));
+    cross.setPath(Some(&cross_path));
+    cross.setContentsScale(scale);
+    cross.setFillColor(None);
+    cross.setStrokeColor(Some(&CGColor::new_generic_rgb(
+        BLUE.0, BLUE.1, BLUE.2, 0.45,
+    )));
+    cross.setLineWidth(1.0);
+
+    // The centre pixel: a tiny box on its own layer, solid where the
+    // crosshair is translucent.
+    let centre = CAShapeLayer::new();
+    let centre_box = CGMutablePath::new();
+    // SAFETY: our own path; the box is exactly one source pixel.
+    unsafe {
+        CGMutablePath::add_rect(
+            Some(&centre_box),
+            std::ptr::null(),
+            CGRect::new(
+                CGPoint::new(mid_x - ZOOM / 2.0, mid_y - ZOOM / 2.0),
+                CGSize::new(ZOOM, ZOOM),
+            ),
+        );
+    }
+    let centre_box = unsafe { CFRetained::cast_unchecked::<CGPath>(centre_box) };
+    centre.setFrame(CGRect::new(
+        CGPoint::new(0.0, MAG_INFO_H),
+        CGSize::new(MAG_PREVIEW.0, MAG_PREVIEW.1),
+    ));
+    centre.setPath(Some(&centre_box));
+    centre.setContentsScale(scale);
+    centre.setFillColor(None);
+    centre.setStrokeColor(Some(&blue));
+    centre.setLineWidth(1.5);
+
+    // The swatch sits on the colour line, inside a hairline rim.
+    let swatch = CALayer::new();
+    swatch.setCornerRadius(2.0);
+    swatch.setBorderColor(Some(&CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.18)));
+    swatch.setBorderWidth(0.5);
+    swatch.setContentsScale(scale);
+    swatch.setFrame(CGRect::new(
+        CGPoint::new(MAG_PAD_X, MAG_ROW_MIDDLE + (MAG_LINE_H - MAG_SWATCH) / 2.0),
+        CGSize::new(MAG_SWATCH, MAG_SWATCH),
+    ));
+
+    let row = |y: f64, x: f64, width: f64, tint: (f64, f64, f64)| {
+        let line = label_text(scale);
+        line.setFontSize(MAG_FONT);
+        line.setAlignmentMode(unsafe { kCAAlignmentLeft });
+        line.setForegroundColor(Some(&CGColor::new_generic_rgb(tint.0, tint.1, tint.2, 1.0)));
+        set_ui_font(&line, MAG_FONT, 0.0);
+        line.setFrame(CGRect::new(
+            CGPoint::new(x, y),
+            CGSize::new(width, MAG_LINE_H),
+        ));
+        // The shell's own `hidden` flag covers the whole card; the rows
+        // themselves stay visible so showing the card is one layer write.
+        line.setHidden(false);
+        line
+    };
+    let ink = (0.227, 0.239, 0.271);
+    let coord = row(MAG_ROW_TOP, MAG_PAD_X, MAG_PREVIEW.0 - MAG_PAD_X * 2.0, ink);
+    let color = row(
+        MAG_ROW_MIDDLE,
+        MAG_PAD_X + MAG_SWATCH + 6.0,
+        MAG_PREVIEW.0 - MAG_PAD_X * 2.0 - MAG_SWATCH - 6.0,
+        ink,
+    );
+    let hint = row(
+        MAG_ROW_BOTTOM,
+        MAG_PAD_X,
+        MAG_PREVIEW.0 - MAG_PAD_X * 2.0,
+        (0.549, 0.573, 0.616),
+    );
+
+    clip.addSublayer(&image);
+    clip.addSublayer(&cross);
+    clip.addSublayer(&centre);
+    shell.addSublayer(&clip);
+    shell.addSublayer(&coord);
+    shell.addSublayer(&color);
+    shell.addSublayer(&hint);
+    shell.addSublayer(&swatch);
+
+    Magnifier {
+        shell,
+        clip,
+        image,
+        cross,
+        centre,
+        swatch,
+        coord,
+        color,
+        hint,
+    }
+}
+
+/// The magnifier's 15×13 pixel bitmap: one pixel per source pixel, enlarged
+/// by the GPU. Reused for the life of the view (and by the tests).
+fn magnifier_bitmap() -> Option<CFRetained<CGContext>> {
+    let (cols, rows) = (SAMPLE_W as usize, SAMPLE_H as usize);
+    let space = CGColorSpace::new_device_rgb()?;
+    let bitmap_info = objc2_core_graphics::CGImageAlphaInfo::PremultipliedLast.0
+        | objc2_core_graphics::CGImageByteOrderInfo::Order32Big.0;
+    // SAFETY: a fresh malloc-backed RGBA bitmap koma owns.
+    unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            cols,
+            rows,
+            8,
+            cols * 4,
+            Some(&space),
+            bitmap_info,
+        )
+    }
+}
+
+/// Draws one magnifier window into the 15×13 bitmap: a pale gutter for the
+/// part of the window that fell off the screen, then the sampled pixels at
+/// 1:1. Every rectangle here is in *bitmap pixels*, not in the preview's
+/// points — the GPU does the 8× enlargement.
+fn draw_magnifier(ctx: &CGContext, image: &CGImage, crop: &MagnifierSample) {
+    let (w, h) = (SAMPLE_W as f64, SAMPLE_H as f64);
+    let full = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h));
+    CGContext::clear_rect(Some(ctx), full);
+    let gutter = CGColor::new_generic_rgb(0.87, 0.88, 0.91, 1.0);
+    CGContext::set_fill_color_with_color(Some(ctx), Some(&gutter));
+    CGContext::fill_rect(Some(ctx), full);
+    let rect = CGRect::new(
+        CGPoint::new(crop.x as f64, crop.y as f64),
+        CGSize::new(crop.w as f64, crop.h as f64),
+    );
+    // SAFETY: reading a region of the frozen frame does not mutate it.
+    if let Some(cropped) = CGImage::with_image_in_rect(Some(image), rect) {
+        // y is flipped once: the crop's top row lands on the bitmap's top
+        // row, so the sampled pixel stays at the centre cell.
+        let dest = CGRect::new(
+            CGPoint::new(crop.ox as f64, h - (crop.oy as f64 + crop.h as f64)),
+            CGSize::new(crop.w as f64, crop.h as f64),
+        );
+        CGContext::set_interpolation_quality(
+            Some(ctx),
+            objc2_core_graphics::CGInterpolationQuality::None,
+        );
+        CGContext::draw_image(Some(ctx), dest, Some(&cropped));
+    }
+}
+
+/// The frosted `W × H` pill: a pale translucent card with a hairline rim
+/// and a soft native shadow.
 fn label_background() -> Retained<CALayer> {
     let layer = CALayer::new();
-    layer.setCornerRadius(4.0);
-    layer.setBackgroundColor(Some(&CGColor::new_generic_rgb(0.08, 0.09, 0.11, 0.92)));
+    layer.setCornerRadius(6.0);
+    layer.setBackgroundColor(Some(&CGColor::new_generic_rgb(
+        248.0 / 255.0,
+        249.0 / 255.0,
+        251.0 / 255.0,
+        0.92,
+    )));
+    layer.setBorderColor(Some(&CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.09)));
+    layer.setBorderWidth(0.5);
+    layer.setShadowColor(Some(&CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.14)));
+    layer.setShadowOpacity(1.0);
+    layer.setShadowRadius(6.0);
+    layer.setShadowOffset(CGSize::new(0.0, -2.0));
     layer.setHidden(true);
     layer
 }
@@ -1387,13 +1562,59 @@ fn label_background() -> Retained<CALayer> {
 fn label_text(scale: f64) -> Retained<CATextLayer> {
     let layer = CATextLayer::new();
     layer.setContentsScale(scale);
-    layer.setFontSize(11.0);
-    layer.setForegroundColor(Some(&CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.96)));
-    layer.setAlignmentMode(unsafe { kCAAlignmentLeft });
+    layer.setFontSize(LABEL_FONT);
+    layer.setForegroundColor(Some(&CGColor::new_generic_rgb(
+        38.0 / 255.0,
+        40.0 / 255.0,
+        46.0 / 255.0,
+        1.0,
+    )));
+    layer.setAlignmentMode(unsafe { kCAAlignmentCenter });
     layer.setTruncationMode(unsafe { kCATruncationEnd });
     layer.setWrapped(false);
+    set_ui_font(&layer, LABEL_FONT, 0.23);
     layer.setHidden(true);
     layer
+}
+
+/// `1112 × 969` in the display's pixel space: the only thing the pill says.
+fn size_label(rect: Rect, scale: f64) -> String {
+    format!(
+        "{} × {}",
+        (rect.w * scale).round() as i64,
+        (rect.h * scale).round() as i64
+    )
+}
+
+/// The system UI font at `size`, at `weight` when one is asked for (0.23 is
+/// medium on the system scale). A failure keeps Core Animation's default
+/// font — only the weight is lost, the pill still reads.
+fn set_ui_font(layer: &CATextLayer, size: f64, weight: f64) {
+    // SAFETY: CoreText's system UI font for the requested size.
+    let Some(base) =
+        (unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, size, None) })
+    else {
+        return;
+    };
+    let font = if weight <= 0.0 {
+        base
+    } else {
+        let weight = CFNumber::new_f64(weight);
+        // SAFETY: the trait and descriptor keys are CoreText's own constant
+        // strings; both dictionaries hold exactly the value types they
+        // document, and the untyped read below is the same object.
+        let traits =
+            unsafe { CFDictionary::from_slices(&[kCTFontWeightTrait], &[&*weight as &CFType]) };
+        let attributes =
+            unsafe { CFDictionary::from_slices(&[kCTFontTraitsAttribute], &[&*traits as &CFType]) };
+        let attributes = unsafe { CFRetained::cast_unchecked::<CFDictionary>(attributes) };
+        let descriptor = unsafe { CTFontDescriptor::with_attributes(&attributes) };
+        unsafe { base.copy_with_attributes(size, std::ptr::null(), Some(&descriptor)) }
+    };
+    let font_ref: &CFType = &font;
+    // SAFETY: CATextLayer documents CTFont as one of the accepted font
+    // values and retains it.
+    unsafe { layer.setFont(Some(font_ref)) };
 }
 
 /// Places a pill label just above a local rectangle (inside it when the
@@ -1408,19 +1629,23 @@ fn place_label(
     value: &str,
     apply_text: bool,
 ) {
-    let width = (value.chars().count() as f64 * 7.0 + 14.0).min(view_w - 16.0);
-    let mut y = rect.y - LABEL_H - 4.0;
+    let width = (value.chars().count() as f64 * 6.4 + LABEL_PAD * 2.0).clamp(52.0, view_w - 8.0);
+    let mut y = rect.y - LABEL_H - 5.0;
     if y < 4.0 {
-        y = rect.y + 4.0;
+        y = rect.y + 5.0;
     }
     let x = rect.x.clamp(4.0, (view_w - width - 4.0).max(4.0));
     let top_left = Rect::new(x, y, width, LABEL_H);
-    bg.setFrame(flip(top_left, view_h));
+    let frame = flip(top_left, view_h);
+    bg.setFrame(frame);
     bg.setHidden(false);
     bg.setContentsScale(scale);
+    // CATextLayer lays its line out from the top of its bounds: the layer
+    // height and the offset below centre the ink of an 11.5 pt line in the
+    // 22 pt pill.
     text.setFrame(CGRect::new(
-        CGPoint::new(x + 7.0, view_h - y - LABEL_H + 4.0),
-        CGSize::new(width - 14.0, LABEL_H - 6.0),
+        CGPoint::new(frame.origin.x, frame.origin.y + LABEL_TEXT_DY),
+        CGSize::new(width, LABEL_H - LABEL_TEXT_DY - 4.0),
     ));
     text.setHidden(false);
     text.setContentsScale(scale);
@@ -1447,5 +1672,110 @@ impl SetText for CATextLayer {
         let string = NSString::from_str(value);
         // SAFETY: CATextLayer accepts an NSString here and retains it.
         unsafe { self.setString(Some(AsRef::<AnyObject>::as_ref(&*string))) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_magnifier_is_fifteen_by_thirteen_square_pixels() {
+        // One source pixel is exactly eight points on both axes, so the
+        // preview has no aspect distortion.
+        assert_eq!(SAMPLE_W as f64 * ZOOM, MAG_PREVIEW.0);
+        assert_eq!(SAMPLE_H as f64 * ZOOM, MAG_PREVIEW.1);
+        assert_eq!(MAG_PREVIEW, (120.0, 104.0));
+        // Preview on top, three readout rows below, nothing else.
+        assert_eq!(MAG_SIZE, (MAG_PREVIEW.0, MAG_PREVIEW.1 + MAG_INFO_H));
+    }
+
+    #[test]
+    fn the_readout_rows_fit_the_info_area() {
+        assert!(MAG_ROW_BOTTOM >= 8.0);
+        assert_eq!(MAG_ROW_MIDDLE, MAG_ROW_BOTTOM + MAG_LINE_H);
+        assert_eq!(MAG_ROW_TOP, MAG_ROW_MIDDLE + MAG_LINE_H);
+        // The top row leaves at least the 6 pt top padding.
+        assert!(MAG_ROW_TOP + MAG_LINE_H <= MAG_INFO_H - 6.0);
+        // The swatch is centred on its own row and stays inside the card.
+        let swatch_y = MAG_ROW_MIDDLE + (MAG_LINE_H - MAG_SWATCH) / 2.0;
+        assert!(swatch_y > MAG_ROW_MIDDLE && swatch_y + MAG_SWATCH < MAG_ROW_TOP);
+        assert!(MAG_PAD_X + MAG_SWATCH + 6.0 < MAG_PREVIEW.0 - MAG_PAD_X);
+    }
+
+    #[test]
+    fn the_pill_text_stays_inside_the_pill() {
+        // The text box is raised to centre the ink; it must still have a
+        // positive height and stay below the capsule's top edge.
+        let height = LABEL_H - LABEL_TEXT_DY - 4.0;
+        assert!(height > 0.0);
+        assert!(LABEL_TEXT_DY + height <= LABEL_H);
+        // An 11.5 pt line is ~13.7 pt tall: the box has room for it.
+        assert!(height >= LABEL_FONT);
+    }
+
+    #[test]
+    fn the_magnifier_bitmap_keeps_the_pixel_under_the_pointer() {
+        // A 40×40 source with exactly one red pixel at (21, 18); everything
+        // else is blue. The window centred on it must put red in the middle
+        // cell of the bitmap, i.e. the sample is neither flipped nor drawn
+        // at preview coordinates.
+        let space = CGColorSpace::new_device_rgb().unwrap();
+        let info = objc2_core_graphics::CGImageAlphaInfo::PremultipliedLast.0
+            | objc2_core_graphics::CGImageByteOrderInfo::Order32Big.0;
+        // SAFETY: our own 40×40 RGBA bitmap context.
+        let source = unsafe {
+            CGBitmapContextCreate(std::ptr::null_mut(), 40, 40, 8, 40 * 4, Some(&space), info)
+        }
+        .unwrap();
+        let full = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(40.0, 40.0));
+        let blue = CGColor::new_generic_rgb(0.0, 0.0, 1.0, 1.0);
+        CGContext::set_fill_color_with_color(Some(&source), Some(&blue));
+        CGContext::fill_rect(Some(&source), full);
+        let red = CGColor::new_generic_rgb(1.0, 0.0, 0.0, 1.0);
+        CGContext::set_fill_color_with_color(Some(&source), Some(&red));
+        // The context is y-up: row 18 from the top is y = 40 - 1 - 18.
+        CGContext::fill_rect(
+            Some(&source),
+            CGRect::new(CGPoint::new(21.0, 40.0 - 1.0 - 18.0), CGSize::new(1.0, 1.0)),
+        );
+        let image = CGBitmapContextCreateImage(Some(&source)).unwrap();
+
+        let crop = magnifier_sample((21, 18), (SAMPLE_W, SAMPLE_H), 40, 40);
+        assert_eq!((crop.ox, crop.oy), (0, 0));
+        let bitmap = magnifier_bitmap().unwrap();
+        draw_magnifier(&bitmap, &image, &crop);
+
+        let data = CGBitmapContextGetData(Some(&bitmap)) as *const u8;
+        let stride = objc2_core_graphics::CGBitmapContextGetBytesPerRow(Some(&bitmap));
+        // SAFETY: the bitmap holds SAMPLE_W × SAMPLE_H × 4 bytes.
+        let cell = |col: usize, row: usize| unsafe {
+            let px = std::slice::from_raw_parts(data.add(row * stride + col * 4), 4);
+            (px[0], px[1], px[2])
+        };
+        let (col, row) = (SAMPLE_W as usize / 2, SAMPLE_H as usize / 2);
+        // Core Graphics converts the *source*'s colour space into the
+        // bitmap's, so compare dominance rather than exact bytes.
+        let (r, g, b) = cell(col, row);
+        assert!(
+            r > 200 && g < 100 && b < 100,
+            "the pointer pixel must be the red one, got {:?}",
+            (r, g, b)
+        );
+        let (r, g, b) = cell(0, 0);
+        assert!(
+            b > 200 && r < 100,
+            "the rest of the window must stay blue, got {:?}",
+            (r, g, b)
+        );
+    }
+
+    #[test]
+    fn the_size_pill_says_only_the_pixel_size() {
+        assert_eq!(
+            size_label(Rect::new(10.0, 20.0, 556.0, 380.0), 2.0),
+            "1112 × 760"
+        );
+        assert_eq!(size_label(Rect::new(0.0, 0.0, 12.4, 7.6), 1.0), "12 × 8");
     }
 }
