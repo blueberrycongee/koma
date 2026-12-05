@@ -1,0 +1,92 @@
+name: Release
+
+# Push a tag such as v0.1.0. The workflow builds the arm64 Koma.app, wraps it
+# in a distribution DMG (with an /Applications symlink), writes a SHA256
+# checksum and attaches both to the GitHub Release.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_BACKTRACE: 1
+
+jobs:
+  release:
+    name: build DMG and publish
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout Koma
+        uses: actions/checkout@v4
+        with:
+          path: koma
+
+      - name: Checkout NSH (sibling path dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: longbridge/nsh
+          ref: 440b2d2c5d9596a663d67fd2a3112d3a5a06c002
+          path: nsh
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: koma
+
+      # Same cold-cache warm-up as CI: the first Vision call compiles the
+      # model for 13.5–24 s, while the end-to-end test's budget is 10 s.
+      - name: Warm the one-time Vision model cache
+        working-directory: koma
+        run: |
+          cargo test --locked \
+            ocr::tests::vision_reads_rendered_chinese_and_english_offline || true
+
+      - name: Test
+        working-directory: koma
+        run: cargo test --locked
+
+      - name: Build Koma.app, DMG and SHA256
+        working-directory: koma
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          KOMA_VERSION="$VERSION" KOMA_BUILD="${GITHUB_RUN_NUMBER}" \
+            ./scripts/bundle-app.sh
+          KOMA_SKIP_BUILD=1 KOMA_SKIP_BUNDLE=1 ./scripts/build-dmg.sh
+
+      - name: Show artefacts
+        working-directory: koma
+        run: |
+          ls -lh build/*.dmg build/*.sha256
+          cat build/*.sha256
+          {
+            echo "### Koma ${GITHUB_REF_NAME}"
+            echo
+            echo '```'
+            cat build/*.sha256
+            echo '```'
+            echo
+            echo "Signed ad-hoc for this preview; Developer ID signing and"
+            echo "notarisation are tracked for M3."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            koma/build/*.dmg
+            koma/build/*.sha256
+          generate_release_notes: true
+          draft: false
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
