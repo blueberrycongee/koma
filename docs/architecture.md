@@ -11,7 +11,7 @@
 > `../nsh/crates/...` 的 Cargo path 依赖构建。
 >
 > **M4 备注（合体后最新）**：常驻进程是 `koma` launcher（strip 后
-> 0.37 MiB，裸目录 footprint 10.81–10.92 MiB），按需进程是
+> 0.37 MiB，裸目录 footprint 10.91–10.97 MiB），按需进程是
 > `koma-helper`（5.44 MiB，含 NSH/SCK/Vision/ImageIO）。launcher 只编译
 > 纯 `std` 的 `config.rs`，绝不链接 NSH/SCK/Vision；30 ms 启动目标被实测
 > 否决（AppKit 地板 ~69–75 ms）。下面 M0/M1/M2 的“一个二进制”描述和数字
@@ -41,13 +41,13 @@
      （agent 里直接 objc2）。
    - NSH：helper 里的窗口生命周期（Panel/Popup/Overlay 属性）、工具栏、
      设置、OCR 结果面板、Pin 的右键菜单与 UI 组件。
-4. **M4 实测（release，`scripts/measure-memory.sh` 一次全绿）：** agent
-   空闲 **10.81–11.00 MiB**（硬门槛 12 MiB）；带完整标注的 capture helper
-   峰值 **27.00–27.66 MiB**，覆盖层中位 **171–185 ms**；单张 1980×982 px 的
-   Pin 常驻 **19.86–21.16 MiB**（65–70 ms 出现）；Vision 热调用
-   **270–333 ms**，OCR helper 峰值 116–130 MiB；滚动长截图 selftest 峰值
-   **4.81–4.83 MiB**；设置面板峰值 31.08–31.22 MiB；所有 helper 退出后
-   agent 回落到 **10.81–10.91 MiB**。双二进制体积：
+4. **M4 实测（release，`scripts/measure-memory.sh` 两次全绿）：** agent
+   空闲 **10.91–10.97 MiB**（硬门槛 12 MiB）；带完整标注的 capture helper
+   峰值 **27.3–30.7 MiB**，覆盖层中位 **181–200 ms**；单张 1980×982 px 的
+   Pin 常驻 **19.7–19.9 MiB**（75–95 ms 出现）；Vision 热调用
+   **318–359 ms**，OCR helper 峰值 108–111 MiB；滚动长截图 selftest 峰值
+   **4.81–4.86 MiB**；设置面板峰值 25.1–25.4 MiB；所有 helper 退出后
+   agent 回落到 **10.81–10.88 MiB**。双二进制体积：
    launcher **0.37 MiB**、helper **5.44 MiB**、`Koma.app` **6.4 MiB**、
    `.dmg` **4.0 MB**。
 5. **M0 实测（release，`scripts/measure-memory.sh`）：**
@@ -273,13 +273,15 @@ launchd / Finder
 ### 3.4 精准放大镜
 
 - 选区前/拖拽中显示在指针旁（跟随但不遮挡指针）：
-  - 11×11 像素采样区，放大 8×（可配置 4×/8×/16×）；
-  - 用 `CGBitmapContext`（约 88×88 px，<64 KiB）从冻结 `CGImage` 的
+  - 15×13 像素采样区（15×8 = 120、13×8 = 104 pt 的预览），固定 8×；
+  - 用 `CGBitmapContext`（15×13 px，约 780 B）从冻结 `CGImage` 的
     局部矩形绘制；`interpolationQuality = .none` 保持像素边界；
-  - 中心像素 RGB 从 1×1 绘制或直接读 provider（若可），显示
-    `x, y`（像素/全局 points）、`#RRGGBB`；
-  - 十字准星、边界框、尺寸标签（`W × H`）画在 overlay 的 annotation
-    layer，不进冻结图。
+  - 整张卡片是浅色浮层：`rgba(248,249,251,0.95)` 底、0.5 pt 发丝边、
+    `10pt` 圆角、原生投影；预览区盖上圆角裁剪，不再是网格；
+  - 中心像素 RGB 从同一块 15×13 buffer 里读，三行读数写
+    `x, y`（像素/全局 points）、`#RRGGBB`（前面一个 8 pt 色块）；
+  - 十字准星是**静态路径**（不随指针重绘），选区尺寸胶囊（`W × H`）
+    和悬停标签都是 overlay 的 `CATextLayer`，不进冻结图。
 - 生命周期：放大镜 bitmap context 在每次移动时复用（只重绘内容）；
   选区结束/取消时 `context = nil`、释放 CGImage 区域引用。绝不复制
   整屏到 CPU 内存。
@@ -328,8 +330,12 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape>, draft: Option<Shape> 
 非激活），内容用 Rust 组件：
 
 `[矩形] [椭圆] [箭头] [画笔] [文字] [马赛克] | [Pin] [长图] [OCR] [临时] |
-[撤销] [重做] [保存] [取消] [复制]` —— 15 个 SF Symbols，二级胶囊
-（3 档粗细 + 6 个预设色）在工具激活时展开。
+[撤销] [重做] [保存] [取消] [复制]` —— 15 个 AppKit SF Symbols（`rectangle`、
+`circle`、`arrow.up.right`、`pencil.tip`、`character`、`checkerboard.rectangle`、
+`pin`、`rectangle.expand.vertical`、`text.viewfinder`、`link`、`arrow.uturn.backward`、
+`arrow.uturn.forward`、`square.and.arrow.down`、`xmark`、`checkmark`），二级胶囊
+（3 档粗细 + 6 个预设色）在工具激活时展开；悬停出现系统原生 tooltip
+（「矩形 (R)」「滚动长截图 (L)」…）。
 
 - **复制**：合成 `CGImage` → `NSImage`/PNG →
   `NSPasteboard.general.clearContents()` + `writeObjects([NSImage])`
@@ -679,10 +685,10 @@ cdhash 每次构建都变，系统会把它当成新 app（重新询问）；正
   `CALayer`，尺寸/悬停标签是 `CATextLayer`。鼠标移动只改 layer 几何，
   不重新栅格化整屏。`setFrameSize:` 里补一次 `refresh()`：首次布局发生
   在 `viewDidMoveToWindow` 之后，否则 base layer 会在 0×0 时设置。
-- **放大镜**：`CGImageCreateWithImageInRect` 取 15×15 像素，画进一个
-  可复用的 `(15×8×scale)²` bitmap context（本机 240×240 px，约 230 KiB），
-  `interpolationQuality = .none` + layer `magnificationFilter = nearest`；
-  网格/中心格/十字线画在同一 context；RGB 由 1×1 context 读取。
+- **放大镜**：`CGImageCreateWithImageInRect` 取 15×13 像素，画进一个
+  可复用的 15×13 px bitmap context，`interpolationQuality = .none` +
+  layer `magnificationFilter = nearest`；十字线是静态 `CAShapeLayer`，
+  中心格与色块各一个 layer；RGB 直接从同一块 buffer 读。
   位置由 `geometry::magnifier_origin` 四边翻转让位。
 - **键盘**：NSH 的 root view 占据 first responder，且 overlay 是非激活
   panel，因此 `CaptureView.keyDown:` 不可靠。M1 在 helper 主线程安装
@@ -1031,26 +1037,50 @@ config。**
 | `launch_at_login` | `launch_agent` 写/删用户级 `LaunchAgent` |
 
 设置面板每次修改都立即写盘并 bump `reload` 标记；launcher 的 2 s tick 读取
-几个字节的标记，重新注册热键并更新菜单标题/状态栏 tooltip，不重启进程。
+几个字节的标记，重新注册热键并更新「截图」项的 key equivalent 与状态栏
+tooltip，不重启进程。
 
 面板本身是 macOS grouped inset form：`#F5F5F7` 页面 + 三张白色 10pt 圆角
 卡片（通用 / 保存 / 标注），每行「左标签 + 右控件」，行间 0.5pt 发丝线。
 没有重复标题、完成按钮或开发说明；快捷键是单行录制胶囊（Esc 取消、非默认
 时出现「恢复默认」），格式/质量/粗细用浅灰底白块分段控件。质量为条件行：
-只有 `image_format = jpeg` 才渲染，PNG 时不占位。窗口 448×468pt，JPEG
-时也一屏放得下（实测 467pt）。
+只有 `image_format = jpeg` 才渲染，PNG 时不占位。窗口内容 448×468pt
+（标题栏另算，整个窗口 500pt），高度按「含质量行」一次定死：切到 JPEG
+时窗口不跳，PNG 时底部留一行空位。
+
+设置页的高度是定值还有一个副作用：PNG 模式下底部约 54pt 是空的。它比
+「每次切格式都改窗口尺寸」便宜得多（NSH 没有跨平台 resize API），换成
+JPEG 就刚好填满。
 
 ### 10.3 滚动长截图 → 工具栏闭环
 
-- 选区确认后，工具栏出现紧凑的 **「长图 L」** 按钮；`L` 与点击走同一个
-  `MainAction::Scroll`。
+- 选区确认后，工具栏出现滚动长截图图标（tooltip「滚动长截图 (L)」）；`L`
+  与点击走同一个 `MainAction::Scroll`。
 - `scroll_now()` 读取选区的全局矩形 `(x, y, w, h)`，spawn 同目录
   `koma-helper --scroll --x … --y … --w … --h …`，随后立刻
   `CloseOverlays + Quit`。冻结帧、覆盖层、NSH 引擎在滚动 helper 抓第一帧
   之前就已释放。
 - 滚动 helper 只抓该区域（默认 180 ms），用灰度重叠带 + 磁盘 spool 拼接，
   从不保留整帧；`--scroll --selftest` 在无 TCC 情况下逐像素校验 260×812
-  的合成长页，峰值 **4.83 MiB**。
+  的合成长页，峰值 **4.81–4.86 MiB**。
+
+### 10.3.1 菜单栏：三项，键位交给 AppKit
+
+菜单只有 `截图` / `设置…` / `退出 koma`（外加两条分隔线）。标题里不写快捷键：
+Carbon 的当前组合先映射成 `NSMenuItem.keyEquivalent` + `keyEquivalentModifierMask`
+（`⌃⌥⇧⌘` 顺序与 `Hotkey::label` 一致，Shift 时换成移位后的字符），由 AppKit
+自己右对齐画成 `⌃⌘A`。`⌘,` 与 `⌘Q` 是原生 key equivalent，菜单项在 koma 不在
+前台时也能由 AppKit 匹配。组合被占用时 `install_hotkey` 回退，`apply_config`
+只改这两项（key equivalent + 状态栏 tooltip），不重建菜单。
+
+### 10.3.2 Overlay 的刷新键
+
+`refresh()` 是热路径：选区边框、8 个手柄、悬停描边、尺寸胶囊都靠「上次的
+值」跳过重绘（`border_key` / `hover_key` / `shade_key`）。`border_key` 存的是
+`(selection, dragging)` 而不是只有 `selection`——手柄在 `Drag::New` 期间故意
+隐藏，如果 key 只有矩形，松开鼠标时矩形没变，整块会被跳过，手柄就永远
+不出现（真机拖拽实测）。悬停胶囊只写尺寸（`W × H`）：`State::hover_label`
+和 `session::size_label` 已删，尺寸由 `capture_view` 的 `size_label` 统一画。
 
 ### 10.4 菜单栏原生模板图标
 
@@ -1067,14 +1097,14 @@ config。**
 
 | 阶段 | 中位 | P99 |
 |---|---:|---:|
-| 悬停 + 放大镜 | 0.126 ms | 0.736 ms |
-| 选区拖拽 | 0.143 ms | 2.543 ms |
-| 画笔 | 0.125 ms | 0.654 ms |
-| 马赛克 | 0.114 ms | 0.590 ms |
-| 贴图拖拽 | 0.087 ms | 2.049 ms |
-| 贴图缩放 | 0.127 ms | 0.193 ms |
+| 悬停 + 放大镜 | 0.286 ms | 1.098 ms |
+| 选区拖拽 | 0.625 ms | 1.708 ms |
+| 画笔 | 0.322 ms | 1.310 ms |
+| 马赛克 | 0.327 ms | 1.506 ms |
+| 贴图拖拽 | 0.090 ms | 1.584 ms |
+| 贴图缩放 | 0.125 ms | 1.368 ms |
 
-（两次合体门禁的中位区间为 0.11–0.46 ms；上表是最终一次。）
+（三次合体门禁的中位区间为 0.09–0.63 ms；上表是最终一次。）
 
 
 全部通过 `< 1.0 ms` 中位 / `< 8.3 ms` P99 门槛。
@@ -1082,13 +1112,13 @@ config。**
 ### 10.6 最终门禁（全部实跑）
 
 1. `cargo fmt --check` ✅
-2. `cargo test` ✅ **134**（115 library + 19 launcher/config，含 Vision 与
+2. `cargo test` ✅ **146**（122 library + 24 launcher/config，含 Vision 与
    滚动拼接；首次 Vision 先预热）
 3. `cargo build --release --bins` ✅
 4. `./scripts/perf-probe.sh` ✅ 六个阶段全 PASS
-5. `./scripts/measure-memory.sh` ✅ 常驻 10.81–11.00 MiB / capture
-   27.00–27.66 MiB / pin 19.86–21.16 MiB / OCR 116–130 MiB / scroll
-   4.81–4.83 MiB / settings 31.08–31.22 MiB，所有 helper 退出零残留
+5. `./scripts/measure-memory.sh` ✅ 常驻 10.91–10.97 MiB / capture
+   27.3–30.7 MiB / pin 19.7–19.9 MiB / OCR 108–111 MiB / scroll
+   4.81–4.86 MiB / settings 25.1–25.4 MiB，所有 helper 退出零残留
 6. `./scripts/bundle-app.sh` ✅ `codesign --verify --strict`（bundle +
    两个 Mach-O）与 `plutil -lint`
 7. `./scripts/build-dmg.sh` ✅ 挂载校验 App/图标/Applications 链接/版本/

@@ -30,8 +30,8 @@ Rust + `objc2` 编写，像素交给 `AppKit`、`CoreGraphics`、`ScreenCaptureK
   （实测截图后 −0.09 至 −0.11 MiB）。任务结束后不会残留 `CGImage`、`IOSurface`、
   WindowServer 窗口或交接 PNG。
 - **120 Hz 级跟手。** 截图辅助进程每 4 ms 泵一次 UI；`perf-probe.sh` 用
-  200 个按 120 Hz 节拍注入的事件压真实覆盖层：两次合体门禁的中位在
-  **0.11–0.46 ms**（P99 ≤ 2.6 ms）；贴图拖拽 **0.09 ms**、缩放
+  200 个按 120 Hz 节拍注入的事件压真实覆盖层：三次合体门禁的中位在
+  **0.09–0.63 ms**（P99 ≤ 2.9 ms）；贴图拖拽 **0.09 ms**、缩放
   **0.13 ms**——全部远在 8.3 ms 单帧预算内。
 - **长截图不付内存账单。** 工具栏 `L` 把选区交给点击穿透的滚动辅助进程：
   每 180 ms 只抓该区域，保留灰度重叠带和磁盘 spool（从不保留整帧），
@@ -70,7 +70,8 @@ Rust + `objc2` 编写，像素交给 `AppKit`、`CoreGraphics`、`ScreenCaptureK
 
 - **全局快捷键** —— 通过 Carbon 注册微信同款 `⌃⌘A`，不需要辅助功能权限。
   被占用时自动回退到 `⌥⌘A`、`⌃⇧A`、`⌘⇧A`，菜单里会显示当前生效的组合。
-  菜单中的「截取屏幕」也会启动同一个辅助进程。
+  菜单里的「截图」项也会启动同一个辅助进程；快捷键是 AppKit 的 key
+  equivalent，系统自己右对齐画出 `⌃⌘A`，标题里不写键名。
 - **ScreenCaptureKit，Retina 精确** —— 每块显示器抓取一张冻结帧，尺寸为
   `points × backingScaleFactor`。首帧在后台线程抓取，与覆盖层启动重叠；
   只有光标跨到另一块屏幕时才按需抓取。
@@ -78,14 +79,16 @@ Rust + `objc2` 编写，像素交给 `AppKit`、`CoreGraphics`、`ScreenCaptureK
   原生 `CALayer` 树绘制暗色蒙版、选择边框、八个控制点和实时尺寸，UI
   引擎里不缓存图片。
 - **智能窗口吸附** —— 用 `CGWindowListCopyWindowInfo` 过滤出真实窗口；
-  悬停时高亮并显示所属 App、标题和尺寸。单击选中整个窗口，`Option`
-  在重叠窗口间循环，拖到边缘 8 pt 内自动吸附。
+  悬停时把该窗口从蒙版里「抠」出来，旁边只挂一个浅色 `W × H` 胶囊
+  （App 名和标题在窗口列表里，重复反而等于没信息）。单击选中整个窗口，
+  `Option` 在重叠窗口间循环，拖到边缘 8 pt 内自动吸附。
 - **精确选区** —— 自由拖拽、八个缩放控制点、选区内部拖动、`Shift`
   正方形、`Option` 从中心绘制、`⌘A` 全屏、方向键移动 1 px
   （`Shift` 10 px）、双击/`Enter`/`⌘C` 复制、右键先清除再退出、
   `Esc` 先清除再退出。
-- **像素放大镜** —— 15×15 采样、8× 最近邻放大、中心十字线，实时显示
-  像素坐标、RGB 和 HEX。按 `C` 复制颜色并短暂提示「Copied #HEX」。
+- **像素放大镜** —— 15×13 像素采样、8× 最近邻放大，浮在浅色卡片里
+  （0.5 pt 发丝边 + 系统阴影，没有网格），中心十字线是静态路径；
+  实时显示像素坐标、RGB 和 HEX。按 `C` 复制颜色并短暂提示「Copied #HEX」。
   靠近屏幕边缘时自动翻转，选区确定后隐藏。
 - **动作** —— 复制（剪贴板同时放 PNG 和 TIFF）、保存（`NSSavePanel`）、
   临时（写入 `/tmp/koma/koma-YYYYMMDD-HHMMSS.png` 并复制绝对路径）、取消。
@@ -175,14 +178,14 @@ release 构建，`scripts/measure-memory.sh` 连续三次。内存为
 
 | 阶段 | 物理内存 | 时间 | 说明 |
 |---|---:|---:|---|
-| agent 空闲（只有菜单栏） | **10.81–11.00 MiB** | 冷启动 60 ms | RSS 50 MiB；硬门槛 ≤ 12 MiB |
-| 截图辅助进程，带全部标注的峰值 | **27.00–27.66 MiB** | **171–185 ms** 中位覆盖层可交互 | 冻结帧 + 合成位图；门槛 ≤ 96 MiB |
-| 截图结束后的 agent | 10.81–10.91 MiB | — | 变化 **−0.09 至 −0.11 MiB** |
-| 单张贴图，1980×982 px | **19.86–21.16 MiB** 稳态 | **65–70 ms** 出现 | 门槛 ≤ 24 MiB；关闭退出码 0 |
-| 贴图关闭后的 agent | 10.81–10.91 MiB | — | 无残留 |
-| OCR 辅助进程，Vision 热调用 | **116–130 MiB 峰值** | **270–333 ms** | Vision 自己的缓冲，位于短命进程 |
-| 滚动辅助进程，`--selftest` | **4.81–4.83 MiB 峰值** | **13.9–17.1 ms** 拼出 260×812 px | 8 帧、6 次追加、逐像素一致、spool 790 KiB |
-| 设置辅助进程 | **31.08–31.22 MiB 峰值** | 自行打开并关闭 | 配置往返 PASS；无残留 |
+| agent 空闲（只有菜单栏） | **10.91–10.97 MiB** | 冷启动 60 ms | RSS 50 MiB；硬门槛 ≤ 12 MiB |
+| 截图辅助进程，带全部标注的峰值 | **27.3–30.7 MiB** | **181–200 ms** 中位覆盖层可交互 | 冻结帧 + 合成位图；门槛 ≤ 96 MiB |
+| 截图结束后的 agent | 10.81–10.88 MiB | — | 变化 **−0.09 MiB** |
+| 单张贴图，1980×982 px | **19.7–19.9 MiB** 稳态 | **75–95 ms** 出现 | 门槛 ≤ 24 MiB；关闭退出码 0 |
+| 贴图关闭后的 agent | 10.81 MiB | — | 无残留 |
+| OCR 辅助进程，Vision 热调用 | **108–111 MiB 峰值** | **318–359 ms** | Vision 自己的缓冲，位于短命进程 |
+| 滚动辅助进程，`--selftest` | **4.81–4.86 MiB 峰值** | **12.6–13.9 ms** 拼出 260×812 px | 8 帧、6 次追加、逐像素一致、spool 790 KiB |
+| 设置辅助进程 | **25.1–25.4 MiB 峰值** | 自行打开并关闭 | 配置往返 PASS；无残留 |
 | 常驻 launcher 二进制（strip 后） | **0.37 MiB** | — | 未 strip 0.53 MiB |
 | 按需 helper 二进制（strip 后） | **5.44 MiB** | — | NSH + SCK + Vision + ImageIO |
 | `Koma.app` / `.dmg` | **6.4 MiB / 4.0 MB** | — | 图标、模板图、完整 plist，dSYM 在 App 旁 |
@@ -202,7 +205,7 @@ release 构建，`scripts/measure-memory.sh` 连续三次。内存为
 | 进程模型 | 空闲内存 | 二进制 | 结论 |
 |---|---:|---:|---|
 | 裸 AppKit `NSStatusItem`（无引擎） | 10.69 MiB | 50 KiB | AppKit 地板 |
-| **Koma agent（本项目）** | **10.81–11.00 MiB** | 0.37 MiB | 只比地板高 0.1–0.3 MiB；所有 UI 在辅助进程 |
+| **Koma agent（本项目）** | **10.91–10.97 MiB** | 0.37 MiB | 只比地板高 0.1–0.3 MiB；所有 UI 在辅助进程 |
 | NSH Rust 引擎，无宿主窗口 | 12.6 MiB | — | 仅引擎本身 |
 | NSH Rust + NSH tray | 14.9 MiB | — | 越过 15 MiB 预算 |
 | NSH `run_app` + tray | 19.9 MiB | — | 隐藏宿主窗口 + 应用菜单 |
@@ -302,7 +305,7 @@ git clone https://github.com/longbridge/nsh.git
 cd koma
 
 cargo build --release --bins              # koma（launcher）+ koma-helper
-cargo test                                # 134 个测试，含 Vision 与滚动拼接
+cargo test                                # 146 个测试，含 Vision 与滚动拼接
 ./scripts/perf-probe.sh                   # 120 Hz 热路径，每阶段 200 帧
 ./scripts/measure-memory.sh               # 延迟 + 内存 + 截图/贴图/OCR/滚动/设置门槛
 ./scripts/bundle-app.sh                   # build/Koma.app（双二进制、图标、ad-hoc）
@@ -377,7 +380,7 @@ M0–M4 已全部完成并合入 `main`：微信风格完整标注、样式栏�
 拆分（0.37 MiB launcher + 5.44 MiB helper）、配置热重载与设置面板、开机
 自启、低内存滚动长截图、菜单栏模板图标、图标集、App 打包、DMG 分发和 CI。
 
-门禁共 134 个测试（115 个库测试 + 19 个 launcher/config 测试），外加
+门禁共 146 个测试（122 个库测试 + 24 个 launcher/config 测试），外加
 `perf-probe.sh`、`measure-memory.sh`、`bundle-app.sh` 和 `build-dmg.sh`。
 下一步：首次启动/TCC 引导、Developer ID 签名与公证、正式发布通道。
 

@@ -71,12 +71,12 @@ release build, `scripts/measure-memory.sh` + `scripts/perf-probe.sh`:
 | `Koma.app` | ≈ 11 MiB | **6.4 MiB** (icon + templates included) |
 | `.dmg` (UDZO, arm64) | — | **4.0 MB** |
 | launcher startup | 68.7 ms | **60.1 ms** |
-| launcher footprint (bare dir) | 11.19 MiB | **10.81–11.00 MiB** |
-| capture helper peak, annotated | 43.20 / 50.61 MiB | **27.00–27.66 MiB** |
-| pin steady | 19.9–20.0 MiB | **19.86–21.16 MiB** (ready in 65–70 ms) |
-| OCR helper peak | 107–130 MiB | **116–130 MiB** (Vision 270–333 ms warm) |
-| scroll helper peak (selftest) | — | **4.81–4.83 MiB** |
-| settings helper peak | — | **31.08–31.22 MiB** |
+| launcher footprint (bare dir) | 11.19 MiB | **10.91–10.97 MiB** |
+| capture helper peak, annotated | 43.20 / 50.61 MiB | **27.3–30.7 MiB** |
+| pin steady | 19.9–20.0 MiB | **19.7–19.9 MiB** (ready in 75–95 ms) |
+| OCR helper peak | 107–130 MiB | **108–111 MiB** (Vision 318–359 ms warm) |
+| scroll helper peak (selftest) | — | **4.8 MiB** |
+| settings helper peak | — | **25.1–25.4 MiB** |
 
 The 30 ms startup target is below the measured AppKit `NSStatusItem` floor
 (72.7 ms for a bare ObjC app on this machine); the launcher is already faster
@@ -98,8 +98,8 @@ with it when it exits.
   hand-off PNG survives a task.
 - **A 120 Hz-feeling hot path.** The capture helper pumps its UI every 4 ms;
   `scripts/perf-probe.sh` drives 200 paced events per phase through the real
-  overlay. Across the two integration runs, medians are **0.11–0.46 ms**
-  (P99 ≤ 2.6 ms); a live pin's drag is **0.09 ms** and zoom **0.13 ms** — all
+  overlay. Across the three integration runs, medians are **0.09–0.63 ms**
+  (P99 ≤ 2.9 ms); a live pin's drag is **0.09 ms** and zoom **0.13 ms** — all
   far inside the 8.3 ms frame budget.
 - **Long screenshots without the memory bill.** `L` in the toolbar hands the
   region to a click-through scrolling helper. It captures only that region
@@ -143,8 +143,9 @@ with it when it exits.
 
 - **Global hot key** — WeChat's `⌃⌘A` via Carbon, with no Accessibility
   permission. If it is taken, Koma falls back to `⌥⌘A`, `⌃⇧A`, `⌘⇧A` and
-  shows the active one in the menu. The menu's **Capture Screen** starts the
-  same helper.
+  shows the active one in the menu. The menu's **截图** item starts the same
+  helper, with the active shortcut as AppKit's key equivalent — the system
+  draws `⌃⌘A` right-aligned and no title spells a key.
 - **ScreenCaptureKit, Retina-exact** — one frozen frame per display at
   `points × backingScaleFactor`. The first frame is captured on a background
   thread while the overlay starts; displays are captured lazily when crossed.
@@ -152,14 +153,17 @@ with it when it exits.
   full-screen apps. A native `CALayer` tree draws the mask, selection border,
   eight handles and live size label; no image is cached in the UI engine.
 - **Smart window snapping** — `CGWindowListCopyWindowInfo` filtered to real
-  windows; hover highlights the window with owner/title/size. Click selects it,
+  windows; hover lifts the window out of the scrim and a pale `W × H` pill
+  names its size in pixels (owner and title would only repeat the window
+  list). Click selects it,
   `Option` cycles overlapping windows, and dragging near an edge snaps within
   8 pt.
 - **Precise selection** — free drag, eight resize handles, interior drag,
   `Shift` for a square, `Option` from the centre, `⌘A` for the whole display,
   arrow keys to nudge 1 px (`Shift` 10 px), double-click/`Enter`/`⌘C` to copy,
   right-click to clear then quit, `Esc` to clear then quit.
-- **Pixel magnifier** — a 15×15 sample at 8× nearest-neighbour, with a centre
+- **Pixel magnifier** — a 15×13 sample at 8× nearest-neighbour in a pale
+  floating card (0.5 pt rim, native shadow, no grid), with a static centre
   crosshair, live pixel coordinates, RGB and HEX. `C` copies the colour with a
   short “Copied #HEX” confirmation. It flips at screen edges and hides once
   the selection is made.
@@ -266,14 +270,14 @@ display, release build, three consecutive runs of
 
 | Stage | Footprint | Time | Note |
 |---|---:|---:|---|
-| Agent idle (menu bar only) | **10.81–11.00 MiB** | 60 ms cold start | RSS 50 MiB; hard gate ≤ 12 MiB |
-| Capture helper, annotated peak | **27.00–27.66 MiB** | **171–185 ms** median to a live overlay | frozen frame + composed bitmap; gate ≤ 96 MiB |
-| Agent after capture | 10.81–10.91 MiB | — | kept **−0.09 to −0.11 MiB** |
-| One pin, 1980×982 px | **19.86–21.16 MiB** steady | **65–70 ms** to ready | gate ≤ 24 MiB; closing exits 0 |
-| Agent after pin | 10.81–10.91 MiB | — | no residue |
-| OCR helper, Vision warm | **116–130 MiB peak** | **270–333 ms** | Vision's own buffers, in a short-lived process |
-| Scroll helper, `--selftest` | **4.81–4.83 MiB peak** | **13.9–17.1 ms** to stitch 260×812 px | 8 frames, 6 appends, pixel-exact, spool 790 KiB |
-| Settings helper | **31.08–31.22 MiB peak** | opens and closes itself | config round trip PASS; no residue |
+| Agent idle (menu bar only) | **10.91–10.97 MiB** | 60 ms cold start | RSS 50 MiB; hard gate ≤ 12 MiB |
+| Capture helper, annotated peak | **27.3–30.7 MiB** | **181–200 ms** median to a live overlay | frozen frame + composed bitmap; gate ≤ 96 MiB |
+| Agent after capture | 10.81–10.88 MiB | — | kept **−0.09 MiB** |
+| One pin, 1980×982 px | **19.7–19.9 MiB** steady | **75–95 ms** to ready | gate ≤ 24 MiB; closing exits 0 |
+| Agent after pin | 10.81 MiB | — | no residue |
+| OCR helper, Vision warm | **108–111 MiB peak** | **318–359 ms** | Vision's own buffers, in a short-lived process |
+| Scroll helper, `--selftest` | **4.81–4.86 MiB peak** | **12.6–13.9 ms** to stitch 260×812 px | 8 frames, 6 appends, pixel-exact, spool 790 KiB |
+| Settings helper | **25.1–25.4 MiB peak** | opens and closes itself | config round trip PASS; no residue |
 | Resident launcher binary | **0.37 MiB stripped** | — | 0.53 MiB unstripped |
 | On-demand helper binary | **5.44 MiB stripped** | — | NSH + SCK + Vision + ImageIO |
 | `Koma.app` / `.dmg` | **6.4 MiB / 4.0 MB** | — | icon, template images, full plist, dSYM beside the bundle |
@@ -295,7 +299,7 @@ is 96 MiB rather than a fixed number. Re-run the script on your machine:
 | Process model | Idle footprint | Binary | Verdict |
 |---|---:|---:|---|
 | Bare AppKit `NSStatusItem` (no engine) | 10.69 MiB | 50 KiB | the AppKit floor |
-| **Koma agent (this repo)** | **10.81–11.00 MiB** | 0.37 MiB | +0.1–0.3 MiB over the floor; all UI in helpers |
+| **Koma agent (this repo)** | **10.91–10.97 MiB** | 0.37 MiB | +0.1–0.3 MiB over the floor; all UI in helpers |
 | NSH Rust engine, no host window | 12.6 MiB | — | engine alone |
 | NSH Rust + NSH tray | 14.9 MiB | — | over the 15 MiB budget |
 | NSH `run_app` + tray | 19.9 MiB | — | hidden host window + app menu |
@@ -486,7 +490,7 @@ reload, the native settings panel and launch-at-login, low-memory scrolling
 long screenshots, the menu-bar template icon, the icon set, app bundling,
 DMG packaging and CI.
 
-The gate suite runs 134 tests (115 library + 19 launcher/config), plus
+The gate suite runs 146 tests (122 library + 24 launcher/config), plus
 `perf-probe.sh`, `measure-memory.sh`, `bundle-app.sh` and `build-dmg.sh`.
 Next: first-run/TCC onboarding, Developer ID signing with notarisation, and a
 notarised release channel.

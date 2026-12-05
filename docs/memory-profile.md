@@ -59,16 +59,16 @@ RSS 没有下降，甚至个别轮次更高。这不是拆分“变胖了”，�
 | 常驻 launcher 二进制（strip） | **0.37 MiB** | < 0.6 MiB ✅ |
 | `koma-helper`（strip） | **5.44 MiB** | — |
 | `Koma.app` / `.dmg` | **6.4 MiB / 4.0 MB** | — |
-| 常驻 agent footprint（裸目录） | **10.81–11.00 MiB** | ≤ 12 MiB ✅ |
-| capture helper 带标注峰值 | **27.00–27.66 MiB** | ≤ 96 MiB ✅ |
-| 覆盖层可交互（中位） | **171–185 ms** | ≤ 200 ms ✅ |
-| pin 稳态 / 出现 | **19.86–21.16 MiB / 65–70 ms** | ≤ 24 MiB ✅ |
-| Vision 热调用 / OCR 峰值 | **270–333 ms / 116–130 MiB** | ≤ 3000 ms / ≤ 256 MiB ✅ |
-| 滚动长截图 selftest 峰值 | **4.81–4.83 MiB**（260×812 px 逐像素一致） | ≤ 256 MiB ✅ |
-| 设置面板峰值 | **31.08–31.22 MiB**（配置往返 PASS） | ≤ 192 MiB ✅ |
-| 所有 helper 退出后的 agent | **10.81–10.91 MiB**（−0.09 至 −0.11 MiB） | 增量 ≤ 0.5 MiB ✅ |
-| 120 Hz 热路径 | 悬停 0.126 ms / 选区 0.143 ms / 画笔 0.125 ms / 马赛克 0.114 ms；pin 拖拽 0.087 ms / 缩放 0.127 ms | 中位 < 1 ms、P99 < 8.3 ms ✅ |
-| 测试 | **134**（115 library + 19 launcher/config） | 全绿 ✅ |
+| 常驻 agent footprint（裸目录） | **10.91–10.97 MiB** | ≤ 12 MiB ✅ |
+| capture helper 带标注峰值 | **27.3–30.7 MiB** | ≤ 96 MiB ✅ |
+| 覆盖层可交互（中位） | **181–200 ms** | ≤ 200 ms ✅ |
+| pin 稳态 / 出现 | **19.7–19.9 MiB / 75–95 ms** | ≤ 24 MiB ✅ |
+| Vision 热调用 / OCR 峰值 | **318–359 ms / 108–111 MiB** | ≤ 3000 ms / ≤ 256 MiB ✅ |
+| 滚动长截图 selftest 峰值 | **4.81–4.86 MiB**（260×812 px 逐像素一致） | ≤ 256 MiB ✅ |
+| 设置面板峰值 | **25.1–25.4 MiB**（配置往返 PASS） | ≤ 192 MiB ✅ |
+| 所有 helper 退出后的 agent | **10.81–10.88 MiB**（−0.09 MiB） | 增量 ≤ 0.5 MiB ✅ |
+| 120 Hz 热路径 | 悬停 0.286 ms / 选区 0.625 ms / 画笔 0.322 ms / 马赛克 0.327 ms；pin 拖拽 0.090 ms / 缩放 0.125 ms | 中位 < 1 ms、P99 < 8.3 ms ✅ |
+| 测试 | **146**（122 library + 24 launcher/config） | 全绿 ✅ |
 
 启动仍是 AppKit `NSStatusItem` 的物理地板（60 ms 左右），`< 30 ms` 目标
 保持“实测否决”。`Koma.app` 比 M3 大 0.7 MiB，来自 599 KiB 的
@@ -514,7 +514,7 @@ AUTHREQ_SUBJECT: subject=com.blueberrycongee.koma
 # 1. 构建两个 bins
 cargo build --release --bins
 
-# 2. 单元/集成测试（134 个，含 Vision 与滚动拼接）
+# 2. 单元/集成测试（146 个，含 Vision 与滚动拼接）
 cargo test
 
 # 3. 打包（strip + 双签名 + 校验）
