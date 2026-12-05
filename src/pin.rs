@@ -54,7 +54,9 @@ use crate::{ocr_app, output, screens};
 /// How long the zoom badge stays visible.
 const BADGE_SECONDS: f64 = 0.9;
 const BADGE_SIZE: (f64, f64) = (62.0, 22.0);
-const BORDER_ALPHA: f64 = 0.28;
+/// The hairline rim on the pin's rounded corner: a pale line that separates
+/// the bitmap from whatever is behind it without boxing it in.
+const BORDER_ALPHA: f64 = 0.14;
 /// 50 % is translucent enough to see through, still readable.
 const TRANSLUCENT_ALPHA: f64 = 0.55;
 
@@ -342,19 +344,35 @@ impl PinView {
         let mtm = MainThreadMarker::new().expect("the pin view is made on the main thread");
         let root = CALayer::new();
         root.setContentsScale(scale);
-        root.setCornerRadius(4.0);
-        root.setBorderWidth(1.0);
-        let border = CGColor::new_generic_rgb(1.0, 1.0, 1.0, BORDER_ALPHA);
+        // A restrained 6 pt corner and a half-point rim, like a floating
+        // macOS card: the native panel shadow does the lifting.
+        root.setCornerRadius(6.0);
+        root.setBorderWidth(0.5);
+        let border = CGColor::new_generic_rgb(0.0, 0.0, 0.0, BORDER_ALPHA);
         root.setBorderColor(Some(&border));
         root.setMasksToBounds(true);
         root.setContentsGravity(unsafe { kCAGravityResize });
+        // The zoom readout is the same frosted capsule as the capture
+        // overlay's size pill, so the two surfaces read as one product.
         let badge_bg = CALayer::new();
-        badge_bg.setBackgroundColor(Some(&CGColor::new_generic_rgb(0.09, 0.10, 0.12, 0.9)));
-        badge_bg.setCornerRadius(11.0);
+        badge_bg.setBackgroundColor(Some(&CGColor::new_generic_rgb(
+            248.0 / 255.0,
+            249.0 / 255.0,
+            251.0 / 255.0,
+            0.92,
+        )));
+        badge_bg.setBorderColor(Some(&CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.09)));
+        badge_bg.setBorderWidth(0.5);
+        badge_bg.setCornerRadius(BADGE_SIZE.1 / 2.0);
         badge_bg.setHidden(true);
         let badge = CATextLayer::new();
         badge.setFontSize(11.0);
-        badge.setForegroundColor(Some(&CGColor::new_generic_rgb(1.0, 1.0, 1.0, 1.0)));
+        badge.setForegroundColor(Some(&CGColor::new_generic_rgb(
+            38.0 / 255.0,
+            40.0 / 255.0,
+            46.0 / 255.0,
+            1.0,
+        )));
         badge.setAlignmentMode(unsafe { kCAAlignmentCenter });
         badge.setContentsScale(scale);
         badge.setHidden(true);
