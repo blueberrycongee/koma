@@ -4,10 +4,10 @@
 //!
 //! - the resident **agent** (no arguments): an `NSStatusItem`, a Carbon
 //!   hot key and process management, with no NSH engine and no window;
-//! - short-lived **helpers** (`--m0-panel` today, `--capture`, `--pins`,
-//!   `--settings` later): NSH + AppKit windows for capture, pins and
-//!   settings. They exit when their last window closes, so the resident
-//!   process keeps its 10–15 MB baseline and no buffer survives a task.
+//! - short-lived **helpers** (`--capture`, `--pins`, `--ocr`, `--settings`):
+//!   NSH + AppKit windows for capture, pins, OCR results and settings.
+//!   They exit when their last window closes, so the resident process keeps
+//!   its 10–15 MB baseline and no buffer survives a task.
 //!
 //! The architecture and the memory budget are in `docs/architecture.md`.
 
@@ -21,8 +21,13 @@ mod app;
 mod capture_app;
 #[cfg(target_os = "macos")]
 mod capture_view;
+/// The preferences layer: pure `std`, no window, safe to use from the
+/// resident agent and from every helper.
+pub mod config;
 #[cfg(target_os = "macos")]
 mod geometry;
+#[cfg(target_os = "macos")]
+mod launch_agent;
 #[cfg(target_os = "macos")]
 mod ocr;
 #[cfg(target_os = "macos")]
@@ -43,6 +48,8 @@ mod sc;
 mod screens;
 #[cfg(target_os = "macos")]
 mod session;
+#[cfg(target_os = "macos")]
+mod settings_app;
 #[cfg(target_os = "macos")]
 mod text_input;
 #[cfg(target_os = "macos")]
@@ -68,6 +75,8 @@ pub fn run() -> std::process::ExitCode {
         ocr_app::run_ocr(path)
     } else if args.iter().any(|arg| arg == "--pin") {
         pin::run_pin(&args)
+    } else if args.iter().any(|arg| arg == "--settings") {
+        settings_app::run_settings()
     } else if args.iter().any(|arg| arg == "--m0-panel") {
         app::run_panel()
     } else {
