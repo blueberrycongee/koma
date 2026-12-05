@@ -8,9 +8,25 @@ description = "An ultra-low-memory macOS screenshot tool: NSH for chrome, AppKit
 repository = "https://github.com/blueberrycongee/koma"
 publish = false
 
+# Two binaries, one app bundle:
+#
+# - `koma` is the resident menu-bar launcher. It links AppKit, Foundation,
+#   Carbon and nothing else, spawns `koma-helper` on demand and exits only
+#   when the user quits. Its dependency graph is deliberately tiny.
+# - `koma-helper` carries NSH, ScreenCaptureKit, Vision, ImageIO and the
+#   annotation/pin/OCR code. Every helper process is short-lived.
+#
+# Keeping the roles in separate Mach-O files is what makes the launcher
+# small: an unused crate is not linked (and its Objective-C classes and
+# frameworks are not loaded by dyld), while a single binary that also
+# contained the helper would map all of them into the resident process.
 [[bin]]
 name = "koma"
 path = "src/main.rs"
+
+[[bin]]
+name = "koma-helper"
+path = "src/bin/koma-helper.rs"
 
 [dependencies]
 log = "0.4"
@@ -24,20 +40,211 @@ nsh-base = { path = "../nsh/crates/nsh-base", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos = { path = "../nsh/crates/nsh-platform-macos", default-features = false }
-# The same objc2 generation as NSH (re-exported below) for koma's own
-# native views and, from M1, ScreenCaptureKit/Vision.
+# The same objc2 generation as NSH for koma's own native views. Default
+# features are off: objc2's defaults bind every header and autolink every
+# framework (CloudKit, CoreData, Metal...), which dyld loads at launch even
+# when the app never calls them.
 objc2 = "0.6.5"
-objc2-foundation = "0.3.2"
-objc2-app-kit = "0.3.2"
-objc2-core-foundation = { version = "0.3.2", features = ["CFArray", "CFDictionary", "CFNumber", "CFString"] }
-objc2-core-graphics = { version = "0.3.2", features = ["CGImage", "CGContext", "CGBitmapContext", "CGColorSpace", "CGWindow", "CGGeometry", "CGPath"] }
-objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CAShapeLayer", "CATextLayer", "CATransaction"] }
-objc2-screen-capture-kit = "0.3.2"
+libc = "0.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "block2",
+  "NSArray",
+  "NSAttributedString",
+  "NSBundle",
+  "NSCache",
+  "NSCalendar",
+  "NSData",
+  "NSDictionary",
+  "NSDate",
+  "NSDateFormatter",
+  "NSDistributedNotificationCenter",
+  "NSEnumerator",
+  "NSError",
+  "NSFormatter",
+  "NSGeometry",
+  "NSKeyValueObserving",
+  "NSLocale",
+  "NSNotification",
+  "NSObject",
+  "NSOperation",
+  "NSProcessInfo",
+  "NSPropertyList",
+  "NSRange",
+  "NSRunLoop",
+  "NSSet",
+  "NSStream",
+  "NSString",
+  "NSThread",
+  "NSTimeZone",
+  "NSTimer",
+  "NSURL",
+  "NSURLError",
+  "NSURLCache",
+  "NSURLRequest",
+  "NSURLResponse",
+  "NSURLSession",
+  "NSUserActivity",
+  "NSUserDefaults",
+  "NSValue",
+] }
+# The launcher's AppKit surface: NSApplication, NSStatusBar/Item, NSMenu/Item,
+# NSButton, NSAccessibility. The helper reuses the same feature union through
+# NSH; nothing here links a framework the helper does not already use.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "block2",
+  "objc2-core-foundation",
+  "objc2-core-graphics",
+  "objc2-quartz-core",
+  "NSAccessibility",
+  "NSAccessibilityConstants",
+  "NSAccessibilityCustomAction",
+  "NSAccessibilityElement",
+  "NSAccessibilityProtocols",
+  "NSAlert",
+  "NSAnimationContext",
+  "NSAppearance",
+  "NSApplication",
+  "NSAttributedString",
+  "NSBezierPath",
+  "NSBitmapImageRep",
+  "NSButton",
+  "NSButtonCell",
+  "NSCell",
+  "NSColor",
+  "NSColorSpace",
+  "NSControl",
+  "NSCursor",
+  "NSDragging",
+  "NSFilePromiseReceiver",
+  "NSEvent",
+  "NSFont",
+  "NSFontDescriptor",
+  "NSGraphics",
+  "NSGraphicsContext",
+  "NSImage",
+  "NSImageRep",
+  "NSLayoutConstraint",
+  "NSMenu",
+  "NSMenuItem",
+  "NSParagraphStyle",
+  "NSPasteboard",
+  "NSPasteboardItem",
+  "NSProgressIndicator",
+  "NSResponder",
+  "NSRunningApplication",
+  "NSSavePanel",
+  "NSScreen",
+  "NSScrollView",
+  "NSSecureTextField",
+  "NSStatusBar",
+  "NSStatusBarButton",
+  "NSStatusItem",
+  "NSText",
+  "NSLayoutManager",
+  "NSTextContainer",
+  "NSTextField",
+  "NSActionCell",
+  "NSUserInterfaceValidation",
+  "NSTextFieldCell",
+  "NSTextInputClient",
+  "NSTextInputContext",
+  "NSTextStorage",
+  "NSTextView",
+  "NSToolbar",
+  "NSTrackingArea",
+  "NSUserInterfaceItemIdentification",
+  "NSView",
+  "NSVisualEffectView",
+  "NSWindow",
+  "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CFArray",
+  "CFAttributedString",
+  "CFCGTypes",
+  "CFData",
+  "CFDictionary",
+  "CFNumber",
+  "CFString",
+  "CFURL",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CGAffineTransform",
+  "CGBitmapContext",
+  "CGColor",
+  "CGColorSpace",
+  "CGContext",
+  "CGDirectDisplay",
+  "CGDisplayConfiguration",
+  "CGEvent",
+  "CGError",
+  "CGEventTypes",
+  "CGGeometry",
+  "CGGradient",
+  "CGImage",
+  "CGLayer",
+  "CGPath",
+  "CGWindow",
+  "CGWindowLevel",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "objc2-core-foundation",
+  "objc2-core-graphics",
+  "CABase",
+  "CAAnimation",
+  "CADisplayLink",
+  "CAFrameRateRange",
+  "CAGradientLayer",
+  "CALayer",
+  "CAMediaTiming",
+  "CAMediaTimingFunction",
+  "CAShapeLayer",
+  "CATextLayer",
+  "CATransaction",
+  "CATransform3D",
+] }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "block2",
+  "bitflags",
+  "objc2-core-foundation",
+  "objc2-core-graphics",
+  "SCError",
+  "SCScreenshotManager",
+  "SCShareableContent",
+  "SCStream",
+] }
 # M2: text rendering for annotations (the same CoreText path previews and
 # exports, so what you see is exactly what is copied), PNG decoding for the
 # pin helper, and offline OCR through Apple's Vision framework.
-objc2-core-text = { version = "0.3.2", features = ["CTFont", "CTLine", "CTStringAttributes", "CTParagraphStyle"] }
-objc2-image-io = { version = "0.3.2", features = ["CGImageSource", "CGImageDestination"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "objc2-core-graphics",
+  "CTFont",
+  "CTFontDescriptor",
+  "CTFontManager",
+  "CTFontTraits",
+  "CTFrame",
+  "CTFramesetter",
+  "CTLine",
+  "CTParagraphStyle",
+  "CTRun",
+  "CTRunDelegate",
+  "CTStringAttributes",
+  "CTTypesetter",
+] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "objc2-core-graphics",
+  "CGImageDestination",
+  "CGImageProperties",
+  "CGImageSource",
+] }
 objc2-vision = { version = "0.3.2", default-features = false, features = [
     "std",
     "VNDefines",
@@ -53,11 +260,18 @@ block2 = "0.6.2"
 dispatch2 = "0.3.1"
 
 [profile.release]
+# The smallest, fastest-starting launcher and helper: one LLVM module (fat
+# LTO), one codegen unit, no unwind tables, no debug symbols kept in the
+# shipped Mach-O. `strip` is done by scripts/bundle-app.sh with Xcode's
+# `strip -x` because the rust-objcopy in this toolchain cannot load
+# libLLVM.dylib (Cargo's `strip = "symbols"` would fail the build).
 lto = "fat"
 codegen-units = 1
 opt-level = "z"
-# No `strip = true`: the installed cargo's rust-objcopy cannot load
-# libLLVM.dylib here. Packaging runs dsymutil + strip on the app bundle.
+panic = "abort"
+debug = false
+strip = "none"
+incremental = false
 
 [profile.dev]
 # NSH's own recommendation for AppKit hosts: debug builds link far faster

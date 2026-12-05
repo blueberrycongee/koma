@@ -1,8 +1,29 @@
+//! The resident half of Koma: a menu-bar item, a global shortcut and a
+//! process manager, and nothing else.
+//!
+//! `koma` deliberately links no NSH, no ScreenCaptureKit, no Vision and no
+//! image codecs. Those live in the sibling `koma-helper` Mach-O, which this
+//! binary starts on demand. The split is what keeps the process that idles
+//! all day (and its frameworks) small; it also means the Screen Recording
+//! grant belongs to the one app bundle both executables live in.
+//!
+//! Helper-style arguments are forwarded to `koma-helper`, so the
+//! `Koma.app/Contents/MacOS/koma --capture` command line (and the scripts
+//! built around it) keeps working.
+
+#[cfg(target_os = "macos")]
+#[path = "agent.rs"]
+mod agent;
+
 fn main() -> std::process::ExitCode {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("warn,koma=info,nsh_platform_macos=warn"),
-    )
-    .format_timestamp_millis()
-    .init();
-    koma::run()
+    #[cfg(target_os = "macos")]
+    {
+        agent::init_logging();
+        agent::run()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        eprintln!("koma is a macOS app (NSH's AppKit backend)");
+        std::process::ExitCode::FAILURE
+    }
 }

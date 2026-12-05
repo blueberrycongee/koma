@@ -1,8 +1,8 @@
 #!/bin/bash
 # Measures koma's gates, in five parts:
 #
-#   1. latency: cold `koma --capture --headless` (no sampling, which would
-#      distort it) from process start to `overlay interactive`;
+#   1. latency: cold `koma-helper --capture --headless` (no sampling, which
+#      would distort it) from process start to `overlay interactive`;
 #   2. memory: the resident agent idle, one capture helper's peak footprint
 #      (with the M2 annotations drawn and composited), and the agent again
 #      after the helper exits;
@@ -14,6 +14,11 @@
 #      agent's return to baseline.
 #
 #   scripts/measure-memory.sh [path/to/koma]
+#
+# The launcher and the helper are two Mach-O files in the same directory
+# (`koma` and `koma-helper`), so passing the launcher path is enough; set
+# KOMA_HELPER to override. The launcher is measured idle, the helper for
+# capture/pin/OCR peaks.
 #
 # Environment:
 #   KOMA_LATENCY_MAX_MS  (default 200)   overlay-ready deadline
@@ -30,6 +35,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${1:-${KOMA_BIN:-$ROOT/target/release/koma}}"
+HELPER="${KOMA_HELPER:-$(dirname "$BIN")/koma-helper}"
 LOG_DIR="${TMPDIR:-/tmp}/koma-memory"
 mkdir -p "$LOG_DIR"
 LAT_LOG="$LOG_DIR/latency.log"
@@ -44,7 +50,11 @@ OCR_MAX_MS="${KOMA_OCR_MAX_MS:-3000}"
 OCR_MAX_MIB="${KOMA_OCR_MAX_MIB:-256}"
 
 if [ ! -x "$BIN" ]; then
-    echo "missing $BIN (cargo build --release first)" >&2
+    echo "missing $BIN (cargo build --release --bins first)" >&2
+    exit 2
+fi
+if [ ! -x "$HELPER" ]; then
+    echo "missing $HELPER (cargo build --release --bins first; or set KOMA_HELPER)" >&2
     exit 2
 fi
 
@@ -81,12 +91,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# A leftover koma would hold the hot key and confuse the numbers.
-pkill -x koma 2>/dev/null
+# A leftover koma would hold the hot key and confuse the numbers. Match the
+# exact launcher path so another checkout's agent is not touched.
+pkill -f "$BIN" 2>/dev/null
 sleep 0.5
 
 echo "== koma memory & latency =="
-echo "binary: $BIN ($(stat -f '%z' "$BIN" | awk '{printf "%.1f", $1/1048576}') MiB)"
+echo "launcher: $BIN ($(stat -f '%z' "$BIN" | awk '{printf "%.2f", $1/1048576}') MiB)"
+echo "helper:   $HELPER ($(stat -f '%z' "$HELPER" | awk '{printf "%.2f", $1/1048576}') MiB)"
 echo
 
 # --- 1. Latency (no footprint sampling while it runs) ---------------------
@@ -96,7 +108,7 @@ echo
 LATS=""
 PRES=""
 for i in 1 2 3; do
-    RUST_LOG=info "$BIN" --capture --headless >"$LAT_LOG" 2>&1
+    RUST_LOG=info "$HELPER" --capture --headless >"$LAT_LOG" 2>&1
     LAT_STATUS=$?
     if [ "$LAT_STATUS" -ne 0 ]; then
         echo "FAIL: latency helper $i exited $LAT_STATUS; log:" >&2
@@ -134,7 +146,7 @@ fi
 echo "agent idle:       footprint $(mib "$AGENT_IDLE") MiB   RSS $((AGENT_RSS / 1024)) MiB"
 
 # --- 3. Capture helper peak, with every annotation drawn ------------------
-RUST_LOG=info "$BIN" --capture --headless --annotate >"$HELPER_LOG" 2>&1 &
+RUST_LOG=info "$HELPER" --capture --headless --annotate >"$HELPER_LOG" 2>&1 &
 HELPER_PID=$!
 HELPER_PEAK=$(peak_footprint "$HELPER_PID")
 wait "$HELPER_PID"
@@ -164,7 +176,7 @@ if [ -n "$SEED_PNG" ] && [ -f "$SEED_PNG" ]; then
     cp "$SEED_PNG" "$LOG_DIR/pin-seed.png"
 else
     # Fall back to the temp-path helper so the pin gate still runs.
-    RUST_LOG=info "$BIN" --capture --headless >"$LOG_DIR/temp.log" 2>&1
+    RUST_LOG=info "$HELPER" --capture --headless >"$LOG_DIR/temp.log" 2>&1
     SEED_PNG=""
     echo "WARN: no annotated seed image; falling back to the clipboard-only helper" >&2
 fi
@@ -174,7 +186,7 @@ if [ -f "$LOG_DIR/pin-seed.png" ]; then
     # The pin and the OCR helper both delete their hand-off file: keep a
     # pristine copy for each run.
     cp "$LOG_DIR/pin-seed.png" "$LOG_DIR/ocr-seed-orig.png"
-    RUST_LOG=info "$BIN" --pin "$LOG_DIR/pin-seed.png" \
+    RUST_LOG=info "$HELPER" --pin "$LOG_DIR/pin-seed.png" \
         --x 300 --y 200 --w 480 --h 240 --autoclose 2200 >"$PIN_LOG" 2>&1 &
     PIN_PID=$!
     # Startup peak (decode + normalize + the first CA commit), then the
@@ -206,14 +218,19 @@ OCR_PEAK=0
 OCR_MS=0
 OCR_FAILED=0
 if [ -f "$LOG_DIR/ocr-seed-orig.png" ]; then
-    # The very first Vision call after a build pays a one-time model compile
-    # (~20 s on this machine) that the ML compiler caches for the app's
+    # The first Vision call after a build pays a one-time model compile
+    # (~20-30 s on this machine) that the ML compiler caches for the app's
     # signature; a released, stably signed build pays it once, on the first
-    # screenshot. Warm it up so the gate measures what users see afterwards.
+    # screenshot. The helper's wire timeout is 30 s, so a slower compile can
+    # end the first process before the cache is flushed. Warm twice: the
+    # second call finishes the compile, the measured call is then warm.
+    COLD_START=?
+    for warm in 1 2; do
+        cp "$LOG_DIR/ocr-seed-orig.png" "$OCR_SEED"
+        COLD_START=$( { time -p "$HELPER" --ocr "$OCR_SEED" --selftest >/dev/null 2>&1; } 2>&1 | awk '/^real/ {printf "%.1f", $2 * 1000}')
+    done
     cp "$LOG_DIR/ocr-seed-orig.png" "$OCR_SEED"
-    COLD_START=$( { time -p "$BIN" --ocr "$OCR_SEED" --selftest >/dev/null 2>&1; } 2>&1 | awk '/^real/ {printf "%.1f", $2 * 1000}')
-    cp "$LOG_DIR/ocr-seed-orig.png" "$OCR_SEED"
-    RUST_LOG=info "$BIN" --ocr "$OCR_SEED" --selftest >"$OCR_LOG" 2>&1 &
+    RUST_LOG=info "$HELPER" --ocr "$OCR_SEED" --selftest >"$OCR_LOG" 2>&1 &
     OCR_PID=$!
     OCR_PEAK=$(peak_footprint "$OCR_PID")
     wait "$OCR_PID"

@@ -10,29 +10,58 @@ resident process, and no `CGImage`/`IOSurface`/texture surviving a task.
 
 ## Architecture at a glance
 
-One binary, two process roles:
+Two binaries, two process roles:
 
-- **agent** (`koma`, resident): a native `NSStatusItem`, the Carbon global
-  hot key and process management. It never creates a window and never starts
-  NSH.
-- **helpers** — short-lived processes, one per task:
-  - `koma --capture`: the overlay, toolbar, style bar and annotation canvas
-    (NSH for windows/buttons, native `NSView`/`CALayer`/CoreGraphics for
+- **launcher** (`koma`, resident): a native `NSStatusItem`, the Carbon global
+  hot key and process management. It links AppKit/Foundation/Carbon only; it
+  never creates a window, never starts NSH, and never links ScreenCaptureKit,
+  Vision or an image codec.
+- **helper** (`koma-helper`, short-lived): every NSH window, ScreenCaptureKit
+  frame, annotation, pin and Vision request. It is a sibling Mach-O in
+  `Koma.app/Contents/MacOS/`, spawned on demand:
+  - `koma-helper --capture`: the overlay, toolbar, style bar and annotation
+    canvas (NSH for windows/buttons, native `NSView`/`CALayer`/CoreGraphics for
     pixels);
-  - `koma --pin <png> --x … --y … --w … --h …`: one floating screenshot
+  - `koma-helper --pin <png> --x … --y … --w … --h …`: one floating screenshot
     (plain AppKit: one panel, one bitmap, no NSH engine);
-  - `koma --ocr <png>`: Vision OCR and the result panel;
+  - `koma-helper --ocr <png>`: Vision OCR and the result panel;
   - `--settings` (M3), `--m0-panel` (the M0 diagnostic).
   Every helper deletes its hand-off temp file, and exits when its window
-  closes.
+  closes. The launcher forwards `koma --capture/--pin/--ocr` to the helper, so
+  the old command line keeps working.
 
-This split exists because AppKit leaves about 5 MB of WindowServer/Core
-Animation state in a process after its first window, even when the window is
-closed. Keeping every window in a helper means the agent always returns to its
-idle baseline.
+This split exists for two reasons. AppKit leaves about 5 MB of
+WindowServer/Core Animation state in a process after its first window, even
+when the window is closed; keeping every window in a helper means the
+launcher always returns to its idle baseline. And a single Mach-O that also
+contains the helper links ScreenCaptureKit, Vision, AVFoundation and ImageIO
+into the resident process, so dyld loads their whole dependency graph even
+when no screenshot is being taken. The measured effect of both splits is in
+[`docs/memory-profile.md`](docs/memory-profile.md).
 
 See [`docs/architecture.md`](docs/architecture.md) for the full design,
-coordinate handling, memory budget, lifecycle rules and milestones.
+coordinate handling, memory budget, lifecycle rules and milestones, and
+[`docs/memory-profile.md`](docs/memory-profile.md) for the M3 split's
+`footprint`/`vmmap` measurements, binary-size experiments and the AppKit floor.
+
+## M3: two binaries, measured
+
+| | before (one binary) | now (launcher + helper) |
+|---|---:|---:|
+| launcher binary | 10.95 MiB | **0.34 MiB** |
+| helper binary | — | 5.33 MiB |
+| `Koma.app` | ≈ 11 MiB | **5.7 MiB** |
+| launcher startup | 68.7 ms | **60.1 ms** |
+| launcher footprint (bare dir) | 11.19 MiB | **10.94–11.02 MiB** |
+| launcher footprint (bundle) | 12.34–12.41 MiB | **11.74–11.88 MiB** |
+| capture helper peak | 43.20 / 50.61 MiB | 43.16 / 50.64 MiB |
+| pin steady | 19.9–20.0 MiB | 19.91 MiB |
+| OCR helper peak | 107–130 MiB | 111.55 MiB |
+
+The 30 ms startup target is below the measured AppKit `NSStatusItem` floor
+(72.7 ms for a bare ObjC app on this machine); the launcher is already faster
+than that floor and within 0.13–0.21 MiB of its footprint. Details and the TCC
+subject proof are in [`docs/memory-profile.md`](docs/memory-profile.md).
 
 ## Features
 
