@@ -11,62 +11,50 @@
 //! their last window closes.
 
 use std::{
+    cell::RefCell,
     ffi::c_void,
     path::PathBuf,
     ptr,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
+// The launcher links `objc2` directly (not through NSH) and imports only
+// the AppKit/Foundation features it names in Cargo.toml, so its dependency
+// graph stays the tiny one the memory budget is built on.
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
     runtime::Sel, sel,
 };
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem, NSStatusBar,
-    NSVariableStatusItemLength,
+    NSStatusBarButton, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer};
 
-/// One candidate global shortcut. WeChat's screenshot shortcut is ⌃⌘A;
-/// when the system or WeChat already holds it, koma falls back in order.
-struct Hotkey {
-    key_code: u32,
-    modifiers: u32,
-    label: &'static str,
+use crate::config;
+
+/// The shortcut koma last registered, for `UnregisterEventHotKey` on a
+/// config reload. The pointers only ever live on the main thread; the
+/// mutex is what makes the static safe to name at all.
+static HOTKEYS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The reload stamp the agent has already acted on.
+static LAST_RELOAD_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The Capture Screen item, whose title carries the active shortcut.
+    static CAPTURE_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+    /// The status item's button, whose tooltip carries it too.
+    static STATUS_BUTTON: RefCell<Option<Retained<NSStatusBarButton>>> = const { RefCell::new(None) };
 }
-
-const VK_ANSI_A: u32 = 0x00;
-const CARBON_CMD: u32 = 1 << 8;
-const CARBON_SHIFT: u32 = 1 << 9;
-const CARBON_OPTION: u32 = 1 << 11;
-const CARBON_CONTROL: u32 = 1 << 12;
-
-const CANDIDATES: [Hotkey; 4] = [
-    Hotkey {
-        key_code: VK_ANSI_A,
-        modifiers: CARBON_CONTROL | CARBON_CMD,
-        label: "⌃⌘A",
-    },
-    Hotkey {
-        key_code: VK_ANSI_A,
-        modifiers: CARBON_OPTION | CARBON_CMD,
-        label: "⌥⌘A",
-    },
-    Hotkey {
-        key_code: VK_ANSI_A,
-        modifiers: CARBON_CONTROL | CARBON_SHIFT,
-        label: "⌃⇧A",
-    },
-    Hotkey {
-        key_code: VK_ANSI_A,
-        modifiers: CARBON_CMD | CARBON_SHIFT,
-        label: "⌘⇧A",
-    },
-];
 
 /// The one capture helper the agent may have running. Repeated presses of
 /// the shortcut must not stack overlays.
 static CAPTURE: Mutex<Option<std::process::Child>> = Mutex::new(None);
+/// The one settings helper the agent may have running.
+static SETTINGS: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -88,22 +76,21 @@ define_class!(
             spawn_helper("--m0-panel");
         }
 
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&NSMenuItem>) {
+            spawn_settings();
+        }
+
         #[unsafe(method(printFootprint:))]
         fn print_footprint(&self, _sender: Option<&NSMenuItem>) {
             log_footprint("agent");
         }
 
-        #[unsafe(method(reapCapture:))]
-        fn reap_capture(&self, _timer: Option<&NSTimer>) {
-            let mut slot = CAPTURE
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(child) = slot.as_mut()
-                && let Ok(Some(status)) = child.try_wait()
-            {
-                log::info!("agent: capture helper exited ({status})");
-                *slot = None;
-            }
+        #[unsafe(method(tick:))]
+        fn tick(&self, _timer: Option<&NSTimer>) {
+            reap(&CAPTURE, "capture");
+            reap(&SETTINGS, "settings");
+            reload_if_changed();
         }
 
         #[unsafe(method(quitKoma:))]
@@ -168,7 +155,14 @@ pub fn run() -> std::process::ExitCode {
     if args.iter().any(|arg| {
         matches!(
             arg.as_str(),
-            "--capture" | "--pin" | "--ocr" | "--m0-panel" | "--tcc-probe"
+            "--capture"
+                | "--pin"
+                | "--ocr"
+                | "--scroll"
+                | "--settings"
+                | "--m0-panel"
+                | "--tcc-probe"
+                | "--perf-probe"
         )
     }) {
         return forward_to_helper(&args);
@@ -182,16 +176,22 @@ pub fn run() -> std::process::ExitCode {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let target = MenuTarget::new(mtm);
 
-    let hotkey = install_hotkey();
-    let hotkey_label = hotkey.unwrap_or("无可用快捷键");
+    let settings = config::Config::load();
+    LAST_RELOAD_EPOCH.store(config::reload_epoch(), Ordering::Relaxed);
+    let hotkey = install_hotkey(settings.hotkey);
+    let hotkey_label = hotkey
+        .map(|hotkey| hotkey.label())
+        .unwrap_or_else(|| "无可用快捷键".to_owned());
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("koma"));
-    menu.addItem(&action_item(
+    let capture = action_item(
         mtm,
         &format!("截取屏幕 / Capture Screen   {hotkey_label}"),
         sel!(captureScreen:),
         &target,
         "",
-    ));
+    );
+    menu.addItem(&capture);
+    CAPTURE_ITEM.with(|item| *item.borrow_mut() = Some(capture));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&action_item(
         mtm,
@@ -199,6 +199,13 @@ pub fn run() -> std::process::ExitCode {
         sel!(openPanel:),
         &target,
         "",
+    ));
+    menu.addItem(&action_item(
+        mtm,
+        "设置…",
+        sel!(openSettings:),
+        &target,
+        ",",
     ));
     menu.addItem(&action_item(
         mtm,
@@ -217,17 +224,19 @@ pub fn run() -> std::process::ExitCode {
             "koma — 极低内存截图（{hotkey_label}）"
         ))));
         button.setAccessibilityLabel(Some(&NSString::from_str("koma")));
+        STATUS_BUTTON.with(|slot| *slot.borrow_mut() = Some(button));
     }
     status.setMenu(Some(&menu));
-    // Reap a finished capture helper even when the user never presses the
-    // shortcut again (a zombie would otherwise stay a kernel entry).
+    // Reap finished helpers and pick up a settings write even when the
+    // user never presses the shortcut again (a zombie would otherwise stay
+    // a kernel entry, and a new shortcut would wait for a restart).
     // SAFETY: Foundation's timer constructor on the main thread; `target`
     // outlives the menu and the app's run loop.
     let _ = unsafe {
         NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
             2.0,
             &target,
-            sel!(reapCapture:),
+            sel!(tick:),
             None,
             true,
         )
@@ -367,6 +376,47 @@ fn spawn_capture() {
     }
 }
 
+/// Spawns `--settings` unless an earlier settings panel is still open.
+fn spawn_settings() {
+    let mut slot = SETTINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(child) = slot.as_mut() {
+        match child.try_wait() {
+            Ok(None) => {
+                log::info!(
+                    "agent: the settings panel is already open (pid {}); not stacking another",
+                    child.id()
+                );
+                return;
+            }
+            Ok(Some(status)) => {
+                log::info!("agent: previous settings helper exited ({status})");
+                *slot = None;
+            }
+            Err(e) => {
+                log::warn!("agent: cannot check the settings helper: {e}");
+                *slot = None;
+            }
+        }
+    }
+    if let Some(child) = spawn_helper("--settings") {
+        *slot = Some(child);
+    }
+}
+
+/// Reaps a finished helper from `slot`, keeping the kernel's process table
+/// clean when the user never opens another one.
+fn reap(slot: &Mutex<Option<std::process::Child>>, role: &str) {
+    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(child) = slot.as_mut()
+        && let Ok(Some(status)) = child.try_wait()
+    {
+        log::info!("agent: {role} helper exited ({status})");
+        *slot = None;
+    }
+}
+
 /// Logs the agent's physical footprint, the number the memory budget is
 /// judged by. `TASK_VM_INFO` is the same field Activity Monitor calls
 /// "Memory" and `footprint(1)` calls `phys_footprint`; it leaves out the
@@ -456,6 +506,7 @@ unsafe extern "C" {
         options: u32,
         out: *mut EventHotKeyRef,
     ) -> OsStatus;
+    fn UnregisterEventHotKey(reference: EventHotKeyRef) -> OsStatus;
 }
 
 /// The action the hot key runs; a plain `fn` because the Carbon callback is
@@ -474,36 +525,76 @@ unsafe extern "C" fn hotkey_pressed(
     EVENT_NOT_HANDLED
 }
 
-/// Installs the event handler and registers the first shortcut the system
-/// grants. Returns the active label, or `None` when every candidate is
-/// taken (the menu still starts a capture).
-fn install_hotkey() -> Option<&'static str> {
+/// The Carbon event handler is installed once; reloads only swap the
+/// registered shortcut under it.
+static HANDLER_STATUS: OnceLock<OsStatus> = OnceLock::new();
+
+/// Unregisters every shortcut this process registered, before a config
+/// reload registers the new one.
+fn clear_hotkeys() {
+    let mut references = HOTKEYS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for reference in references.drain(..) {
+        if reference == 0 {
+            continue;
+        }
+        // SAFETY: a reference RegisterEventHotKey returned above and that
+        // has not been unregistered yet.
+        unsafe { UnregisterEventHotKey(reference as EventHotKeyRef) };
+    }
+}
+
+/// Installs the event handler once and registers `configured`, falling back
+/// through the presets when the system or another app already holds it.
+/// Returns the shortcut that is actually active, or `None` when every
+/// candidate is taken (the menu still starts a capture).
+fn install_hotkey(configured: config::Hotkey) -> Option<config::Hotkey> {
     let _ = ON_HOTKEY.set(spawn_capture);
     let signature = u32::from_be_bytes(*b"KOMA");
     let specs = [EventTypeSpec {
         event_class: EVENT_CLASS_KEYBOARD,
         event_kind: EVENT_HOT_KEY_PRESSED,
     }];
-    let mut handler: EventHandlerRef = ptr::null_mut();
-    // SAFETY: Carbon's application event target and documented calls; the
-    // handler is a C function with the documented signature, and the out
-    // pointers are valid stack slots.
+    let first_install = HANDLER_STATUS.get().is_none();
+    let status = *HANDLER_STATUS.get_or_init(|| {
+        let mut handler: EventHandlerRef = ptr::null_mut();
+        // SAFETY: Carbon's application event target and documented calls;
+        // the handler is a C function with the documented signature, and
+        // the out pointer is a valid stack slot. Carbon copies the event
+        // type list.
+        unsafe {
+            InstallEventHandler(
+                GetApplicationEventTarget(),
+                Some(hotkey_pressed),
+                specs.len(),
+                specs.as_ptr(),
+                ptr::null_mut(),
+                &mut handler,
+            )
+        }
+    });
+    if first_install {
+        log::info!("agent: InstallEventHandler status {status}");
+    }
+    if status != 0 {
+        log::error!("agent: InstallEventHandler failed: {status}");
+        return None;
+    }
+
+    let mut candidates = Vec::with_capacity(config::Hotkey::PRESETS.len() + 1);
+    candidates.push(configured);
+    for preset in config::Hotkey::PRESETS {
+        if !candidates.contains(&preset) {
+            candidates.push(preset);
+        }
+    }
+
+    // SAFETY: Carbon's documented registration call; the out pointer is a
+    // valid stack slot. Every reference is kept in HOTKEYS for unload.
     unsafe {
         let target = GetApplicationEventTarget();
-        let status = InstallEventHandler(
-            target,
-            Some(hotkey_pressed),
-            specs.len(),
-            specs.as_ptr(),
-            ptr::null_mut(),
-            &mut handler,
-        );
-        log::info!("agent: InstallEventHandler status {status}");
-        if status != 0 {
-            log::error!("agent: InstallEventHandler failed: {status}");
-            return None;
-        }
-        for (index, candidate) in CANDIDATES.iter().enumerate() {
+        for (index, candidate) in candidates.iter().enumerate() {
             let mut reference: EventHotKeyRef = ptr::null_mut();
             let status = RegisterEventHotKey(
                 candidate.key_code,
@@ -516,20 +607,57 @@ fn install_hotkey() -> Option<&'static str> {
                 0,
                 &mut reference,
             );
-            log::info!(
-                "agent: RegisterEventHotKey {} status {status}",
-                candidate.label
-            );
+            let label = candidate.label();
+            log::info!("agent: RegisterEventHotKey {label} status {status}");
             if status == 0 {
-                log::info!("agent: registered global shortcut {}", candidate.label);
-                return Some(candidate.label);
+                HOTKEYS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(reference as usize);
+                log::info!("agent: registered global shortcut {label}");
+                return Some(*candidate);
             }
-            log::info!(
-                "agent: {} is taken (status {status}); trying the next fallback",
-                candidate.label
-            );
+            log::info!("agent: {label} is taken (status {status}); trying the next fallback");
         }
     }
     log::error!("agent: no global shortcut could be registered");
     None
+}
+
+/// Applies a config the settings helper has written: re-registers the hot
+/// key and updates the menu / tooltip that show it.
+fn apply_config() {
+    let config = config::Config::load();
+    clear_hotkeys();
+    let active = install_hotkey(config.hotkey);
+    let label = active
+        .map(|hotkey| hotkey.label())
+        .unwrap_or_else(|| "无可用快捷键".to_owned());
+    let title = format!("截取屏幕 / Capture Screen   {label}");
+    CAPTURE_ITEM.with(|slot| {
+        let slot = slot.borrow();
+        if let Some(item) = slot.as_ref() {
+            item.setTitle(&NSString::from_str(&title));
+        }
+    });
+    let tooltip = format!("koma — 极低内存截图（{label}）");
+    STATUS_BUTTON.with(|slot| {
+        let slot = slot.borrow();
+        if let Some(button) = slot.as_ref() {
+            button.setToolTip(Some(&NSString::from_str(&tooltip)));
+        }
+    });
+    log::info!("agent: reloaded config; shortcut {label}");
+}
+
+/// Picks up a settings write: the reload stamp next to the config moves
+/// when the panel saves, and the 2 s tick reads its few bytes.
+fn reload_if_changed() {
+    let epoch = config::reload_epoch();
+    if epoch == 0 || epoch == LAST_RELOAD_EPOCH.load(Ordering::Relaxed) {
+        return;
+    }
+    LAST_RELOAD_EPOCH.store(epoch, Ordering::Relaxed);
+    log::info!("agent: config reload requested");
+    apply_config();
 }

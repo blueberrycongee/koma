@@ -10,6 +10,14 @@
 //! Helper-style arguments are forwarded to `koma-helper`, so the
 //! `Koma.app/Contents/MacOS/koma --capture` command line (and the scripts
 //! built around it) keeps working.
+//!
+//! The launcher compiles `config.rs` directly (it is pure `std`): the menu
+//! bar shows the configured shortcut, the 2 s tick hot-reloads a settings
+//! write, and nothing in that path pulls NSH or ScreenCaptureKit in.
+
+#[cfg(target_os = "macos")]
+#[path = "config.rs"]
+mod config;
 
 #[cfg(target_os = "macos")]
 #[path = "agent.rs"]

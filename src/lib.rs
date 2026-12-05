@@ -7,10 +7,10 @@
 //! the heavy Apple frameworks at all.
 //!
 //! The resident launcher starts one helper per task (capture, M0 panel,
-//! pin, OCR); each exits when its last window closes, so no buffer
-//! survives a task and the launcher keeps its low baseline. The helper
-//! roles are selected by the usual `--capture`, `--pin`, `--ocr` and
-//! `--m0-panel` arguments.
+//! pin, OCR, scrolling screenshot, settings); each exits when its last
+//! window closes, so no buffer survives a task and the launcher keeps its
+//! low baseline. The helper roles are selected by the usual `--capture`,
+//! `--pin`, `--ocr`, `--scroll`, `--settings` and `--m0-panel` arguments.
 //!
 //! The architecture and the memory budget are in `docs/architecture.md`;
 //! the measured split and its limits are in `docs/memory-profile.md`.
@@ -25,8 +25,13 @@ mod ca;
 mod capture_app;
 #[cfg(target_os = "macos")]
 mod capture_view;
+/// The preferences layer: pure `std`, no window, safe to use from the
+/// resident agent and from every helper.
+pub mod config;
 #[cfg(target_os = "macos")]
 mod geometry;
+#[cfg(target_os = "macos")]
+mod launch_agent;
 #[cfg(target_os = "macos")]
 mod ocr;
 #[cfg(target_os = "macos")]
@@ -47,6 +52,8 @@ mod sc;
 mod screens;
 #[cfg(target_os = "macos")]
 mod session;
+#[cfg(target_os = "macos")]
+mod settings_app;
 #[cfg(target_os = "macos")]
 mod text_input;
 #[cfg(target_os = "macos")]
@@ -72,6 +79,8 @@ pub fn run() -> std::process::ExitCode {
         ocr_app::run_ocr(path)
     } else if args.iter().any(|arg| arg == "--pin") {
         pin::run_pin(&args)
+    } else if args.iter().any(|arg| arg == "--settings") {
+        settings_app::run_settings()
     } else if args.iter().any(|arg| arg == "--m0-panel") {
         app::run_panel()
     } else {
