@@ -58,6 +58,9 @@ mod scroll;
 mod session;
 #[cfg(target_os = "macos")]
 mod settings_app;
+/// The toolbar's SF Symbols, drawn by AppKit (`src/sf_icon.rs`).
+#[cfg(target_os = "macos")]
+mod sf_icon;
 #[cfg(target_os = "macos")]
 mod text_input;
 #[cfg(target_os = "macos")]

@@ -327,8 +327,9 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape>, draft: Option<Shape> 
 工具栏是 NSH `WindowKind::Popup`（无边框、透明、`aboveDock`、全 Space、
 非激活），内容用 Rust 组件：
 
-`[矩形] [椭圆] [箭头] [画笔] [马赛克] [文字] | [颜色] [粗细] |
-[撤销] [重做] | [OCR] [Pin] [保存] [复制] [取消]`
+`[矩形] [椭圆] [箭头] [画笔] [文字] [马赛克] | [Pin] [长图] [OCR] [临时] |
+[撤销] [重做] [保存] [取消] [复制]` —— 15 个 SF Symbols，二级胶囊
+（3 档粗细 + 6 个预设色）在工具激活时展开。
 
 - **复制**：合成 `CGImage` → `NSImage`/PNG →
   `NSPasteboard.general.clearContents()` + `writeObjects([NSImage])`
@@ -690,8 +691,14 @@ cdhash 每次构建都变，系统会把它当成新 app（重新询问）；正
   ⌘A/⌘C/⌘S/⌘⇧C/方向键/C）。toolbar 的 `on_press` 在 NSH engine 线程，
   通过 `session::dispatch(MainAction)` 回主线程；主线程的 AppKit 输出
   动作绝不直接在 engine 线程调用。
-- **工具栏**：NSH `Popup` + `Backdrop::Hud` + 深色半透明内容，
-  `focusable: false`（不抢 overlay 的键盘、不出现焦点环）。
+- **工具栏**：NSH `Popup`，窗口级 `Backdrop::None`，内容自己是 40pt 高、
+  10pt 圆角的浅色磨砂胶囊（`rgba(248,249,251,0.95)` + 0.5pt 发丝边），
+  `macos_backdrop(Popover, BehindWindow, Active)` 让截图在下面虚化；
+  `focusable: false`（不抢 overlay 的键盘、不出现焦点环）。15 个按钮统一
+  30×30pt，图标是 AppKit 的 SF Symbols（`src/sf_icon.rs` 的
+  `koma-sf-icon` 原生组件）：`NSImageSymbolConfiguration` 14.5pt + Medium
+  scale，画进同一块 30×30 canvas，`contentTintColor` 跟随激活/禁用/危险色，
+  `setToolTip:` 给出中文名与快捷键。
   `session` 计算 `toolbar_origin`（下方→上方→选区内部底端），engine 侧
   `ui::pump` 每 8 ms 处理 `OpenToolbar/MoveToolbar/CloseToolbar/
   OpenOverlay/CloseOverlays/Quit`。`WindowRef` 永远只在 engine 线程持有。
@@ -816,10 +823,17 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape> }  // undo/redo
   helper 的 key monitor 只拦 `Esc`（取消）与 `⌘Enter`（确认），其余按键全部
   交给 text view；点击别处也会先确认。`setHorizontallyResizable` + 通知
   观察者让它随输入变宽。
-- 工具栏改成 M2 版本：六个工具、↶ ↷（可用态由 NSH signal 驱动，主线程写、
-  engine 线程读）、OCR / 贴图 / 复制 / 保存 / 临时 / 取消。二级样式条
-  （3 档粗细 + 6 个预设色）是第二个 NSH Popup，紧贴工具栏右对齐，工具
-  关闭时一起收起。
+- 工具栏是浅色磨砂胶囊（516×40pt）：六个标注工具、Pin / 长图 / OCR /
+  临时、撤销 / 重做 / 保存 / 取消 / 复制，图标全部是 SF Symbols（无图片
+  资产，Retina 矢量）。撤销/重做的可用态由 NSH signal 驱动（主线程写、
+  engine 线程读），图标 `contentTintColor` 随之变淡。二级样式条
+  （252×36pt，3 档粗细圆点 + 6 个预设色圆点）是第二个 Popup，紧贴工具栏
+  右对齐，工具关闭时一起收起。
+- 图标是 `native("koma-sf-icon")` 子视图：必须同时 `pointer_events: none`
+  （NSH 的 picking 用几何，不看 `hitTest:`）和 `hitTest: → nil`（AppKit
+  的 dispatch），否则按钮收不到点击；工具按钮的 action 用 `Tool as u8`
+  而不是行内下标（工具栏顺序与 `Tool::ALL` 不同）。native 视图在 tooltip
+  上仍按指针工作，图标逐像素测量后统一落在按钮中线上。
 - `Esc` 分层退出：取消文字 → 取消工具 → 清空选区 → 退出 helper。
 - overlay 是**非激活 panel**，但 helper 在创建 overlay 时调用
   `activateIgnoringOtherApps(true)`，并在每次 `mouseDown` 重新激活一次：
@@ -1018,6 +1032,13 @@ config。**
 
 设置面板每次修改都立即写盘并 bump `reload` 标记；launcher 的 2 s tick 读取
 几个字节的标记，重新注册热键并更新菜单标题/状态栏 tooltip，不重启进程。
+
+面板本身是 macOS grouped inset form：`#F5F5F7` 页面 + 三张白色 10pt 圆角
+卡片（通用 / 保存 / 标注），每行「左标签 + 右控件」，行间 0.5pt 发丝线。
+没有重复标题、完成按钮或开发说明；快捷键是单行录制胶囊（Esc 取消、非默认
+时出现「恢复默认」），格式/质量/粗细用浅灰底白块分段控件。质量为条件行：
+只有 `image_format = jpeg` 才渲染，PNG 时不占位。窗口 448×468pt，JPEG
+时也一屏放得下（实测 467pt）。
 
 ### 10.3 滚动长截图 → 工具栏闭环
 

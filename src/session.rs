@@ -35,13 +35,41 @@ use crate::{
     windows::{self, WindowInfo},
 };
 
-/// The toolbar's content size in points (one row of compact actions).
-pub const TOOLBAR_SIZE: (f64, f64) = (742.0, 48.0);
+/// The toolbar's content size in points: 15 icon buttons of 30 × 30, two
+/// 1 pt dividers with 4 pt margins, 2 pt gaps, 8 pt side padding.
+pub const TOOLBAR_SIZE: (f64, f64) = (516.0, 40.0);
 /// The annotation style bar (three weights, six colours), tucked under the
 /// toolbar while a drawing tool is active.
-pub const STYLES_SIZE: (f64, f64) = (300.0, 40.0);
+pub const STYLES_SIZE: (f64, f64) = (252.0, 36.0);
 /// The gap between the toolbar and the style bar.
 const STYLES_GAP: f64 = 6.0;
+
+// The light frosted chrome shared by the toolbar and the style bar. The
+// capsule is nearly opaque so the symbol inks stay legible over any
+// screenshot, and the `NSVisualEffectView` under it (`macos_backdrop`) adds
+// the material's depth without ever washing the icon colour out.
+/// `rgba(248, 249, 251, 0.95)`.
+const PANEL_BG: u32 = 0xF8F9FBF2;
+/// `rgba(0, 0, 0, 0.094)`: the 0.5 pt hairline around the capsule.
+const HAIRLINE: u32 = 0x00000018;
+/// The resting symbol ink: `#2C2E33`.
+const INK: u32 = 0x2C2E33FF;
+/// An action that cannot run right now (undo/redo with empty history).
+const INK_MUTED: u32 = 0x2C2E3345;
+/// The system blue an active tool and swatch take: `#007AFF`.
+const ACCENT: u32 = 0x007AFFFF;
+/// The wash behind an active tool: `rgba(0, 122, 255, 0.10)`.
+const ACCENT_WASH: u32 = 0x007AFF1A;
+/// How much a button dims under the pointer (a 5% black veil — a wash over
+/// the button's own fill, so the active tool's blue stays blue instead of
+/// being replaced by a grey hover).
+const HOVER_DIM: f32 = 0.95;
+/// How much it dims while pressed.
+const PRESS_DIM: f32 = 0.88;
+/// Cancel's restrained red: `#E5484D`.
+const DANGER: u32 = 0xE5484DFF;
+/// The copy button's green: `#07C160`.
+const SUCCESS: u32 = 0x07C160FF;
 
 thread_local! {
     /// The one session of this helper, on the main thread. NSH's engine
@@ -328,6 +356,8 @@ impl Session {
         config: Config,
     ) -> Rc<Session> {
         let style = initial_style(&config);
+        // The toolbar's buttons draw AppKit's own SF Symbols.
+        crate::sf_icon::register(&components);
         Rc::new(Session {
             set,
             engine: RefCell::new(engine),
@@ -2068,6 +2098,61 @@ fn size_label(rect: Rect, scale: f64) -> String {
     )
 }
 
+/// The light frosted capsule the toolbar and the style bar both draw: the
+/// popover material under the view's box, so the screenshot behind shows
+/// through as a blur (the window is transparent), with the view's own pale
+/// fill over it for legibility.
+fn capsule_backdrop() -> MacOsBackdrop {
+    let mut backdrop = MacOsBackdrop::default();
+    backdrop.material = MacOsBackdropMaterial::Popover;
+    backdrop.blending = MacOsBackdropBlending::BehindWindow;
+    backdrop.state = MacOsBackdropState::Active;
+    backdrop
+}
+
+/// A 1 pt hairline between the toolbar's groups (and the style bar's).
+fn divider(height: f32, margin: f32) -> impl IntoElement {
+    view()
+        .w(px(1.0))
+        .h(px(height))
+        .mx(px(margin))
+        .bg(rgba(HAIRLINE))
+}
+
+/// One 30 × 30 icon button: an AppKit SF Symbol over the button's own
+/// wash. `background` is the state wash (the active tool's blue tint, or
+/// transparent); hover and press wash it further, exactly like a macOS
+/// toolbar button.
+fn icon_button(
+    symbol: &'static str,
+    tooltip: &'static str,
+    tint: impl IntoReactive<u32>,
+    tint_weight: crate::sf_icon::Weight,
+    background: impl IntoReactive<AdaptiveColor>,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .w(px(30.0))
+        .h(px(30.0))
+        .rounded(px(7.0))
+        .items_center()
+        .justify_center()
+        .bg(background)
+        .hover(|style| style.brightness(HOVER_DIM))
+        .active(|style| style.brightness(PRESS_DIM))
+        .on_press(on_press)
+        .child(crate::sf_icon::icon(symbol, tooltip, tint, tint_weight))
+}
+
+/// The wash under an icon button: the active tool's blue, or nothing.
+fn tool_wash(active: bool) -> AdaptiveColor {
+    if active {
+        AdaptiveColor::from(rgba(ACCENT_WASH))
+    } else {
+        AdaptiveColor::from(rgba(0x00000000))
+    }
+}
+
 /// The line under the toolbar: three weights and the six preset colours.
 /// It carries its own signals, so clicking a swatch highlights it without a
 /// round trip through the main thread (the main thread is told either way).
@@ -2078,71 +2163,124 @@ pub(crate) fn style_panel() -> impl IntoElement {
     let mut row = view()
         .flex_row()
         .items_center()
-        .gap_2()
-        .px_2()
-        .py_1()
-        .rounded(px(10.0))
-        .bg(rgba(0x1c1c1eeb))
+        .justify_center()
+        .h(px(STYLES_SIZE.1 as f32))
+        .gap(px(2.0))
+        .px(px(7.0))
+        .rounded(px(9.0))
+        .bg(rgba(PANEL_BG))
         .border_1()
-        .border_color(rgba(0xffffff26));
+        .border_color(rgba(HAIRLINE))
+        .macos_backdrop(capsule_backdrop());
+    // Three dots growing with the stroke: 5, 8 and 11 pt.
     for (index, weight) in Weight::ALL.iter().enumerate() {
         let index = index as u8;
-        let current = *weight;
+        let diameter = match weight {
+            Weight::Thin => 5.0,
+            Weight::Medium => 8.0,
+            Weight::Thick => 11.0,
+        };
         row = row.child(
             button()
-                .px_2()
-                .py_1()
+                .w(px(26.0))
+                .h(px(26.0))
                 .rounded(px(6.0))
-                .bg(move || {
-                    if width.get() == index {
-                        AdaptiveColor::from(rgba(0x2f7cf6d9))
-                    } else {
-                        AdaptiveColor::from(rgba(0xffffff12))
-                    }
-                })
-                .active(|s| s.bg(rgba(0xffffff2b)))
+                .items_center()
+                .justify_center()
+                .bg(move || tool_wash(width.get() == index))
+                .hover(|style| style.brightness(HOVER_DIM))
+                .active(|style| style.brightness(PRESS_DIM))
                 .on_press(move || {
                     width.set(index);
                     dispatch(MainAction::Width(index));
                 })
                 .child(
-                    text(current.label())
-                        .text_size(px(11.0))
-                        .text_color(rgba(0xfffffff2)),
+                    view()
+                        .size(px(diameter))
+                        .rounded(px(diameter / 2.0))
+                        .bg(move || {
+                            if width.get() == index {
+                                AdaptiveColor::from(rgba(ACCENT))
+                            } else {
+                                AdaptiveColor::from(rgba(0x3A3D45FF))
+                            }
+                        }),
                 ),
         );
     }
-    row = row.child(view().w(px(1.0)).h(px(20.0)).bg(rgba(0xffffff2e)));
+    row = row.child(divider(16.0, 4.0));
     for (index, preset) in annotations::PRESETS.iter().enumerate() {
         let index = index as u8;
-        let rgb = (preset.r, preset.g, preset.b);
-        let chip = rgba(0xff000000 | (rgb.0 as u32) << 16 | (rgb.1 as u32) << 8 | rgb.2 as u32);
+        let fill = style_color(*preset);
+        // A thin rim keeps the white swatch visible on the pale capsule.
+        let rim = if preset == &annotations::PRESETS[4] {
+            rgba(0x00000024)
+        } else {
+            rgba(0x00000000)
+        };
         row = row.child(
             button()
-                .w(px(20.0))
-                .h(px(20.0))
-                .rounded(px(10.0))
-                .bg(chip)
+                .w(px(22.0))
+                .h(px(22.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(11.0))
                 .border_2()
                 .border_color(move || {
                     if color.get() == index {
-                        AdaptiveColor::from(rgba(0x2f7cf6ff))
+                        AdaptiveColor::from(rgba(ACCENT))
                     } else {
-                        AdaptiveColor::from(rgba(0xffffff33))
+                        AdaptiveColor::from(rgba(0x00000000))
                     }
                 })
+                .hover(|style| style.brightness(HOVER_DIM))
+                .active(|style| style.brightness(PRESS_DIM))
                 .on_press(move || {
                     color.set(index);
                     dispatch(MainAction::Color(index));
-                }),
+                })
+                .child(
+                    view()
+                        .size(px(16.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(rim)
+                        .bg(fill),
+                ),
         );
     }
     row
 }
 
-/// NSH's native, HUD-material toolbar: annotation tools, history, and the
-/// actions that leave the helper. Every action hops to the main thread:
-/// NSH's `on_press` runs in the engine.
+/// A preset colour as the reactive fill of a swatch.
+fn style_color(preset: annotations::Color) -> AdaptiveColor {
+    AdaptiveColor::from(rgba(
+        (preset.r as u32) << 24 | (preset.g as u32) << 16 | (preset.b as u32) << 8 | 0xFF,
+    ))
+}
+
+/// The toolbar's six tool buttons, in the bar's own order (text before
+/// mosaic, unlike `Tool::ALL`): the tool each activates, the SF Symbol name
+/// (with fallbacks) and the hint that names the key. The action uses the
+/// tool's model index (`Tool as u8`), never the row's position.
+const TOOL_BUTTONS: [(Tool, &str, &str); 6] = [
+    (Tool::Rect, "rectangle", "矩形 (R)"),
+    (Tool::Ellipse, "circle", "椭圆 (E)"),
+    (Tool::Arrow, "arrow.up.right", "箭头 (A)"),
+    (Tool::Pen, "pencil.tip", "画笔 (B)"),
+    (Tool::Text, "character", "文字 (T)"),
+    (
+        Tool::Mosaic,
+        "checkerboard.rectangle|squareshape.split.2x2",
+        "马赛克 (M)",
+    ),
+];
+
+/// NSH's light, frosted toolbar: six annotation tools, then pin, scrolling
+/// screenshot, OCR and the temp-path hand-off, then history, save, cancel
+/// and copy. Every symbol is AppKit's own (`sf_icon`), every button is a
+/// 30 × 30 target with a native tooltip, and every action hops to the main
+/// thread: NSH's `on_press` runs in the engine.
 pub(crate) fn toolbar() -> impl IntoElement {
     let can_undo = signal(false);
     let can_redo = signal(false);
@@ -2151,81 +2289,104 @@ pub(crate) fn toolbar() -> impl IntoElement {
     let mut row = view()
         .flex_row()
         .items_center()
-        .gap_1()
-        .px_2()
-        .py_1()
-        .rounded(px(12.0))
-        .bg(rgba(0x1c1c1eeb))
+        .justify_center()
+        .h(px(TOOLBAR_SIZE.1 as f32))
+        .gap(px(2.0))
+        .px(px(8.0))
+        .rounded(px(10.0))
+        .bg(rgba(PANEL_BG))
         .border_1()
-        .border_color(rgba(0xffffff26));
-    for (index, entry) in Tool::ALL.iter().enumerate() {
-        let index = index as u8;
-        let entry = *entry;
-        row = row.child(
-            button()
-                .px_2()
-                .py_1()
-                .rounded(px(7.0))
-                .bg(move || {
-                    if tool.get() == index {
-                        AdaptiveColor::from(rgba(0x2f7cf6d9))
-                    } else {
-                        AdaptiveColor::from(rgba(0xffffff12))
-                    }
-                })
-                .active(|s| s.bg(rgba(0xffffff2b)))
-                .on_press(move || dispatch(MainAction::Tool(index)))
-                .child(
-                    text(entry.glyph())
-                        .text_size(px(14.0))
-                        .text_color(rgba(0xfffffff2)),
-                ),
-        );
-    }
-    row = row
-        .child(view().w(px(1.0)).h(px(22.0)).mx_1().bg(rgba(0xffffff2e)))
-        .child(
-            button()
-                .px_2()
-                .py_1()
-                .rounded(px(7.0))
-                .bg(rgba(0xffffff12))
-                .active(|s| s.bg(rgba(0xffffff2b)))
-                .opacity(move || if can_undo.get() { 1.0_f32 } else { 0.4 })
-                .on_press(|| dispatch(MainAction::Undo))
-                .child(text("↶").text_size(px(14.0)).text_color(rgba(0xfffffff2))),
-        )
-        .child(
-            button()
-                .px_2()
-                .py_1()
-                .rounded(px(7.0))
-                .bg(rgba(0xffffff12))
-                .active(|s| s.bg(rgba(0xffffff2b)))
-                .opacity(move || if can_redo.get() { 1.0_f32 } else { 0.4 })
-                .on_press(|| dispatch(MainAction::Redo))
-                .child(text("↷").text_size(px(14.0)).text_color(rgba(0xfffffff2))),
-        )
-        .child(view().w(px(1.0)).h(px(22.0)).mx_1().bg(rgba(0xffffff2e)))
-        .child(tool_button("长图  L", || dispatch(MainAction::Scroll)))
-        .child(tool_button("OCR  O", || dispatch(MainAction::Ocr)))
-        .child(tool_button("贴图  P", || dispatch(MainAction::Pin)))
-        .child(tool_button("复制", || dispatch(MainAction::Copy)))
-        .child(tool_button("保存", || dispatch(MainAction::Save)))
-        .child(tool_button("临时", || dispatch(MainAction::Temp)))
-        .child(tool_button("取消", || dispatch(MainAction::Cancel)));
-    row
-}
+        .border_color(rgba(HAIRLINE))
+        .macos_backdrop(capsule_backdrop());
 
-fn tool_button(label: &'static str, action: impl Fn() + 'static) -> impl IntoElement {
-    button()
-        .px_2()
-        .py_1()
-        .rounded(px(7.0))
-        .bg(rgba(0xffffff12))
-        .active(|s| s.bg(rgba(0xffffff2b)))
-        .on_press(action)
-        .child(text(label).text_size(px(12.0)).text_color(rgba(0xfffffff2)))
+    for (entry, symbol, tooltip) in TOOL_BUTTONS {
+        let index = entry as u8;
+        row = row.child(icon_button(
+            symbol,
+            tooltip,
+            move || if tool.get() == index { ACCENT } else { INK },
+            crate::sf_icon::Weight::Regular,
+            move || tool_wash(tool.get() == index),
+            move || dispatch(MainAction::Tool(index)),
+        ));
+    }
+
+    row = row
+        .child(divider(18.0, 4.0))
+        .child(icon_button(
+            "pin",
+            "贴图 (P)",
+            INK,
+            crate::sf_icon::Weight::Regular,
+            rgba(0x00000000),
+            || dispatch(MainAction::Pin),
+        ))
+        .child(icon_button(
+            "rectangle.expand.vertical|arrow.up.and.down.square",
+            "滚动长截图 (L)",
+            INK,
+            crate::sf_icon::Weight::Regular,
+            rgba(0x00000000),
+            || dispatch(MainAction::Scroll),
+        ))
+        .child(icon_button(
+            "text.viewfinder",
+            "识别文字 (O)",
+            INK,
+            crate::sf_icon::Weight::Regular,
+            rgba(0x00000000),
+            || dispatch(MainAction::Ocr),
+        ))
+        .child(icon_button(
+            "link",
+            "存为临时文件 (⇧⌘C)",
+            INK,
+            crate::sf_icon::Weight::Regular,
+            rgba(0x00000000),
+            || dispatch(MainAction::Temp),
+        ))
+        .child(divider(18.0, 4.0))
+        .child(icon_button(
+            "arrow.uturn.backward",
+            "撤销 (⌘Z)",
+            move || if can_undo.get() { INK } else { INK_MUTED },
+            crate::sf_icon::Weight::Regular,
+            rgba(0x00000000),
+            || dispatch(MainAction::Undo),
+        ))
+        .child(icon_button(
+            "arrow.uturn.forward",
+            "重做 (⇧⌘Z)",
+            move || if can_redo.get() { INK } else { INK_MUTED },
+            crate::sf_icon::Weight::Regular,
+            rgba(0x00000000),
+            || dispatch(MainAction::Redo),
+        ))
+        .child(icon_button(
+            "square.and.arrow.down",
+            "保存 (⌘S)",
+            INK,
+            crate::sf_icon::Weight::Regular,
+            rgba(0x00000000),
+            || dispatch(MainAction::Save),
+        ))
+        .child(icon_button(
+            "xmark",
+            "取消 (Esc)",
+            DANGER,
+            crate::sf_icon::Weight::Regular,
+            rgba(0x00000000),
+            || dispatch(MainAction::Cancel),
+        ))
+        .child(icon_button(
+            "checkmark",
+            "复制到剪贴板 (↵)",
+            SUCCESS,
+            crate::sf_icon::Weight::Medium,
+            rgba(0x00000000),
+            || dispatch(MainAction::Copy),
+        ));
+    row
 }
 
 /// A fresh draft for `tool` as the pointer moves from `anchor` to `current`
@@ -2399,6 +2560,20 @@ mod tests {
             style,
             selection
         )));
+    }
+
+    #[test]
+    fn every_tool_has_one_button_with_its_model_index() {
+        let mut seen = [false; 6];
+        for (tool, symbol, tooltip) in TOOL_BUTTONS {
+            let index = tool as usize;
+            assert!(!seen[index], "{tool:?} has two buttons");
+            seen[index] = true;
+            assert_eq!(Tool::ALL[index], tool, "the action uses the model's index");
+            assert!(!symbol.is_empty());
+            assert!(tooltip.contains('('), "the hint names the key: {tooltip}");
+        }
+        assert!(seen.iter().all(|seen| *seen), "a tool has no button");
     }
 
     #[test]
