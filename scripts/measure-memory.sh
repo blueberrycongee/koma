@@ -1,23 +1,31 @@
 #!/bin/bash
-# Measures koma's M1 gates, in three parts:
+# Measures koma's gates, in five parts:
 #
 #   1. latency: cold `koma --capture --headless` (no sampling, which would
 #      distort it) from process start to `overlay interactive`;
-#   2. memory: the resident agent idle, one capture helper's peak footprint,
-#      and the agent again after the helper exits;
-#   3. lifecycle: the helper exits 0 after copying, and the agent keeps
-#      nothing.
+#   2. memory: the resident agent idle, one capture helper's peak footprint
+#      (with the M2 annotations drawn and composited), and the agent again
+#      after the helper exits;
+#   3. annotations: the selftest writes the annotated selection, and the
+#      capture reports the shape count and the composed pixel size;
+#   4. pin: `koma --pin <png>` resident footprint, then its exit and the
+#      agent's return to baseline;
+#   5. OCR: `koma --ocr <png> --selftest` latency/peak footprint and the
+#      agent's return to baseline.
 #
 #   scripts/measure-memory.sh [path/to/koma]
 #
 # Environment:
-#   KOMA_LATENCY_MAX_MS  (default 200)  overlay-ready deadline
-#   KOMA_CAPTURE_MAX_MIB (default 64)   capture helper peak footprint gate
+#   KOMA_LATENCY_MAX_MS  (default 200)   overlay-ready deadline
+#   KOMA_CAPTURE_MAX_MIB (default 96)    capture helper peak (annotated) gate
+#   KOMA_PIN_MAX_MIB     (default 24)    one pin's resident footprint gate
+#   KOMA_OCR_MAX_MS      (default 3000)  Vision recognition deadline (warm)
+#   KOMA_OCR_MAX_MIB     (default 256)   OCR helper peak footprint gate
 #
 # The capture peak depends on the display's pixel count: one frozen frame is
-# W×H×4 bytes (3600×2338 ≈ 32 MiB here). 64 MiB is the M1 gate for the
-# built-in Retina display; a 5K/6K panel should be judged with its own
-# single-frame size in mind.
+# W×H×4 bytes (3600×2338 ≈ 32 MiB here), plus the composed bitmap for the
+# copy (another 32 MiB at this selection size). A 5K/6K panel should be
+# judged with its own single-frame size in mind.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,8 +35,13 @@ mkdir -p "$LOG_DIR"
 LAT_LOG="$LOG_DIR/latency.log"
 AGENT_LOG="$LOG_DIR/agent.log"
 HELPER_LOG="$LOG_DIR/helper.log"
+PIN_LOG="$LOG_DIR/pin.log"
+OCR_LOG="$LOG_DIR/ocr.log"
 LAT_MAX_MS="${KOMA_LATENCY_MAX_MS:-200}"
-PEAK_MAX_MIB="${KOMA_CAPTURE_MAX_MIB:-64}"
+PEAK_MAX_MIB="${KOMA_CAPTURE_MAX_MIB:-96}"
+PIN_MAX_MIB="${KOMA_PIN_MAX_MIB:-24}"
+OCR_MAX_MS="${KOMA_OCR_MAX_MS:-3000}"
+OCR_MAX_MIB="${KOMA_OCR_MAX_MIB:-256}"
 
 if [ ! -x "$BIN" ]; then
     echo "missing $BIN (cargo build --release first)" >&2
@@ -48,8 +61,22 @@ rss_kib() {
     ps -p "$1" -o rss= 2>/dev/null | tr -d ' '
 }
 
+# The largest footprint a process reaches while it runs.
+peak_footprint() {
+    local pid=$1 peak=0 bytes
+    while kill -0 "$pid" 2>/dev/null; do
+        bytes=$(footprint_bytes "$pid")
+        if [ -n "$bytes" ] && [ "$bytes" -gt "$peak" ]; then
+            peak=$bytes
+        fi
+        sleep 0.1
+    done
+    echo "$peak"
+}
+
 cleanup() {
     [ -n "${HELPER_PID:-}" ] && kill "$HELPER_PID" 2>/dev/null
+    [ -n "${PIN_PID:-}" ] && kill "$PIN_PID" 2>/dev/null
     [ -n "${AGENT_PID:-}" ] && kill "$AGENT_PID" 2>/dev/null
 }
 trap cleanup EXIT
@@ -58,7 +85,7 @@ trap cleanup EXIT
 pkill -x koma 2>/dev/null
 sleep 0.5
 
-echo "== koma M1 memory & latency =="
+echo "== koma memory & latency =="
 echo "binary: $BIN ($(stat -f '%z' "$BIN" | awk '{printf "%.1f", $1/1048576}') MiB)"
 echo
 
@@ -106,17 +133,10 @@ if [ -z "$AGENT_IDLE" ]; then
 fi
 echo "agent idle:       footprint $(mib "$AGENT_IDLE") MiB   RSS $((AGENT_RSS / 1024)) MiB"
 
-# --- 3. Capture helper peak ----------------------------------------------
-RUST_LOG=info "$BIN" --capture --headless >"$HELPER_LOG" 2>&1 &
+# --- 3. Capture helper peak, with every annotation drawn ------------------
+RUST_LOG=info "$BIN" --capture --headless --annotate >"$HELPER_LOG" 2>&1 &
 HELPER_PID=$!
-HELPER_PEAK=0
-while kill -0 "$HELPER_PID" 2>/dev/null; do
-    BYTES=$(footprint_bytes "$HELPER_PID")
-    if [ -n "$BYTES" ] && [ "$BYTES" -gt "$HELPER_PEAK" ]; then
-        HELPER_PEAK=$BYTES
-    fi
-    sleep 0.1
-done
+HELPER_PEAK=$(peak_footprint "$HELPER_PID")
 wait "$HELPER_PID"
 HELPER_STATUS=$?
 HELPER_PID=
@@ -125,7 +145,9 @@ if [ "$HELPER_STATUS" -ne 0 ]; then
     cat "$HELPER_LOG" >&2
     exit 2
 fi
-echo "capture peak:     footprint $(mib "$HELPER_PEAK") MiB   (exited 0)"
+SHAPES=$(grep -o 'selftest annotations added ([0-9]* shapes)' "$HELPER_LOG" | grep -o '[0-9]*' | head -1)
+SEED=$(grep -o 'selftest image [0-9]*x[0-9]* px' "$HELPER_LOG" | tail -1)
+echo "capture peak:     footprint $(mib "$HELPER_PEAK") MiB   (exited 0, ${SEED:-no seed image})"
 
 sleep 1
 AGENT_AFTER=$(footprint_bytes "$AGENT_PID")
@@ -136,7 +158,88 @@ KEPT=$((AGENT_AFTER - AGENT_IDLE))
 echo "kept by agent:    $(mib "$KEPT") MiB"
 echo
 
-# --- 4. Gates -------------------------------------------------------------
+# --- 4. Pin: one resident floating screenshot ----------------------------
+SEED_PNG=$(grep -o 'selftest image .* at .*' "$HELPER_LOG" | tail -1 | sed 's/.* at //')
+if [ -n "$SEED_PNG" ] && [ -f "$SEED_PNG" ]; then
+    cp "$SEED_PNG" "$LOG_DIR/pin-seed.png"
+else
+    # Fall back to the temp-path helper so the pin gate still runs.
+    RUST_LOG=info "$BIN" --capture --headless >"$LOG_DIR/temp.log" 2>&1
+    SEED_PNG=""
+    echo "WARN: no annotated seed image; falling back to the clipboard-only helper" >&2
+fi
+PIN_PEAK=0
+PIN_STEADY=0
+if [ -f "$LOG_DIR/pin-seed.png" ]; then
+    # The pin and the OCR helper both delete their hand-off file: keep a
+    # pristine copy for each run.
+    cp "$LOG_DIR/pin-seed.png" "$LOG_DIR/ocr-seed-orig.png"
+    RUST_LOG=info "$BIN" --pin "$LOG_DIR/pin-seed.png" \
+        --x 300 --y 200 --w 480 --h 240 --autoclose 2200 >"$PIN_LOG" 2>&1 &
+    PIN_PID=$!
+    # Startup peak (decode + normalize + the first CA commit), then the
+    # steady footprint of a pin that is simply on screen.
+    sleep 1.2
+    PIN_STEADY=$(footprint_bytes "$PIN_PID")
+    PIN_PEAK=$(peak_footprint "$PIN_PID")
+    wait "$PIN_PID"
+    PIN_STATUS=$?
+    PIN_PID=
+    PIN_READY=$(grep -o 'ready in [0-9]* ms' "$PIN_LOG" | grep -o '[0-9]*' | head -1)
+    if [ "$PIN_STATUS" -ne 0 ]; then
+        echo "FAIL: pin exited $PIN_STATUS; log:" >&2
+        cat "$PIN_LOG" >&2
+        exit 2
+    fi
+    echo "pin resident:     footprint $(mib "$PIN_STEADY") MiB steady, $(mib "$PIN_PEAK") MiB peak   (ready in ${PIN_READY:-?} ms, exited 0)"
+    sleep 0.6
+    AGENT_PIN=$(footprint_bytes "$AGENT_PID")
+    echo "agent after pin:  footprint $(mib "$AGENT_PIN") MiB"
+else
+    echo "FAIL: the pin gate had no image to pin" >&2
+    PIN_STATUS=1
+fi
+
+# --- 5. OCR: Vision on a rendered screenshot -----------------------------
+OCR_SEED="$LOG_DIR/ocr-seed.png"
+OCR_PEAK=0
+OCR_MS=0
+OCR_FAILED=0
+if [ -f "$LOG_DIR/ocr-seed-orig.png" ]; then
+    # The very first Vision call after a build pays a one-time model compile
+    # (~20 s on this machine) that the ML compiler caches for the app's
+    # signature; a released, stably signed build pays it once, on the first
+    # screenshot. Warm it up so the gate measures what users see afterwards.
+    cp "$LOG_DIR/ocr-seed-orig.png" "$OCR_SEED"
+    COLD_START=$( { time -p "$BIN" --ocr "$OCR_SEED" --selftest >/dev/null 2>&1; } 2>&1 | awk '/^real/ {printf "%.1f", $2 * 1000}')
+    cp "$LOG_DIR/ocr-seed-orig.png" "$OCR_SEED"
+    RUST_LOG=info "$BIN" --ocr "$OCR_SEED" --selftest >"$OCR_LOG" 2>&1 &
+    OCR_PID=$!
+    OCR_PEAK=$(peak_footprint "$OCR_PID")
+    wait "$OCR_PID"
+    OCR_STATUS=$?
+    OCR_PID=
+    OCR_MS=$(grep -o 'Vision [0-9]* ms' "$OCR_LOG" | grep -o '[0-9]*' | head -1)
+    OCR_MS=${OCR_MS:-0}
+    if [ "$OCR_STATUS" -ne 0 ]; then
+        echo "FAIL: OCR helper exited $OCR_STATUS; log:" >&2
+        cat "$OCR_LOG" >&2
+        OCR_FAILED=1
+    fi
+    OCR_WHEN=$(grep -o 'helper ready in [0-9]* ms' "$OCR_LOG" | grep -o '[0-9]*' | head -1)
+    echo "ocr helper:       Vision ${OCR_MS} ms (ready in ${OCR_WHEN:-?} ms), footprint $(mib "$OCR_PEAK") MiB (exited $OCR_STATUS)"
+    echo "ocr cold start:   ${COLD_START:-?} ms for the first Vision call in this build (one-time model compile)"
+    sleep 0.6
+    AGENT_OCR=$(footprint_bytes "$AGENT_PID")
+    echo "agent after ocr:  footprint $(mib "$AGENT_OCR") MiB"
+else
+    echo "FAIL: the OCR gate had no image" >&2
+    OCR_FAILED=1
+fi
+
+echo
+
+# --- 6. Gates -------------------------------------------------------------
 status=0
 # 15 MiB = 15728640 bytes.
 if [ "$AGENT_IDLE" -gt 15728640 ]; then
@@ -144,7 +247,7 @@ if [ "$AGENT_IDLE" -gt 15728640 ]; then
     status=1
 fi
 if [ "$KEPT" -gt 524288 ]; then
-    echo "FAIL: the agent kept more than 0.5 MiB after the helper exited"
+    echo "FAIL: the agent kept more than 0.5 MiB after the capture helper exited"
     status=1
 fi
 if [ "$LAT_MS" -gt "$LAT_MAX_MS" ]; then
@@ -156,6 +259,14 @@ if [ "$HELPER_PEAK" -gt "$PEAK_LIMIT" ]; then
     echo "FAIL: capture peak $(mib "$HELPER_PEAK") MiB, above ${PEAK_MAX_MIB} MiB"
     status=1
 fi
+if [ "${SHAPES:-0}" -lt 5 ]; then
+    echo "FAIL: the annotated selftest committed ${SHAPES:-0} shapes, expected the M2 corpus"
+    status=1
+fi
+if [ -z "${SEED:-}" ]; then
+    echo "FAIL: the annotated selftest did not report a composed image"
+    status=1
+fi
 if ! grep -q "capture: copied .* px to the clipboard" "$HELPER_LOG"; then
     echo "FAIL: the helper did not copy the selection"
     status=1
@@ -164,7 +275,42 @@ if ! grep -q "capture: quitting" "$HELPER_LOG"; then
     echo "FAIL: the helper did not reach its quit path"
     status=1
 fi
+if [ "${PIN_STATUS:-1}" -ne 0 ]; then
+    echo "FAIL: the pin helper did not exit cleanly"
+    status=1
+fi
+PIN_LIMIT=$((PIN_MAX_MIB * 1048576))
+if [ "${PIN_STEADY:-0}" -gt "$PIN_LIMIT" ]; then
+    echo "FAIL: a resident pin used $(mib "$PIN_STEADY") MiB, above ${PIN_MAX_MIB} MiB"
+    status=1
+fi
+if [ -n "${AGENT_PIN:-}" ] && [ $((AGENT_PIN - AGENT_IDLE)) -gt 524288 ]; then
+    echo "FAIL: the agent grew by $(mib $((AGENT_PIN - AGENT_IDLE))) MiB while a pin was open"
+    status=1
+fi
+if [ "$OCR_FAILED" -ne 0 ]; then
+    echo "FAIL: the OCR helper did not succeed"
+    status=1
+fi
+if [ "$OCR_MS" -gt "$OCR_MAX_MS" ]; then
+    echo "FAIL: Vision took ${OCR_MS} ms, above ${OCR_MAX_MS} ms"
+    status=1
+fi
+OCR_LIMIT=$((OCR_MAX_MIB * 1048576))
+if [ "${OCR_PEAK:-0}" -gt "$OCR_LIMIT" ]; then
+    echo "FAIL: the OCR helper used $(mib "$OCR_PEAK") MiB, above ${OCR_MAX_MIB} MiB"
+    status=1
+fi
+if [ -n "${AGENT_OCR:-}" ] && [ $((AGENT_OCR - AGENT_IDLE)) -gt 524288 ]; then
+    echo "FAIL: the agent grew by $(mib $((AGENT_OCR - AGENT_IDLE))) MiB after OCR"
+    status=1
+fi
+# Helpers delete their hand-off images; nothing may be left behind.
+if ls /tmp/koma/pin-*.png >/dev/null 2>&1; then
+    echo "FAIL: the pin left its hand-off file behind"
+    status=1
+fi
 if [ "$status" -eq 0 ]; then
-    echo "PASS: overlay ${LAT_MS} ms, capture ≤ ${PEAK_MAX_MIB} MiB, resident ≤ 15 MiB, no residue"
+    echo "PASS: overlay ${LAT_MS} ms, annotated capture ≤ ${PEAK_MAX_MIB} MiB, pin steady ≤ ${PIN_MAX_MIB} MiB, Vision ${OCR_MS} ms, resident ≤ 15 MiB, no residue"
 fi
 exit "$status"

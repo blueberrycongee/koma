@@ -1,0 +1,388 @@
+//! `koma --ocr <png>`: the short-lived OCR helper and its result panel.
+//!
+//! The capture helper crops the selection, writes it to a temp PNG, spawns
+//! this helper and exits — so the 40 MiB frozen screen frame and the
+//! overlay are gone before the user reads a single recognised word. This
+//! process decodes the crop, runs Vision on a background thread, deletes
+//! the temp file and shows a compact NSH panel with the text in a native
+//! `NSTextView` (selectable, scrollable, copyable) plus the character count
+//! and the recognition time. Closing the panel exits the process.
+
+use std::{
+    path::PathBuf,
+    sync::{Mutex, OnceLock, mpsc},
+    time::Duration,
+};
+
+use nsh_base::button;
+use nsh_core::{
+    desktop::{WindowAttributes, WindowKind},
+    element::desktop::{open_window, quit, window},
+    prelude::*,
+};
+use nsh_platform_macos::{
+    ActivationPolicy, AppOptions, AppSource, ComponentContext, Components, NativeComponent, Root,
+    objc2::{MainThreadMarker, MainThreadOnly, rc::Retained},
+    objc2_app_kit::{
+        NSAutoresizingMaskOptions, NSBorderType, NSColor, NSEvent, NSEventMask, NSFont,
+        NSScrollView, NSTextView, NSView,
+    },
+    objc2_foundation::{NSPoint, NSRect, NSSize, NSString},
+};
+use objc2_core_foundation::CFURL;
+use objc2_core_graphics::CGImage;
+use objc2_image_io::CGImageSource;
+
+use crate::ocr;
+
+/// The native text view's component name.
+const TEXT_NAME: &str = "koma-ocr-text";
+const PANEL: &str = "koma-ocr";
+/// The panel's size in points.
+const PANEL_SIZE: (f32, f32) = (520.0, 400.0);
+
+/// The result, shared with the engine thread through a `static` (the NSH
+/// engine renders on its own thread; `Ocr` is plain `Send` data).
+static RESULT: OnceLock<ocr::Ocr> = OnceLock::new();
+/// The recognised text, for the pasteboard actions.
+static TEXT: Mutex<String> = Mutex::new(String::new());
+
+/// Starts `koma --ocr <path>` for an already-written PNG.
+pub fn spawn(path: &std::path::Path) -> std::io::Result<std::process::Child> {
+    let exe = std::env::current_exe()?;
+    std::process::Command::new(exe)
+        .arg("--ocr")
+        .arg(path)
+        .spawn()
+}
+
+/// Writes `image` to a temp PNG and starts the OCR helper on it.
+pub fn spawn_for_image(image: &CGImage, tag: &str) -> std::io::Result<std::process::Child> {
+    let dir = std::env::temp_dir().join("koma-ocr");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{tag}-{}.png", std::process::id()));
+    crate::output::write_png(image, &path).map_err(std::io::Error::other)?;
+    spawn(&path)
+}
+
+/// Reads and removes the hand-off file, then recognises its text. Runs on a
+/// background thread (ImageIO and Vision are both thread-safe).
+fn recognise_file(path: &std::path::Path) -> Result<ocr::Ocr, String> {
+    let url = CFURL::from_file_path(path).ok_or_else(|| format!("bad path {}", path.display()))?;
+    // SAFETY: ImageIO's documented one-shot decode of a file URL; the
+    // source is dropped before the recognition starts.
+    let image = unsafe {
+        let source = CGImageSource::with_url(&url, None)
+            .ok_or_else(|| format!("cannot read {}", path.display()))?;
+        source
+            .image_at_index(0, None)
+            .ok_or_else(|| format!("cannot decode {}", path.display()))?
+    };
+    // Vision reads the image before the hand-off file is removed: ImageIO
+    // decodes lazily, so unlinking first would leave an undrawable image.
+    let result = ocr::recognize(&image);
+    drop(image);
+    let _ = std::fs::remove_file(path);
+    result
+}
+
+/// Runs the OCR helper. Must be called on the main thread.
+pub fn run_ocr(path: Option<PathBuf>) -> std::process::ExitCode {
+    let started = std::time::Instant::now();
+    let Some(path) = path else {
+        log::error!("ocr: --ocr needs an image path");
+        return std::process::ExitCode::FAILURE;
+    };
+    let selftest = std::env::args().any(|a| a == "--selftest");
+    // Decode + recognise on a background thread: Vision must never block
+    // the main thread, and the crop is decoded off it as well.
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("koma-ocr".into())
+        .spawn(move || {
+            let _ = tx.send(recognise_file(&path));
+        })
+        .ok();
+    let result = match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => {
+            log::error!("ocr: {e}");
+            if selftest {
+                return std::process::ExitCode::FAILURE;
+            }
+            ocr::Ocr {
+                text: String::new(),
+                lines: Vec::new(),
+                elapsed_ms: 0.0,
+                empty: true,
+            }
+        }
+        Err(_) => {
+            log::error!("ocr: Vision did not answer within 30 s");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    log::info!(
+        "ocr: {} chars, {} line(s), Vision {:.0} ms, helper ready in {:.0} ms",
+        result.char_count(),
+        result.lines.len(),
+        result.elapsed_ms,
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    if result.text.trim().is_empty() {
+        log::info!("ocr: 未识别到文字");
+    } else {
+        for line in &result.lines {
+            log::debug!("ocr: {:.2} {}", line.confidence, line.text);
+        }
+    }
+    if selftest {
+        // The memory script's mode: no window, no NSH, just the numbers.
+        return std::process::ExitCode::SUCCESS;
+    }
+
+    *TEXT.lock().unwrap_or_else(|p| p.into_inner()) = result.text.clone();
+    let _ = RESULT.set(result);
+    install_keys();
+
+    let components = Components::default();
+    components.register(
+        TEXT_NAME,
+        std::rc::Rc::new(|_context: ComponentContext| {
+            Box::new(OcrTextView::new()) as Box<dyn NativeComponent>
+        }),
+    );
+    let options = AppOptions {
+        app_id: "com.blueberrycongee.koma".to_owned(),
+        title: "koma OCR".to_owned(),
+        size: (1, 1),
+        activation_policy: ActivationPolicy::Accessory,
+        appearance: Appearance::Dark,
+        components,
+        ..AppOptions::default()
+    };
+    nsh_platform_macos::run_app(AppSource::Rust(Root::of::<OcrApp>()), options)
+}
+
+#[component]
+fn OcrApp() -> impl IntoElement {
+    effect(open_panel);
+    view()
+}
+
+fn open_panel() {
+    let result = RESULT.get();
+    let empty = result.map(|r| r.text.trim().is_empty()).unwrap_or(true);
+    let summary = result
+        .map(|r| {
+            format!(
+                "{} 字 · {:.0} ms · 离线 Vision",
+                r.char_count(),
+                r.elapsed_ms
+            )
+        })
+        .unwrap_or_else(|| "识别失败".to_owned());
+    let mut attributes = WindowAttributes::default();
+    attributes.frame = Some(nsh_core::desktop::WindowFrameStyle::None);
+    attributes.movable = Some(false);
+    attributes.resizable = Some(false);
+    attributes.close_on_escape = Some(true);
+    attributes.shadow = Some(true);
+    let opened = open_window(
+        window()
+            .id(PANEL)
+            .kind(WindowKind::Panel)
+            .title("koma · OCR")
+            .default_size(Size::new(Points(PANEL_SIZE.0), Points(PANEL_SIZE.1)))
+            .attributes(attributes)
+            .on_open_change(|change| {
+                log::info!("ocr: panel open change: {change:?}");
+                if !change.open {
+                    log::info!("ocr: panel closed; quitting");
+                    quit();
+                }
+            })
+            .content(move || {
+                let mut body = view().flex_1().rounded(px(8.0)).bg(rgba(0xffffff0a));
+                if empty {
+                    body = body.items_center().justify_center().child(
+                        text("未识别到文字")
+                            .text_size(px(13.0))
+                            .text_color(rgba(0xffffff73)),
+                    );
+                } else {
+                    body = body
+                        .overflow_hidden()
+                        .child(native(TEXT_NAME).w_full().h_full());
+                }
+                view()
+                    .flex_col()
+                    .flex_1()
+                    .gap_3()
+                    .p_4()
+                    .bg(rgba(0x1c1c1eee))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                text("OCR 识别结果")
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgba(0xfffffff2)),
+                            )
+                            .child(
+                                text(summary.clone())
+                                    .text_size(px(11.0))
+                                    .text_color(rgba(0xffffff8c)),
+                            ),
+                    )
+                    .child(body)
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(tool_button(
+                                if empty {
+                                    "关闭"
+                                } else {
+                                    "复制全部  ⌘C"
+                                },
+                                move || {
+                                    copy_all();
+                                    if empty {
+                                        quit();
+                                    }
+                                },
+                            ))
+                            .child(tool_button("关闭  Esc", || quit())),
+                    )
+            }),
+    );
+    if opened.is_none() {
+        log::warn!("ocr: the panel did not open; quitting");
+        quit();
+    }
+}
+
+fn copy_all() {
+    let text = TEXT.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if text.is_empty() {
+        return;
+    }
+    // The pasteboard is AppKit: hop to the main thread.
+    dispatch2::DispatchQueue::main().exec_async(move || match crate::output::copy_text(&text) {
+        Ok(()) => log::info!("ocr: copied {} chars", text.chars().count()),
+        Err(e) => log::warn!("ocr: copy failed: {e}"),
+    });
+}
+
+fn tool_button(label: &'static str, action: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .px_3()
+        .py_1()
+        .rounded(px(7.0))
+        .bg(rgba(0xffffff14))
+        .active(|s| s.bg(rgba(0xffffff2b)))
+        .on_press(action)
+        .child(text(label).text_size(px(12.0)).text_color(rgba(0xfffffff2)))
+}
+
+/// ⌘C copies the whole text; Esc closes through NSH's `close_on_escape`.
+/// The panel is koma's only window, so a local monitor is enough.
+fn install_keys() {
+    use block2::RcBlock;
+    use std::{cell::RefCell, ptr::NonNull};
+    thread_local! {
+        static MONITOR: RefCell<Option<Retained<nsh_platform_macos::objc2::runtime::AnyObject>>> =
+            const { RefCell::new(None) };
+    }
+    let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: the monitor hands us a live event for the call.
+        let event = unsafe { event.as_ref() };
+        let flags = event.modifierFlags();
+        let cmd = flags.contains(nsh_platform_macos::objc2_app_kit::NSEventModifierFlags::Command);
+        if cmd && event.keyCode() == 8 {
+            let text = TEXT.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if !text.is_empty() {
+                let _ = crate::output::copy_text(&text);
+                log::info!("ocr: copied from the keyboard");
+            }
+            return std::ptr::null_mut();
+        }
+        event as *const NSEvent as *mut NSEvent
+    });
+    // SAFETY: AppKit's documented local monitor; the block runs on the main
+    // thread and returns a valid event (or null to consume it).
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
+    };
+    MONITOR.with(|slot| *slot.borrow_mut() = monitor);
+}
+
+/// A selectable, scrollable native text view for the recognised text.
+struct OcrTextView {
+    scroll: Retained<NSScrollView>,
+    text: Retained<NSTextView>,
+}
+
+impl OcrTextView {
+    fn new() -> OcrTextView {
+        let mtm = MainThreadMarker::new().expect("a native component is made on the main thread");
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(480.0, 260.0));
+        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
+        scroll.setHasVerticalScroller(true);
+        scroll.setHasHorizontalScroller(false);
+        scroll.setBorderType(NSBorderType::NoBorder);
+        scroll.setDrawsBackground(true);
+        scroll.setBackgroundColor(&NSColor::textBackgroundColor());
+        scroll.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        let text = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
+        text.setEditable(false);
+        text.setSelectable(true);
+        text.setRichText(false);
+        text.setImportsGraphics(false);
+        text.setUsesFontPanel(false);
+        text.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        text.setTextColor(Some(&NSColor::textColor()));
+        text.setBackgroundColor(&NSColor::textBackgroundColor());
+        text.setVerticallyResizable(true);
+        text.setHorizontallyResizable(false);
+        text.setTextContainerInset(NSSize::new(10.0, 10.0));
+        text.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        // SAFETY: AppKit's documented accessor on a text view we own.
+        if let Some(container) = unsafe { text.textContainer() } {
+            container.setWidthTracksTextView(true);
+        }
+        let content = RESULT
+            .get()
+            .map(|r| r.text.clone())
+            .unwrap_or_else(|| "未识别到文字".to_owned());
+        text.setString(&NSString::from_str(&content));
+        scroll.setDocumentView(Some(&text));
+        OcrTextView { scroll, text }
+    }
+}
+
+impl NativeComponent for OcrTextView {
+    fn view(&self) -> Retained<NSView> {
+        Retained::into_super(self.scroll.clone())
+    }
+
+    fn set_prop(&mut self, _name: &str, _value: Option<&nsh_core::JsonValue>) {}
+}
+
+impl Drop for OcrTextView {
+    fn drop(&mut self) {
+        // Dropping the text view releases the recognised string with the
+        // panel; the process exits right after.
+        let _ = &self.text;
+        log::info!("ocr: result text view dropped");
+    }
+}

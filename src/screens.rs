@@ -7,8 +7,8 @@
 //! `pixels / points`, which is what `NSScreen.backingScaleFactor` reports.
 
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayModeGetPixelWidth,
-    CGDisplayModeGetWidth, CGDisplayPixelsWide, CGGetActiveDisplayList, CGMainDisplayID,
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode,
+    CGDisplayPixelsWide, CGGetActiveDisplayList, CGMainDisplayID,
 };
 
 use crate::geometry::{Point, Rect, Screen, ScreenSet};
@@ -30,8 +30,8 @@ pub fn screen_set() -> ScreenSet {
         // gives the panel's real pixels (3600) and points (1800).
         let (mode_points, mode_pixels) = match CGDisplayCopyDisplayMode(id) {
             Some(mode) => {
-                let points = CGDisplayModeGetWidth(Some(&mode)) as f64;
-                let pixels = CGDisplayModeGetPixelWidth(Some(&mode)) as f64;
+                let points = CGDisplayMode::width(Some(&mode)) as f64;
+                let pixels = CGDisplayMode::pixel_width(Some(&mode)) as f64;
                 (points, pixels)
             }
             None => (b.size.width, CGDisplayPixelsWide(id) as f64),

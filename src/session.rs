@@ -17,24 +17,30 @@ use std::{
 use dispatch2::{DispatchQueue, DispatchTime};
 use nsh_base::button;
 use nsh_core::prelude::*;
-use nsh_platform_macos::{Components, objc2::rc::Retained};
+use nsh_platform_macos::{Components, objc2::rc::Retained, objc2_app_kit::NSView};
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 
 use crate::{
+    annotations::{self, Annotations, Shape, Style, Tool, Weight},
     capture_view::CaptureViewComponent,
     geometry::{
         Handle, Hit, Point, Rect, Screen, ScreenSet, drag_rect, hit_test, resize_rect,
         toolbar_origin,
     },
-    output,
+    ocr_app, output,
     sc::{self, ScEngine},
-    screens,
+    screens, text_input,
     windows::{self, WindowInfo},
 };
 
 /// The toolbar's content size in points (one row of compact actions).
-pub const TOOLBAR_SIZE: (f64, f64) = (566.0, 48.0);
+pub const TOOLBAR_SIZE: (f64, f64) = (680.0, 48.0);
+/// The annotation style bar (three weights, six colours), tucked under the
+/// toolbar while a drawing tool is active.
+pub const STYLES_SIZE: (f64, f64) = (300.0, 40.0);
+/// The gap between the toolbar and the style bar.
+const STYLES_GAP: f64 = 6.0;
 
 thread_local! {
     /// The one session of this helper, on the main thread. NSH's engine
@@ -56,6 +62,19 @@ pub enum MainAction {
     Temp,
     Cancel,
     Refresh,
+    Undo,
+    Redo,
+    /// Activate (or toggle off) an annotation tool by index.
+    Tool(u8),
+    /// Pick one of the three weights.
+    Width(u8),
+    /// Pick one of the six preset colours.
+    Color(u8),
+    Ocr,
+    Pin,
+    /// Raise the toolbar/style windows above the overlay (see
+    /// [`raise_popups`]): NSH opens them at the overlay's window level.
+    RaisePopups,
 }
 
 /// Installs the session on the main thread (before NSH starts).
@@ -109,6 +128,48 @@ fn run_main(action: MainAction) {
             crate::ui::push(crate::ui::UiCommand::Quit);
         }
         MainAction::Refresh => session.refresh(),
+        MainAction::Undo => session.undo(),
+        MainAction::Redo => session.redo(),
+        MainAction::Tool(index) => session.toggle_tool(index),
+        MainAction::Width(index) => session.set_weight(index),
+        MainAction::Color(index) => session.set_color(index),
+        MainAction::Ocr => {
+            if let Err(e) = session.ocr_now() {
+                log::error!("ocr: {e}");
+            }
+        }
+        MainAction::Pin => {
+            if let Err(e) = session.pin_now() {
+                log::error!("pin: {e}");
+            }
+        }
+        MainAction::RaisePopups => raise_popups(),
+    }
+}
+
+/// NSH opens the toolbar and the style bar as popups at the overlay's window
+/// level (`NSStatusWindowLevel`). macOS raises the *clicked* window, and the
+/// overlay covers the screen — so clicking inside the selection would bury
+/// the buttons under it. Moving the two small windows one level up keeps
+/// them clickable for the whole capture without touching the overlay.
+fn raise_popups() {
+    use nsh_platform_macos::objc2::MainThreadMarker;
+    use nsh_platform_macos::objc2_app_kit::{NSApplication, NSStatusWindowLevel};
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let windows = app.windows();
+    for window in windows.iter() {
+        let size = window.frame().size;
+        let near = |a: f64, b: f64| (a - b).abs() < 2.0;
+        let popup = (near(size.width, TOOLBAR_SIZE.0) && near(size.height, TOOLBAR_SIZE.1))
+            || (near(size.width, STYLES_SIZE.0) && near(size.height, STYLES_SIZE.1));
+        if popup && window.level() <= NSStatusWindowLevel {
+            window.setLevel(NSStatusWindowLevel + 2);
+            window.orderFrontRegardless();
+            log::debug!("capture: raised popup at {:?}", window.frame());
+        }
     }
 }
 
@@ -135,6 +196,10 @@ pub enum Drag {
     Resize {
         start: Rect,
         handle: Handle,
+    },
+    /// Drawing an annotation inside the fixed selection.
+    Draw {
+        anchor: Point,
     },
 }
 
@@ -164,8 +229,27 @@ pub struct State {
     /// synthetic-event click count.
     pub last_down: Option<(Instant, Point)>,
     pub toolbar_open: bool,
+    /// Where the toolbar is now (top-left global points); the style bar
+    /// tucks under it.
+    pub toolbar_frame: Option<Rect>,
     /// The save panel is modal: key events are AppKit's.
     pub saving: bool,
+    // --- M2: annotations -------------------------------------------------
+    pub annotations: Annotations,
+    /// The active drawing tool, if any.
+    pub tool: Option<Tool>,
+    /// Colour + weight used for the next shape.
+    pub style: Style,
+    /// The shape being dragged right now (not committed yet).
+    pub draft: Option<Shape>,
+    /// Bumped whenever `draft` changes: the overlay rebuilds just the draft
+    /// layers, not the committed ones.
+    pub draft_version: u64,
+    /// Bumped when the committed shapes change: the views rebuild their
+    /// layers only then, not on every mouse move.
+    pub revision: u64,
+    /// The in-place text editor, if the text tool is typing.
+    pub editor: Option<text_input::Editor>,
 }
 
 pub struct Session {
@@ -186,6 +270,12 @@ pub struct Session {
     pub synthetic: bool,
     /// `--selftest`: select a region and copy it without a human.
     pub auto: bool,
+    /// `--annotate`: the selftest also draws one of every annotation, so
+    /// the memory script measures the annotation path too.
+    pub demo: bool,
+    /// `--preview`: stop after the selection and show the toolbar with a
+    /// tool active, for an automated screenshot of the UI.
+    pub preview: bool,
     pub own_pid: i32,
 }
 
@@ -198,6 +288,8 @@ impl Session {
         started: Instant,
         synthetic: bool,
         auto: bool,
+        demo: bool,
+        preview: bool,
     ) -> Rc<Session> {
         Rc::new(Session {
             set,
@@ -219,7 +311,15 @@ impl Session {
                 copied_hex: None,
                 last_down: None,
                 toolbar_open: false,
+                toolbar_frame: None,
                 saving: false,
+                annotations: Annotations::new(),
+                tool: None,
+                style: Style::default(),
+                draft: None,
+                draft_version: 0,
+                revision: 0,
+                editor: None,
             }),
             windows: RefCell::new(Vec::new()),
             windows_list: RefCell::new(Vec::new()),
@@ -228,6 +328,8 @@ impl Session {
             started,
             synthetic,
             auto,
+            demo,
+            preview,
             own_pid: std::process::id() as i32,
         })
     }
@@ -471,7 +573,9 @@ impl Session {
         self.open_display(&screen);
         if self.auto {
             after(250, MainAction::AutoSelect);
-            after(1100, MainAction::AutoCopy);
+            if !self.preview {
+                after(1100, MainAction::AutoCopy);
+            }
             after(8000, MainAction::Deadline);
         } else {
             // A helper left open by a walk-away does not keep a frozen frame
@@ -503,7 +607,112 @@ impl Session {
         );
         self.state.borrow_mut().selection = Some(rect);
         self.show_toolbar();
+        if self.demo {
+            self.add_demo_annotations(rect);
+        }
+        if self.preview {
+            // Show the style bar next to the toolbar for the screenshot.
+            self.apply_tool(Some(Tool::Rect));
+            after(6000, MainAction::Cancel);
+            self.refresh();
+            return;
+        }
+        if self.demo {
+            // The memory script's seed image: the annotated selection as the
+            // pin and OCR helpers will receive it.
+            match self.composed() {
+                Ok(image) => {
+                    let path = output::temp_dir()
+                        .map(|dir| dir.join("selftest-annotated.png"))
+                        .unwrap_or_else(|_| {
+                            std::path::PathBuf::from("/tmp/koma/selftest-annotated.png")
+                        });
+                    match output::write_png(&image, &path) {
+                        Ok(bytes) => log::info!(
+                            "capture: selftest image {}x{} px, {bytes} bytes at {}",
+                            CGImage::width(Some(&image)),
+                            CGImage::height(Some(&image)),
+                            path.display()
+                        ),
+                        Err(e) => log::warn!("capture: selftest image: {e}"),
+                    }
+                }
+                Err(e) => log::warn!("capture: selftest compose: {e}"),
+            }
+        }
         self.refresh();
+    }
+
+    /// `--annotate`: one of every shape, spread across the selection, so the
+    /// selftest exercises the same preview + compose path a human would.
+    fn add_demo_annotations(self: &Rc<Self>, selection: Rect) {
+        use annotations::{PRESETS, Weight};
+        let w = selection.w;
+        let h = selection.h;
+        let red = Style {
+            color: PRESETS[0],
+            weight: Weight::Medium,
+        };
+        let yellow = Style {
+            color: PRESETS[1],
+            weight: Weight::Thick,
+        };
+        let blue = Style {
+            color: PRESETS[3],
+            weight: Weight::Thin,
+        };
+        let mut shapes = vec![
+            Shape::Rect {
+                rect: Rect::new(w * 0.08, h * 0.12, w * 0.28, h * 0.24),
+                style: red,
+            },
+            Shape::Ellipse {
+                rect: Rect::new(w * 0.40, h * 0.12, w * 0.20, h * 0.24),
+                style: yellow,
+            },
+            Shape::Arrow {
+                from: Point::new(w * 0.10, h * 0.60),
+                to: Point::new(w * 0.42, h * 0.46),
+                style: red,
+            },
+            Shape::Pen {
+                points: (0..60)
+                    .map(|i| {
+                        let t = i as f64 / 59.0;
+                        Point::new(
+                            w * (0.10 + 0.36 * t),
+                            h * (0.78 + 0.10 * (t * std::f64::consts::TAU * 2.0).sin()),
+                        )
+                    })
+                    .collect(),
+                style: blue,
+            },
+            Shape::Mosaic {
+                points: (0..40)
+                    .map(|i| {
+                        let t = i as f64 / 39.0;
+                        Point::new(w * (0.56 + 0.30 * t), h * (0.30 + 0.20 * t))
+                    })
+                    .collect(),
+                brush: Weight::Medium.mosaic(),
+            },
+            Shape::Text {
+                origin: Point::new(w * 0.52, h * 0.66),
+                text: "koma 标注 M2".to_owned(),
+                color: PRESETS[0],
+                size: Weight::Thick.text_size(),
+            },
+        ];
+        shapes.reverse();
+        let count = shapes.len();
+        let mut state = self.state.borrow_mut();
+        for shape in shapes {
+            state.annotations.push(shape);
+        }
+        state.revision += 1;
+        drop(state);
+        self.sync_history();
+        log::info!("capture: selftest annotations added ({count} shapes)");
     }
 
     /// A local key monitor: the overlay is a non-activating panel, and
@@ -583,30 +792,47 @@ impl Session {
         shift: bool,
         _option: bool,
     ) -> bool {
+        // While the text annotation is being typed, every key belongs to the
+        // text view and (through it) to the input method — that is what makes
+        // Chinese IME composition lossless. Only ⌘Enter (commit) and Esc
+        // (cancel) are koma's.
+        if self.state.borrow().editor.is_some() {
+            if key_code == 53 {
+                self.cancel_text();
+                return true;
+            }
+            if cmd && matches!(key_code, 36 | 76) {
+                self.commit_text();
+                return true;
+            }
+            return false;
+        }
+        let has_selection = self.state.borrow().selection.is_some();
         match key_code {
             53 => {
                 self.escape();
                 return true;
             }
             36 | 76 => {
-                if self.state.borrow().selection.is_some() {
+                if has_selection {
+                    self.commit_text();
                     let _ = self.copy_now();
                 }
                 return true;
             }
-            123 if self.state.borrow().selection.is_some() => {
+            123 if has_selection => {
                 self.nudge(if shift { -10.0 } else { -1.0 }, 0.0);
                 return true;
             }
-            124 if self.state.borrow().selection.is_some() => {
+            124 if has_selection => {
                 self.nudge(if shift { 10.0 } else { 1.0 }, 0.0);
                 return true;
             }
-            125 if self.state.borrow().selection.is_some() => {
+            125 if has_selection => {
                 self.nudge(0.0, if shift { 10.0 } else { 1.0 });
                 return true;
             }
-            126 if self.state.borrow().selection.is_some() => {
+            126 if has_selection => {
                 self.nudge(0.0, if shift { -10.0 } else { -1.0 });
                 return true;
             }
@@ -621,37 +847,73 @@ impl Session {
                     }
                 }
                 "c" => {
-                    if self.state.borrow().selection.is_some() {
+                    if has_selection {
+                        self.commit_text();
                         let _ = self.copy_now();
                     }
                 }
                 "s" => {
-                    if self.state.borrow().selection.is_some() {
+                    if has_selection {
+                        self.commit_text();
                         let _ = self.save_now();
+                    }
+                }
+                "z" if shift => self.redo(),
+                "z" => self.undo(),
+                "p" => {
+                    if let Err(e) = self.pin_now() {
+                        log::error!("pin: {e}");
                     }
                 }
                 _ => return false,
             }
             return true;
         }
-        if chars == "c" {
-            let hex = {
-                let state = self.state.borrow();
-                let Some(screen) = self.set.screen_at(state.last_pointer) else {
-                    return false;
+        match chars {
+            // WeChat-ish tool letters (P is the pin, so the brush is B).
+            "r" | "e" | "a" | "b" | "m" | "t" if has_selection => {
+                let index = match chars {
+                    "r" => 0,
+                    "e" => 1,
+                    "a" => 2,
+                    "b" => 3,
+                    "m" => 4,
+                    _ => 5,
                 };
-                let Some((px, py)) = screen.pixel_at(state.last_pointer) else {
-                    return false;
+                self.toggle_tool(index);
+                true
+            }
+            "c" => {
+                let hex = {
+                    let state = self.state.borrow();
+                    let Some(screen) = self.set.screen_at(state.last_pointer) else {
+                        return false;
+                    };
+                    let Some((px, py)) = screen.pixel_at(state.last_pointer) else {
+                        return false;
+                    };
+                    let Some(image) = state.images.get(&screen.id) else {
+                        return false;
+                    };
+                    crate::geometry::hex(crate::sc::sample_pixel(image, px, py))
                 };
-                let Some(image) = state.images.get(&screen.id) else {
-                    return false;
-                };
-                crate::geometry::hex(crate::sc::sample_pixel(image, px, py))
-            };
-            self.copy_hex(hex);
-            return true;
+                self.copy_hex(hex);
+                true
+            }
+            "o" if has_selection => {
+                if let Err(e) = self.ocr_now() {
+                    log::error!("ocr: {e}");
+                }
+                true
+            }
+            "p" if has_selection => {
+                if let Err(e) = self.pin_now() {
+                    log::error!("pin: {e}");
+                }
+                true
+            }
+            _ => false,
         }
-        false
     }
 
     // --- Pointer input ---------------------------------------------------
@@ -700,6 +962,7 @@ impl Session {
         click_count: usize,
         shift: bool,
         option: bool,
+        host: &NSView,
     ) {
         let mut state = self.state.borrow_mut();
         state.last_pointer = global;
@@ -712,11 +975,50 @@ impl Session {
                     && (at.y - global.y).abs() < 4.0
             });
         state.last_down = Some((now, global));
-        if double && state.selection.is_some() {
+        // A click anywhere else confirms the text annotation first (the text
+        // view itself is a subview, so its own clicks never reach here).
+        if state.editor.is_some() {
+            drop(state);
+            self.commit_text();
+            state = self.state.borrow_mut();
+        }
+        if double
+            && state.selection.is_some()
+            && state.tool.is_none()
+            && state.annotations.is_empty()
+        {
             drop(state);
             log::info!("capture: double-click inside the selection; copying");
             let _ = self.copy_now();
             return;
+        }
+        // With a drawing tool active the selection is frozen: a press inside
+        // it draws instead of moving/resizing the frame (WeChat behaves the
+        // same way, and it keeps one coordinate space for the annotations).
+        if let (Some(selection), Some(tool)) = (state.selection, state.tool) {
+            let local = Point::new(global.x - selection.x, global.y - selection.y);
+            let inside = local.x >= 0.0
+                && local.y >= 0.0
+                && local.x <= selection.w
+                && local.y <= selection.h;
+            if inside {
+                let anchor = Point::new(
+                    local.x.clamp(0.0, selection.w),
+                    local.y.clamp(0.0, selection.h),
+                );
+                let style = state.style;
+                if tool == Tool::Text {
+                    drop(state);
+                    self.begin_text(anchor, host);
+                    return;
+                }
+                state.draft = Some(draft_shape(tool, anchor, anchor, style, selection));
+                state.draft_version += 1;
+                state.drag = Drag::Draw { anchor };
+                drop(state);
+                self.refresh();
+                return;
+            }
         }
         let existing = state.selection;
         let origin = self
@@ -746,7 +1048,16 @@ impl Session {
                 };
             }
             _ => {
+                // A new selection has its own coordinate space: the previous
+                // annotations and the active tool go with the old one.
                 state.selection = None;
+                state.annotations.clear();
+                state.revision += 1;
+                state.tool = None;
+                state.draft = None;
+                state.draft_version += 1;
+                crate::ui::set_tool(None);
+                crate::ui::set_history(false, false);
                 self.hide_toolbar_locked(&mut state);
                 let window =
                     windows::window_at(&self.windows_list.borrow(), global, None).map(|w| w.bounds);
@@ -817,6 +1128,34 @@ impl Session {
                 let rect = self.set.clamp_to_virtual(rect.quantized(screen_scale));
                 state.selection = Some(rect);
             }
+            Drag::Draw { anchor } => {
+                let Some(selection) = state.selection else {
+                    return;
+                };
+                let tool = state.tool;
+                let style = state.style;
+                let current = Point::new(
+                    (global.x - selection.x).clamp(0.0, selection.w),
+                    (global.y - selection.y).clamp(0.0, selection.h),
+                );
+                let freehand = tool.map(|t| t.is_freehand()).unwrap_or(false);
+                if let Some(shape) = state.draft.as_mut() {
+                    match shape {
+                        Shape::Pen { points, .. } | Shape::Mosaic { points, .. } => {
+                            annotations::push_point(points, current);
+                        }
+                        Shape::Rect { rect, .. } | Shape::Ellipse { rect, .. } => {
+                            *rect = drag_rect(anchor, current, shift, option)
+                                .intersect(&Rect::new(0.0, 0.0, selection.w, selection.h));
+                        }
+                        Shape::Arrow { to, .. } => *to = current,
+                        Shape::Text { .. } => {}
+                    }
+                } else if !freehand && let Some(tool) = tool {
+                    state.draft = Some(draft_shape(tool, anchor, current, style, selection));
+                }
+                state.draft_version += 1;
+            }
             Drag::None => {}
         }
         drop(state);
@@ -827,6 +1166,25 @@ impl Session {
         let mut state = self.state.borrow_mut();
         let drag = std::mem::take(&mut state.drag);
         state.magnifier = false;
+        if matches!(drag, Drag::Draw { .. }) {
+            let mut committed = false;
+            if let Some(shape) = state.draft.take()
+                && is_drawable(&shape)
+                && state.annotations.push(shape)
+            {
+                state.revision += 1;
+                committed = true;
+            }
+            state.draft_version += 1;
+            state.phase = Phase::Ready;
+            drop(state);
+            if committed {
+                log::info!("capture: annotation committed");
+            }
+            self.sync_history();
+            self.refresh();
+            return;
+        }
         match drag {
             Drag::New { anchor, window } => {
                 let distance = (global.x - anchor.x).abs() + (global.y - anchor.y).abs();
@@ -845,7 +1203,7 @@ impl Session {
                 }
                 let _ = (shift, option);
             }
-            Drag::Move { .. } | Drag::Resize { .. } | Drag::None => {}
+            Drag::Draw { .. } | Drag::Move { .. } | Drag::Resize { .. } | Drag::None => {}
         }
         if state.selection.is_some() {
             state.phase = Phase::Ready;
@@ -877,7 +1235,16 @@ impl Session {
 
     // --- Keyboard --------------------------------------------------------
 
+    /// Esc steps back one level: typing → tool → selection → quit.
     pub fn escape(self: &Rc<Self>) {
+        if self.state.borrow().editor.is_some() {
+            self.cancel_text();
+            return;
+        }
+        if self.state.borrow().tool.is_some() {
+            self.apply_tool(None);
+            return;
+        }
         if self.state.borrow().selection.is_some() {
             self.clear_selection();
         } else {
@@ -893,8 +1260,19 @@ impl Session {
         state.hover = None;
         state.hover_label.clear();
         state.phase = Phase::Selecting;
+        state.tool = None;
+        state.draft = None;
+        state.draft_version += 1;
+        state.annotations.clear();
+        state.revision += 1;
+        if let Some(editor) = state.editor.take() {
+            editor.close();
+        }
         self.hide_toolbar_locked(&mut state);
         drop(state);
+        crate::ui::push(crate::ui::UiCommand::CloseStyles);
+        crate::ui::set_tool(None);
+        crate::ui::set_history(false, false);
         self.refresh();
     }
 
@@ -916,7 +1294,10 @@ impl Session {
         state.selection = Some(screen.frame);
         state.magnifier = false;
         state.phase = Phase::Ready;
+        state.annotations.clear();
+        state.revision += 1;
         drop(state);
+        crate::ui::set_history(false, false);
         log::info!("capture: selected the whole display");
         self.show_toolbar();
         self.refresh();
@@ -970,6 +1351,187 @@ impl Session {
         after(950, MainAction::Refresh);
     }
 
+    // --- Annotations -----------------------------------------------------
+
+    /// Pushes the undo/redo availability to the toolbar's buttons.
+    fn sync_history(&self) {
+        let state = self.state.borrow();
+        crate::ui::set_history(state.annotations.can_undo(), state.annotations.can_redo());
+    }
+
+    /// The toolbar's tool button: activate, or toggle the same tool off.
+    pub fn toggle_tool(self: &Rc<Self>, index: u8) {
+        self.commit_text();
+        let Some(tool) = Tool::ALL.get(index as usize).copied() else {
+            return;
+        };
+        if self.state.borrow().selection.is_none() {
+            return;
+        }
+        let next = if self.state.borrow().tool == Some(tool) {
+            None
+        } else {
+            Some(tool)
+        };
+        self.apply_tool(next);
+    }
+
+    /// Sets (or clears) the active tool and shows/hides the style bar with
+    /// it. Clearing the tool keeps the selection and its annotations.
+    fn apply_tool(self: &Rc<Self>, tool: Option<Tool>) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.tool = tool;
+            state.draft = None;
+            state.draft_version += 1;
+        }
+        log::info!("capture: tool {}", tool.map(|t| t.label()).unwrap_or("off"));
+        crate::ui::set_tool(tool.map(|t| t as u8));
+        self.refresh_styles();
+        self.refresh();
+    }
+
+    /// The style bar follows the toolbar: open it when a tool is active,
+    /// close it otherwise, and move it when the toolbar moves.
+    fn refresh_styles(&self) {
+        let (tool, style, toolbar) = {
+            let state = self.state.borrow();
+            (state.tool, state.style, state.toolbar_frame)
+        };
+        let Some(tool) = tool else {
+            crate::ui::push(crate::ui::UiCommand::CloseStyles);
+            return;
+        };
+        let Some(toolbar) = toolbar else {
+            crate::ui::push(crate::ui::UiCommand::CloseStyles);
+            return;
+        };
+        let Some(screen) = self.set.dominant_screen(toolbar).cloned() else {
+            return;
+        };
+        let origin = styles_origin(toolbar, screen.frame);
+        crate::ui::push(crate::ui::UiCommand::OpenStyles {
+            x: origin.x,
+            y: origin.y,
+            w: STYLES_SIZE.0,
+            h: STYLES_SIZE.1,
+            width: style.weight.index() as u8,
+            color: preset_index(style.color),
+        });
+        let _ = tool;
+    }
+
+    pub fn set_weight(self: &Rc<Self>, index: u8) {
+        let weight = Weight::from_index(index as usize);
+        self.state.borrow_mut().style.weight = weight;
+        log::info!("capture: weight {}", weight.label());
+        self.refresh();
+    }
+
+    pub fn set_color(self: &Rc<Self>, index: u8) {
+        let color = annotations::PRESETS
+            .get(index as usize)
+            .copied()
+            .unwrap_or(annotations::DEFAULT_COLOR);
+        self.state.borrow_mut().style.color = color;
+        log::info!("capture: colour {}", color.css());
+        self.refresh();
+    }
+
+    pub fn undo(self: &Rc<Self>) {
+        self.commit_text();
+        let mut state = self.state.borrow_mut();
+        if state.annotations.undo().is_some() {
+            state.revision += 1;
+            drop(state);
+            log::info!("capture: undo");
+            self.sync_history();
+            self.refresh();
+        }
+    }
+
+    pub fn redo(self: &Rc<Self>) {
+        self.commit_text();
+        let mut state = self.state.borrow_mut();
+        if state.annotations.redo().is_some() {
+            state.revision += 1;
+            drop(state);
+            log::info!("capture: redo");
+            self.sync_history();
+            self.refresh();
+        }
+    }
+
+    /// Opens the borderless text view at `local` (selection-local points).
+    fn begin_text(self: &Rc<Self>, local: Point, host: &NSView) {
+        self.commit_text();
+        let (selection, display, style) = {
+            let state = self.state.borrow();
+            let Some(selection) = state.selection else {
+                return;
+            };
+            let Some(display) = self.set.dominant_screen(selection).cloned() else {
+                return;
+            };
+            (selection, display, state.style)
+        };
+        let view_point = Point::new(
+            local.x + selection.x - display.frame.x,
+            local.y + selection.y - display.frame.y,
+        );
+        match text_input::Editor::open(host, view_point, local, style) {
+            Some(editor) => {
+                self.state.borrow_mut().editor = Some(editor);
+                log::info!("capture: text editor at ({:.0}, {:.0})", local.x, local.y);
+            }
+            None => log::warn!("capture: cannot open the text editor"),
+        }
+    }
+
+    /// Confirms the text annotation (⌘Enter or a click outside).
+    pub fn commit_text(self: &Rc<Self>) {
+        let editor = { self.state.borrow_mut().editor.take() };
+        let Some(editor) = editor else {
+            return;
+        };
+        // Resigning first responder commits the input method's marked text
+        // into the view before `text()` reads it.
+        editor.close();
+        let text = editor.text();
+        let origin = editor.origin;
+        let style = editor.style;
+        drop(editor);
+        let text = text.trim_end().to_string();
+        if text.trim().is_empty() {
+            self.refresh();
+            return;
+        }
+        let shape = Shape::Text {
+            origin,
+            text,
+            color: style.color,
+            size: style.weight.text_size(),
+        };
+        let mut state = self.state.borrow_mut();
+        if state.annotations.push(shape) {
+            state.revision += 1;
+        }
+        drop(state);
+        log::info!("capture: text annotation committed");
+        self.sync_history();
+        self.refresh();
+    }
+
+    /// Esc while typing: drop the editor and the text in it.
+    pub fn cancel_text(self: &Rc<Self>) {
+        let editor = { self.state.borrow_mut().editor.take() };
+        if let Some(editor) = editor {
+            editor.close();
+            log::info!("capture: text annotation cancelled");
+            self.refresh();
+        }
+    }
+
     // --- Toolbar ---------------------------------------------------------
 
     fn hide_toolbar_locked(&self, state: &mut State) {
@@ -977,6 +1539,8 @@ impl Session {
             crate::ui::push(crate::ui::UiCommand::CloseToolbar);
         }
         state.toolbar_open = false;
+        state.toolbar_frame = None;
+        crate::ui::push(crate::ui::UiCommand::CloseStyles);
     }
 
     /// Shows the toolbar under the selection (or above/inside when the
@@ -993,6 +1557,8 @@ impl Session {
             (rect, screen)
         };
         let origin = toolbar_origin(rect, screen.frame, TOOLBAR_SIZE, 8.0);
+        let frame = Rect::new(origin.x, origin.y, TOOLBAR_SIZE.0, TOOLBAR_SIZE.1);
+        self.state.borrow_mut().toolbar_frame = Some(frame);
         if self.state.borrow().toolbar_open {
             crate::ui::push(crate::ui::UiCommand::MoveToolbar {
                 x: origin.x,
@@ -1008,6 +1574,8 @@ impl Session {
             self.state.borrow_mut().toolbar_open = true;
             log::info!("capture: toolbar at ({:.0}, {:.0})", origin.x, origin.y);
         }
+        self.refresh_styles();
+        after(60, MainAction::RaisePopups);
     }
 
     fn position_toolbar(&self) {
@@ -1017,11 +1585,21 @@ impl Session {
             return;
         };
         let origin = toolbar_origin(rect, screen.frame, TOOLBAR_SIZE, 8.0);
-        if state.toolbar_open {
+        let frame = Rect::new(origin.x, origin.y, TOOLBAR_SIZE.0, TOOLBAR_SIZE.1);
+        drop(state);
+        self.state.borrow_mut().toolbar_frame = Some(frame);
+        if self.state.borrow().toolbar_open {
             crate::ui::push(crate::ui::UiCommand::MoveToolbar {
                 x: origin.x,
                 y: origin.y,
             });
+            if let Some(screen) = self.set.dominant_screen(rect).cloned() {
+                let styles = styles_origin(frame, screen.frame);
+                crate::ui::push(crate::ui::UiCommand::MoveStyles {
+                    x: styles.x,
+                    y: styles.y,
+                });
+            }
         }
     }
 
@@ -1048,7 +1626,7 @@ impl Session {
                 Some(output::FrozenDisplay { screen, image })
             })
             .collect();
-        output::compose(selection, &displays)
+        output::compose(selection, &displays, state.annotations.shapes())
     }
 
     pub fn copy_now(self: &Rc<Self>) -> Result<(), String> {
@@ -1093,6 +1671,65 @@ impl Session {
         crate::ui::push(crate::ui::UiCommand::Quit);
         Ok(())
     }
+
+    /// OCR of the annotated selection in a helper of its own: this process
+    /// exits with the frozen frame, the recognition happens in a few-MiB
+    /// process that owns only the crop.
+    pub fn ocr_now(self: &Rc<Self>) -> Result<(), String> {
+        self.commit_text();
+        let image = self.composed()?;
+        let child = ocr_app::spawn_for_image(&image, "shot")
+            .map_err(|e| format!("cannot start the OCR helper: {e}"))?;
+        let (w, h) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+        log::info!(
+            "capture: OCR helper spawned (pid {}) for {w}x{h} px; quitting",
+            child.id()
+        );
+        crate::ui::push(crate::ui::UiCommand::CloseOverlays);
+        crate::ui::push(crate::ui::UiCommand::Quit);
+        Ok(())
+    }
+
+    /// Pins the annotated selection as its own always-on-top window process.
+    /// The capture helper (frozen frame, overlay, NSH) exits immediately, so
+    /// a pin costs a few MiB instead of a whole capture session.
+    pub fn pin_now(self: &Rc<Self>) -> Result<(), String> {
+        self.commit_text();
+        let image = self.composed()?;
+        let selection = self
+            .state
+            .borrow()
+            .selection
+            .ok_or_else(|| "no selection".to_owned())?;
+        let path = output::pin_png(&image)?;
+        let exe =
+            std::env::current_exe().map_err(|e| format!("cannot find koma's executable: {e}"))?;
+        let child = std::process::Command::new(exe)
+            .arg("--pin")
+            .arg(&path)
+            .arg("--x")
+            .arg(format!("{:.3}", selection.x))
+            .arg("--y")
+            .arg(format!("{:.3}", selection.y))
+            .arg("--w")
+            .arg(format!("{:.3}", selection.w))
+            .arg("--h")
+            .arg(format!("{:.3}", selection.h))
+            .spawn()
+            .map_err(|e| format!("cannot start the pin helper: {e}"))?;
+        let (w, h) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+        log::info!(
+            "capture: pin helper spawned (pid {}) {w}x{h} px at ({:.0}, {:.0}) {:.0}x{:.0} pt; quitting",
+            child.id(),
+            selection.x,
+            selection.y,
+            selection.w,
+            selection.h
+        );
+        crate::ui::push(crate::ui::UiCommand::CloseOverlays);
+        crate::ui::push(crate::ui::UiCommand::Quit);
+        Ok(())
+    }
 }
 
 fn screen_scale(set: &ScreenSet, global: Point) -> f64 {
@@ -1107,11 +1744,87 @@ fn size_label(rect: Rect, scale: f64) -> String {
     )
 }
 
-/// NSH's native, HUD-material toolbar. Enabled actions are M1; the
-/// annotation group is the M2 slot. Every action hops to the main thread:
+/// The line under the toolbar: three weights and the six preset colours.
+/// It carries its own signals, so clicking a swatch highlights it without a
+/// round trip through the main thread (the main thread is told either way).
+pub(crate) fn style_panel() -> impl IntoElement {
+    let initial = crate::ui::initial_style();
+    let width = signal(initial.0);
+    let color = signal(initial.1);
+    let mut row = view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded(px(10.0))
+        .bg(rgba(0x1c1c1eeb))
+        .border_1()
+        .border_color(rgba(0xffffff26));
+    for (index, weight) in Weight::ALL.iter().enumerate() {
+        let index = index as u8;
+        let current = *weight;
+        row = row.child(
+            button()
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .bg(move || {
+                    if width.get() == index {
+                        AdaptiveColor::from(rgba(0x2f7cf6d9))
+                    } else {
+                        AdaptiveColor::from(rgba(0xffffff12))
+                    }
+                })
+                .active(|s| s.bg(rgba(0xffffff2b)))
+                .on_press(move || {
+                    width.set(index);
+                    dispatch(MainAction::Width(index));
+                })
+                .child(
+                    text(current.label())
+                        .text_size(px(11.0))
+                        .text_color(rgba(0xfffffff2)),
+                ),
+        );
+    }
+    row = row.child(view().w(px(1.0)).h(px(20.0)).bg(rgba(0xffffff2e)));
+    for (index, preset) in annotations::PRESETS.iter().enumerate() {
+        let index = index as u8;
+        let rgb = (preset.r, preset.g, preset.b);
+        let chip = rgba(0xff000000 | (rgb.0 as u32) << 16 | (rgb.1 as u32) << 8 | rgb.2 as u32);
+        row = row.child(
+            button()
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(10.0))
+                .bg(chip)
+                .border_2()
+                .border_color(move || {
+                    if color.get() == index {
+                        AdaptiveColor::from(rgba(0x2f7cf6ff))
+                    } else {
+                        AdaptiveColor::from(rgba(0xffffff33))
+                    }
+                })
+                .on_press(move || {
+                    color.set(index);
+                    dispatch(MainAction::Color(index));
+                }),
+        );
+    }
+    row
+}
+
+/// NSH's native, HUD-material toolbar: annotation tools, history, and the
+/// actions that leave the helper. Every action hops to the main thread:
 /// NSH's `on_press` runs in the engine.
 pub(crate) fn toolbar() -> impl IntoElement {
-    view()
+    let can_undo = signal(false);
+    let can_redo = signal(false);
+    let tool = signal(u8::MAX);
+    crate::ui::register_signals(can_undo, can_redo, tool);
+    let mut row = view()
         .flex_row()
         .items_center()
         .gap_1()
@@ -1120,49 +1833,271 @@ pub(crate) fn toolbar() -> impl IntoElement {
         .rounded(px(12.0))
         .bg(rgba(0x1c1c1eeb))
         .border_1()
-        .border_color(rgba(0xffffff26))
-        .child(tool_button("复制", true, || dispatch(MainAction::Copy)))
-        .child(tool_button("保存", true, || dispatch(MainAction::Save)))
-        .child(tool_button("临时 + 路径", true, || {
-            dispatch(MainAction::Temp)
-        }))
-        .child(tool_button("取消", true, || dispatch(MainAction::Cancel)))
+        .border_color(rgba(0xffffff26));
+    for (index, entry) in Tool::ALL.iter().enumerate() {
+        let index = index as u8;
+        let entry = *entry;
+        row = row.child(
+            button()
+                .px_2()
+                .py_1()
+                .rounded(px(7.0))
+                .bg(move || {
+                    if tool.get() == index {
+                        AdaptiveColor::from(rgba(0x2f7cf6d9))
+                    } else {
+                        AdaptiveColor::from(rgba(0xffffff12))
+                    }
+                })
+                .active(|s| s.bg(rgba(0xffffff2b)))
+                .on_press(move || dispatch(MainAction::Tool(index)))
+                .child(
+                    text(entry.glyph())
+                        .text_size(px(14.0))
+                        .text_color(rgba(0xfffffff2)),
+                ),
+        );
+    }
+    row = row
         .child(view().w(px(1.0)).h(px(22.0)).mx_1().bg(rgba(0xffffff2e)))
         .child(
-            text("标注")
-                .text_size(px(11.0))
-                .text_color(rgba(0xffffff80)),
+            button()
+                .px_2()
+                .py_1()
+                .rounded(px(7.0))
+                .bg(rgba(0xffffff12))
+                .active(|s| s.bg(rgba(0xffffff2b)))
+                .opacity(move || if can_undo.get() { 1.0_f32 } else { 0.4 })
+                .on_press(|| dispatch(MainAction::Undo))
+                .child(text("↶").text_size(px(14.0)).text_color(rgba(0xfffffff2))),
         )
         .child(
-            text("▢  ○  ↗  ✎  ▦  T  ↩")
-                .text_size(px(13.0))
-                .text_color(rgba(0xffffff4d)),
+            button()
+                .px_2()
+                .py_1()
+                .rounded(px(7.0))
+                .bg(rgba(0xffffff12))
+                .active(|s| s.bg(rgba(0xffffff2b)))
+                .opacity(move || if can_redo.get() { 1.0_f32 } else { 0.4 })
+                .on_press(|| dispatch(MainAction::Redo))
+                .child(text("↷").text_size(px(14.0)).text_color(rgba(0xfffffff2))),
         )
-        .child(text("M2").text_size(px(9.0)).text_color(rgba(0xffffff40)))
+        .child(view().w(px(1.0)).h(px(22.0)).mx_1().bg(rgba(0xffffff2e)))
+        .child(tool_button("OCR  O", || dispatch(MainAction::Ocr)))
+        .child(tool_button("贴图  P", || dispatch(MainAction::Pin)))
+        .child(tool_button("复制", || dispatch(MainAction::Copy)))
+        .child(tool_button("保存", || dispatch(MainAction::Save)))
+        .child(tool_button("临时", || dispatch(MainAction::Temp)))
+        .child(tool_button("取消", || dispatch(MainAction::Cancel)));
+    row
 }
 
-fn tool_button(
-    label: &'static str,
-    enabled: bool,
-    action: impl Fn() + 'static,
-) -> impl IntoElement {
-    let mut b = button()
-        .px_3()
+fn tool_button(label: &'static str, action: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .px_2()
         .py_1()
         .rounded(px(7.0))
-        .bg(rgba(0xffffff14))
-        .active(|s| s.bg(rgba(0xffffff2b)));
-    if enabled {
-        b = b.on_press(action);
-    } else {
-        b = b.opacity(0.35);
+        .bg(rgba(0xffffff12))
+        .active(|s| s.bg(rgba(0xffffff2b)))
+        .on_press(action)
+        .child(text(label).text_size(px(12.0)).text_color(rgba(0xfffffff2)))
+}
+
+/// A fresh draft for `tool` as the pointer moves from `anchor` to `current`
+/// (both selection-local points). Text never has a draft: it is created by
+/// the editor on commit.
+fn draft_shape(tool: Tool, anchor: Point, current: Point, style: Style, selection: Rect) -> Shape {
+    let bounds = Rect::new(0.0, 0.0, selection.w, selection.h);
+    match tool {
+        Tool::Rect => Shape::Rect {
+            rect: Rect::from_points(anchor, current).intersect(&bounds),
+            style,
+        },
+        Tool::Ellipse => Shape::Ellipse {
+            rect: Rect::from_points(anchor, current).intersect(&bounds),
+            style,
+        },
+        Tool::Arrow => Shape::Arrow {
+            from: anchor,
+            to: current,
+            style,
+        },
+        Tool::Pen => Shape::Pen {
+            points: vec![anchor],
+            style,
+        },
+        Tool::Mosaic => Shape::Mosaic {
+            points: vec![anchor],
+            brush: style.weight.mosaic(),
+        },
+        Tool::Text => Shape::Text {
+            origin: anchor,
+            text: String::new(),
+            color: style.color,
+            size: style.weight.text_size(),
+        },
     }
-    b.child(text(label).text_size(px(12.0)).text_color(rgba(0xfffffff2)))
+}
+
+/// Whether a finished drag is worth committing (a click with the rect tool
+/// is not a rectangle).
+fn is_drawable(shape: &Shape) -> bool {
+    match shape {
+        Shape::Rect { rect, .. } | Shape::Ellipse { rect, .. } => rect.w >= 1.5 && rect.h >= 1.5,
+        Shape::Arrow { from, to, .. } => (to.x - from.x).hypot(to.y - from.y) >= 3.0,
+        Shape::Pen { points, .. } => !points.is_empty(),
+        Shape::Mosaic { points, .. } => !points.is_empty(),
+        Shape::Text { text, .. } => !text.trim().is_empty(),
+    }
+}
+
+/// Where the style bar goes: under the toolbar, above it when the screen
+/// ends, right-aligned with the toolbar's trailing edge.
+fn styles_origin(toolbar: Rect, screen: Rect) -> Point {
+    let below = toolbar.bottom() + STYLES_GAP;
+    let y = if below + STYLES_SIZE.1 <= screen.bottom() - 4.0 {
+        below
+    } else {
+        (toolbar.y - STYLES_GAP - STYLES_SIZE.1).max(screen.y + 4.0)
+    };
+    let x = (toolbar.right() - STYLES_SIZE.0).clamp(
+        screen.x + 4.0,
+        (screen.right() - STYLES_SIZE.0 - 4.0).max(screen.x + 4.0),
+    );
+    Point::new(x, y)
+}
+
+/// The index of a preset colour (for the style bar's initial highlight).
+fn preset_index(color: annotations::Color) -> u8 {
+    annotations::PRESETS
+        .iter()
+        .position(|preset| *preset == color)
+        .unwrap_or(0) as u8
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn a_style() -> Style {
+        Style {
+            color: annotations::PRESETS[3],
+            weight: Weight::Thin,
+        }
+    }
+
+    #[test]
+    fn a_drag_builds_the_shape_its_tool_asks_for() {
+        let selection = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let style = a_style();
+        let anchor = Point::new(20.0, 30.0);
+        let current = Point::new(80.0, 90.0);
+        match draft_shape(Tool::Rect, anchor, current, style, selection) {
+            Shape::Rect { rect, style: s } => {
+                assert_eq!(rect, Rect::new(20.0, 30.0, 60.0, 60.0));
+                assert_eq!(s, style);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            draft_shape(Tool::Ellipse, anchor, current, style, selection),
+            Shape::Ellipse { .. }
+        ));
+        match draft_shape(Tool::Arrow, anchor, current, style, selection) {
+            Shape::Arrow { from, to, .. } => {
+                assert_eq!(from, anchor);
+                assert_eq!(to, current);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Freehand tools start with the press point; mosaic takes the
+        // weight's block size.
+        match draft_shape(Tool::Pen, anchor, current, style, selection) {
+            Shape::Pen { points, .. } => assert_eq!(points, vec![anchor]),
+            other => panic!("{other:?}"),
+        }
+        match draft_shape(Tool::Mosaic, anchor, current, style, selection) {
+            Shape::Mosaic { points, brush } => {
+                assert_eq!(points, vec![anchor]);
+                assert_eq!(brush, Weight::Thin.mosaic());
+            }
+            other => panic!("{other:?}"),
+        }
+        // A draft is clamped to the selection: a drag past the edge does not
+        // draw outside the copied area.
+        match draft_shape(
+            Tool::Rect,
+            anchor,
+            Point::new(-50.0, 500.0),
+            style,
+            selection,
+        ) {
+            Shape::Rect { rect, .. } => {
+                assert_eq!(rect.x, 0.0);
+                assert_eq!(rect.bottom(), 100.0);
+                assert!(rect.right() <= 200.0);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_click_is_not_worth_committing() {
+        let selection = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let style = a_style();
+        let at = Point::new(10.0, 10.0);
+        assert!(!is_drawable(&draft_shape(
+            Tool::Rect,
+            at,
+            at,
+            style,
+            selection
+        )));
+        assert!(!is_drawable(&draft_shape(
+            Tool::Arrow,
+            at,
+            at,
+            style,
+            selection
+        )));
+        assert!(is_drawable(&draft_shape(
+            Tool::Pen,
+            at,
+            at,
+            style,
+            selection
+        )));
+        assert!(is_drawable(&draft_shape(
+            Tool::Rect,
+            at,
+            Point::new(40.0, 40.0),
+            style,
+            selection
+        )));
+    }
+
+    #[test]
+    fn the_style_bar_hugs_the_toolbar() {
+        let screen = Rect::new(0.0, 0.0, 1800.0, 1169.0);
+        let toolbar = Rect::new(600.0, 400.0, TOOLBAR_SIZE.0, TOOLBAR_SIZE.1);
+        let p = styles_origin(toolbar, screen);
+        // Right-aligned with the toolbar, just below it.
+        assert_eq!(p.x + STYLES_SIZE.0, toolbar.right());
+        assert_eq!(p.y, toolbar.bottom() + STYLES_GAP);
+        // Near the bottom of the screen it flips above the toolbar.
+        let low = Rect::new(600.0, 1169.0 - 60.0, TOOLBAR_SIZE.0, TOOLBAR_SIZE.1);
+        let p = styles_origin(low, screen);
+        assert!(p.y + STYLES_SIZE.1 <= low.y);
+        assert!(p.y >= screen.y);
+    }
+
+    #[test]
+    fn preset_colours_round_trip_to_their_index() {
+        for (index, preset) in annotations::PRESETS.iter().enumerate() {
+            assert_eq!(preset_index(*preset), index as u8);
+        }
+        assert_eq!(preset_index(annotations::Color::rgb(1, 2, 3)), 0);
+    }
 
     #[test]
     fn size_labels_use_physical_pixels() {

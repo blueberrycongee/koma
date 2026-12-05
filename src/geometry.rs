@@ -90,6 +90,19 @@ impl Rect {
         Rect::new(x, y, r - x, b - y)
     }
 
+    /// Grows the rectangle by `d` points on every side (negative values
+    /// shrink it around its centre, never past empty).
+    pub fn expanded(&self, d: f64) -> Rect {
+        let w = (self.w + d * 2.0).max(0.0);
+        let h = (self.h + d * 2.0).max(0.0);
+        Rect::new(
+            self.x + (self.w - w) / 2.0,
+            self.y + (self.h - h) / 2.0,
+            w,
+            h,
+        )
+    }
+
     /// Snaps every edge of `self` to the nearest edge in `targets` when it
     /// is within `tolerance` points.
     pub fn snap_edges(&self, targets: &[Rect], tolerance: f64) -> Rect {
@@ -271,11 +284,13 @@ pub struct ScreenSet {
 impl ScreenSet {
     /// Converts an AppKit global point (primary display's bottom-left
     /// origin, y up) to the top-left space used everywhere else.
+    #[allow(dead_code)]
     pub fn from_appkit(&self, p: Point) -> Point {
         Point::new(p.x, self.primary_height - p.y)
     }
 
     /// The inverse: top-left global to AppKit global.
+    #[allow(dead_code)]
     pub fn to_appkit(&self, p: Point) -> Point {
         Point::new(p.x, self.primary_height - p.y)
     }
@@ -614,6 +629,63 @@ pub fn magnifier_sample(
 
 pub fn hex(rgb: (u8, u8, u8)) -> String {
     format!("#{:02X}{:02X}{:02X}", rgb.0, rgb.1, rgb.2)
+}
+
+// --- Pin (floating screenshot) geometry -----------------------------------
+
+/// A pin may shrink to a fifth of its natural size…
+pub const PIN_MIN_SCALE: f64 = 0.2;
+/// …and grow to four times it.
+pub const PIN_MAX_SCALE: f64 = 4.0;
+
+/// The zoom factor a scroll event asks for. `delta` is AppKit's scrolling
+/// delta (positive = up = zoom in); the exponential keeps every notch the
+/// same ratio, so zooming feels linear to the hand. Never无极 beyond the
+/// clamp, so holding the wheel cannot run away.
+pub fn pin_scale_step(scale: f64, delta: f64) -> f64 {
+    (scale * (delta * 0.02).exp()).clamp(PIN_MIN_SCALE, PIN_MAX_SCALE)
+}
+
+/// Rescales a pin window from `current` to `scale × natural`, keeping the
+/// point under `anchor` (top-left global points) fixed. Zooming around the
+/// cursor is what makes a pin feel like a lens instead of a resize.
+pub fn pin_zoom(natural: Rect, current: Rect, anchor: Point, scale: f64) -> (Rect, f64) {
+    let scale = scale.clamp(PIN_MIN_SCALE, PIN_MAX_SCALE);
+    let w = (natural.w * scale).max(1.0);
+    let h = (natural.h * scale).max(1.0);
+    let rx = if current.w > 0.0 {
+        ((anchor.x - current.x) / current.w).clamp(-1.0, 2.0)
+    } else {
+        0.5
+    };
+    let ry = if current.h > 0.0 {
+        ((anchor.y - current.y) / current.h).clamp(-1.0, 2.0)
+    } else {
+        0.5
+    };
+    (Rect::new(anchor.x - rx * w, anchor.y - ry * h, w, h), scale)
+}
+
+/// The scale a pin window is showing, given its natural size.
+#[allow(dead_code)]
+pub fn pin_scale(natural: Rect, frame: Rect) -> f64 {
+    if natural.w <= 0.0 {
+        return 1.0;
+    }
+    (frame.w / natural.w).clamp(PIN_MIN_SCALE, PIN_MAX_SCALE)
+}
+
+/// Nudges `frame` so at least `min_visible` points of it stay inside
+/// `bounds` (a pin dragged or zoomed off the screen would otherwise be
+/// unreachable).
+pub fn keep_visible(frame: Rect, bounds: Rect, min_visible: f64) -> Rect {
+    let min_x = bounds.x - frame.w + min_visible;
+    let max_x = bounds.right() - min_visible;
+    let min_y = bounds.y - frame.h + min_visible;
+    let max_y = bounds.bottom() - min_visible;
+    let x = frame.x.clamp(min_x.min(max_x), max_x.max(min_x));
+    let y = frame.y.clamp(min_y.min(max_y), max_y.max(min_y));
+    Rect::new(x, y, frame.w, frame.h)
 }
 
 #[cfg(test)]
@@ -960,5 +1032,87 @@ mod tests {
     #[test]
     fn hex_is_uppercase_rrggbb() {
         assert_eq!(hex((0, 127, 255)), "#007FFF");
+    }
+
+    #[test]
+    fn expanded_grows_every_side_and_never_goes_negative() {
+        let r = Rect::new(10.0, 20.0, 30.0, 40.0);
+        assert_eq!(r.expanded(5.0), Rect::new(5.0, 15.0, 40.0, 50.0));
+        assert_eq!(r.expanded(-100.0), Rect::new(25.0, 40.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn pin_zoom_clamps_to_twenty_and_four_hundred_percent() {
+        let natural = Rect::new(100.0, 200.0, 400.0, 300.0);
+        let (frame, scale) = pin_zoom(natural, natural, natural.center(), 9.0);
+        assert_eq!(scale, PIN_MAX_SCALE);
+        assert_eq!(frame.w, 1600.0);
+        assert_eq!(frame.h, 1200.0);
+        let (frame, scale) = pin_zoom(natural, natural, natural.center(), 0.01);
+        assert_eq!(scale, PIN_MIN_SCALE);
+        assert_eq!(frame.w, 80.0);
+        assert!(frame.h > 0.0);
+        // Aspect ratio is preserved at every step.
+        for step in [0.3, 0.7, 1.0, 2.5, 3.9] {
+            let (frame, _) = pin_zoom(natural, natural, natural.center(), step);
+            approx(frame.w / frame.h, natural.w / natural.h);
+        }
+    }
+
+    #[test]
+    fn pin_zoom_keeps_the_point_under_the_cursor() {
+        let natural = Rect::new(100.0, 200.0, 400.0, 300.0);
+        let cursor = Point::new(150.0, 260.0);
+        // Zoom in 2×: the cursor stays on the same relative spot.
+        let (frame, scale) = pin_zoom(natural, natural, cursor, 2.0);
+        assert_eq!(scale, 2.0);
+        let rel_x = (cursor.x - frame.x) / frame.w;
+        let rel_y = (cursor.y - frame.y) / frame.h;
+        approx(rel_x, 0.125);
+        approx(rel_y, 0.2);
+        // And back out: the frame returns to the natural rectangle.
+        let (back, scale) = pin_zoom(natural, frame, cursor, 1.0);
+        approx(scale, 1.0);
+        approx(back.x, natural.x);
+        approx(back.y, natural.y);
+        approx(back.w, natural.w);
+        approx(back.h, natural.h);
+    }
+
+    #[test]
+    fn pin_scroll_steps_are_bounded_and_monotonic() {
+        let mut scale = 1.0;
+        for _ in 0..200 {
+            scale = pin_scale_step(scale, 3.0);
+        }
+        assert_eq!(scale, PIN_MAX_SCALE);
+        for _ in 0..200 {
+            scale = pin_scale_step(scale, -3.0);
+        }
+        assert_eq!(scale, PIN_MIN_SCALE);
+        assert!(pin_scale_step(1.0, 1.0) > 1.0);
+        assert!(pin_scale_step(1.0, -1.0) < 1.0);
+        approx(pin_scale_step(1.0, 0.0), 1.0);
+        // A 400 pt pin at 125 % reports the same scale.
+        approx(
+            pin_scale(
+                Rect::new(0.0, 0.0, 400.0, 300.0),
+                Rect::new(0.0, 0.0, 500.0, 375.0),
+            ),
+            1.25,
+        );
+    }
+
+    #[test]
+    fn a_pin_never_leaves_the_screen_entirely() {
+        let bounds = Rect::new(0.0, 0.0, 1800.0, 1169.0);
+        let frame = Rect::new(1700.0, 1100.0, 400.0, 300.0);
+        let kept = keep_visible(frame, bounds, 40.0);
+        assert!(kept.right() >= 40.0);
+        assert!(kept.bottom() >= 40.0);
+        assert!(kept.x <= bounds.right() - 40.0);
+        assert!(kept.y <= bounds.bottom() - 40.0);
+        let inside = Rect::new(100.0, 100.0, 200.0, 200.0);
+        assert_eq!(keep_visible(inside, bounds, 40.0), inside);
     }
 }

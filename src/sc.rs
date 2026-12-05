@@ -296,7 +296,7 @@ pub fn synthetic_frame(width: u32, height: u32) -> Option<CFRetained<CGImage>> {
             CGContext::fill_rect(
                 Some(&ctx),
                 objc2_core_foundation::CGRect::new(
-                    objc2_core_foundation::CGPoint::new(0.0, height as f64 * t / 8.0),
+                    objc2_core_foundation::CGPoint::new(0.0, height as f64 * t),
                     objc2_core_foundation::CGSize::new(width as f64, height as f64 / 8.0 + 1.0),
                 ),
             );
@@ -316,10 +316,50 @@ pub fn synthetic_frame(width: u32, height: u32) -> Option<CFRetained<CGImage>> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn permission_calls_do_not_crash() {
         // Preflight is safe to call anywhere and answers a bool; the
         // request call is deliberately not made in tests.
         let _ = super::preflight();
+    }
+
+    /// The synthetic frame (the TCC-free path the selftest and the memory
+    /// script use) must be fully opaque: a half-empty frame would silently
+    /// make every composed image transparent in its empty part.
+    #[test]
+    fn synthetic_frames_are_opaque_everywhere() {
+        let frame = synthetic_frame(40, 20).expect("synthetic frame");
+        let space = CGColorSpace::new_device_rgb().expect("rgb");
+        let info = objc2_core_graphics::CGImageAlphaInfo::PremultipliedLast.0
+            | objc2_core_graphics::CGImageByteOrderInfo::Order32Big.0;
+        let ctx = unsafe {
+            CGBitmapContextCreate(std::ptr::null_mut(), 40, 20, 8, 160, Some(&space), info)
+        }
+        .expect("context");
+        CGContext::draw_image(
+            Some(&ctx),
+            objc2_core_foundation::CGRect::new(
+                objc2_core_foundation::CGPoint::new(0.0, 0.0),
+                objc2_core_foundation::CGSize::new(40.0, 20.0),
+            ),
+            Some(&frame),
+        );
+        let data = objc2_core_graphics::CGBitmapContextGetData(Some(&ctx)) as *const u8;
+        assert!(!data.is_null());
+        for y in 0..20usize {
+            for x in 0..40usize {
+                let offset = y * 160 + x * 4;
+                // SAFETY: our own 40 × 20 RGBA context.
+                let alpha = unsafe { *data.add(offset + 3) };
+                assert_eq!(alpha, 255, "pixel ({x}, {y}) is transparent");
+            }
+        }
+        // The bands differ: the frame is not a single flat colour.
+        let top = unsafe { (*data, *data.add(1), *data.add(2)) };
+        let row = 19 * 160;
+        let bottom = unsafe { (*data.add(row), *data.add(row + 1), *data.add(row + 2)) };
+        assert_ne!(top, bottom);
     }
 }

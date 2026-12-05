@@ -1,0 +1,583 @@
+//! CoreGraphics/CoreText drawing for annotations: one implementation of
+//! "what a shape looks like", used both by the on-screen layers and by the
+//! exported bitmap.
+//!
+//! Vector shapes are stored once as a `CGPath` in selection points; the
+//! preview hands the transformed path to a `CAShapeLayer`, the exporter
+//! concatenates [`ViewTransform`]'s matrix on the bitmap context and fills
+//! the same path. Text is laid out by CoreText into a small `CGImage` at the
+//! target scale (preview: the display's scale, export: the output scale),
+//! and mosaic blocks are the frozen frame downscaled to one pixel per
+//! block. Nothing here keeps a second full-screen buffer.
+
+use objc2_core_foundation::{
+    CFMutableAttributedString, CFRange, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
+    CGInterpolationQuality, CGLineCap, CGLineJoin, CGPath,
+};
+use objc2_core_text::{
+    CTFont, CTFontUIFontType, CTLine, kCTFontAttributeName, kCTForegroundColorAttributeName,
+};
+
+use crate::annotations::{Color, Paint, Shape, ViewTransform, mosaic_blocks, transform_path};
+use crate::geometry::{Point, Rect, Screen};
+
+/// Text is clamped so a runaway paste cannot ask for a gigapixel bitmap.
+const MAX_TEXT_PIXELS: u32 = 4096;
+
+/// A rendered piece of text: pixels plus its size in points.
+pub struct TextImage {
+    pub image: CFRetained<CGImage>,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// The frozen pixels a mosaic stroke samples, and where the selection sits
+/// on that display.
+pub struct Source<'a> {
+    pub image: &'a CGImage,
+    pub screen: &'a Screen,
+    pub selection: Rect,
+}
+
+impl Source<'_> {
+    /// The selection's top-left in the frozen frame's pixels.
+    fn origin_px(&self, scale: f64) -> Point {
+        Point::new(
+            (self.selection.x - self.screen.frame.x) * scale,
+            (self.selection.y - self.screen.frame.y) * scale,
+        )
+    }
+}
+
+/// One block-grid bitmap: one pixel per block, to be drawn enlarged with no
+/// interpolation (crisp mosaic squares).
+pub struct MosaicImage {
+    pub image: CFRetained<CGImage>,
+    pub cols: u32,
+    pub rows: u32,
+    /// The grid's rectangle in selection-local points.
+    pub rect: Rect,
+}
+
+fn rgb_context(width: u32, height: u32) -> Option<CFRetained<CGContext>> {
+    let space = CGColorSpace::new_device_rgb()?;
+    let bitmap_info = objc2_core_graphics::CGImageAlphaInfo::PremultipliedLast.0
+        | objc2_core_graphics::CGImageByteOrderInfo::Order32Big.0;
+    // SAFETY: a fresh malloc-backed bitmap of `w × h` RGBA pixels.
+    unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width.max(1) as usize,
+            height.max(1) as usize,
+            8,
+            width.max(1) as usize * 4,
+            Some(&space),
+            bitmap_info,
+        )
+    }
+}
+
+/// A CoreText attributed string for one line of annotation text.
+fn attributed(
+    text: &str,
+    size_px: f64,
+    color: Color,
+) -> Option<CFRetained<CFMutableAttributedString>> {
+    // SAFETY: CoreText's system font for the requested size.
+    let font =
+        unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, size_px, None) }?;
+    let string = CFString::from_str(text);
+    let attributed = CFMutableAttributedString::new(None, 0)?;
+    // SAFETY: replacing the whole range of a string we just created with the
+    // same text, then setting two attributes CoreText understands.
+    unsafe {
+        CFMutableAttributedString::replace_string(
+            Some(&attributed),
+            CFRange::new(0, 0),
+            Some(&string),
+        );
+        let range = CFRange::new(0, CFString::length(&string));
+        let font_ref: &CFType = &font;
+        CFMutableAttributedString::set_attribute(
+            Some(&attributed),
+            range,
+            Some(kCTFontAttributeName),
+            Some(font_ref),
+        );
+        let color = color.cg();
+        let color_ref: &CFType = &color;
+        CFMutableAttributedString::set_attribute(
+            Some(&attributed),
+            range,
+            Some(kCTForegroundColorAttributeName),
+            Some(color_ref),
+        );
+    }
+    Some(attributed)
+}
+
+/// Lays `text` out (one `\n`-separated line each) into a premultiplied RGBA
+/// bitmap at `scale`. The same call produces the preview layer's contents
+/// and the pixels the exporter draws, so the two cannot differ.
+pub fn text_image(text: &str, size: f64, color: Color, scale: f64) -> Option<TextImage> {
+    let text = text.trim_end_matches('\n');
+    if text.trim().is_empty() {
+        return None;
+    }
+    let size_px = (size * scale).max(1.0);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut line_objs: Vec<CFRetained<CTLine>> = Vec::with_capacity(lines.len());
+    let mut width_px: f64 = 1.0;
+    let mut ascent: f64 = 0.0;
+    let mut descent: f64 = 0.0;
+    let mut leading: f64 = 0.0;
+    for line in &lines {
+        let attributed = attributed(if line.is_empty() { " " } else { line }, size_px, color)?;
+        // SAFETY: the attributed string outlives the line creation and the
+        // line is a simple single-line typesetter.
+        let ct_line = unsafe {
+            let attributed_ref: &objc2_core_foundation::CFAttributedString = &attributed;
+            CTLine::with_attributed_string(attributed_ref)
+        };
+        // SAFETY: out parameters are on the stack and valid.
+        let (mut a, mut d, mut l) = (0.0f64, 0.0f64, 0.0f64);
+        let w = unsafe { ct_line.typographic_bounds(&mut a, &mut d, &mut l) };
+        width_px = width_px.max(w);
+        ascent = ascent.max(a);
+        descent = descent.max(d);
+        leading = leading.max(l);
+        line_objs.push(ct_line);
+    }
+    let line_height = (ascent + descent + leading).max(1.0);
+    let height_px = (line_height * line_objs.len() as f64).round().max(1.0);
+    let width_px = width_px.ceil().max(1.0);
+    if width_px > MAX_TEXT_PIXELS as f64 * 4.0 || height_px > MAX_TEXT_PIXELS as f64 * 4.0 {
+        return None;
+    }
+    // One pixel of padding on each side keeps antialiased edges inside.
+    let bitmap_w = (width_px as u32 + 2).min(MAX_TEXT_PIXELS);
+    let bitmap_h = (height_px as u32 + 2).min(MAX_TEXT_PIXELS);
+    let ctx = rgb_context(bitmap_w, bitmap_h)?;
+    CGContext::clear_rect(
+        Some(&ctx),
+        CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(bitmap_w as f64, bitmap_h as f64),
+        ),
+    );
+    // Lines are laid out from the top; the context is y-up, so the first
+    // baseline sits one ascent below the top edge (plus the pad).
+    for (index, line) in line_objs.iter().enumerate() {
+        let baseline = bitmap_h as f64 - 1.0 - ascent - line_height * index as f64;
+        CGContext::set_text_position(Some(&ctx), 1.0, baseline);
+        // SAFETY: drawing a CoreText line into our own bitmap context.
+        unsafe { line.draw(&ctx) };
+    }
+    let image = CGBitmapContextCreateImage(Some(&ctx))?;
+    Some(TextImage {
+        image,
+        width: bitmap_w as f64 / scale,
+        height: bitmap_h as f64 / scale,
+    })
+}
+
+/// The mosaic stroke as a one-pixel-per-block bitmap: the blocks the brush
+/// touched, each filled with the average colour of the frozen frame under
+/// it (CoreGraphics' box minification is the average).
+pub fn mosaic_image(
+    points: &[Point],
+    brush: f64,
+    source: &Source<'_>,
+    scale: f64,
+) -> Option<MosaicImage> {
+    let blocks = mosaic_blocks(points, brush, (source.selection.w, source.selection.h));
+    if blocks.is_empty() {
+        return None;
+    }
+    let min_col = blocks.iter().map(|b| b.col).min()?;
+    let max_col = blocks.iter().map(|b| b.col).max()?;
+    let min_row = blocks.iter().map(|b| b.row).min()?;
+    let max_row = blocks.iter().map(|b| b.row).max()?;
+    let cols = (max_col - min_col + 1) as u32;
+    let rows = (max_row - min_row + 1) as u32;
+    let block_px = (brush * scale).round().max(2.0);
+    let block_pts = block_px / scale;
+    let origin = source.origin_px(scale);
+    // The crop, in the frozen image's pixels.
+    let crop_x = origin.x + min_col as f64 * block_px;
+    let crop_y = origin.y + min_row as f64 * block_px;
+    let crop_w = cols as f64 * block_px;
+    let crop_h = rows as f64 * block_px;
+    let image_w = CGImage::width(Some(source.image)) as f64;
+    let image_h = CGImage::height(Some(source.image)) as f64;
+    // Clip to the frozen frame: a stroke that runs over the selection's
+    // edge still gets its inside part coloured.
+    let x0 = crop_x.max(0.0);
+    let y0 = crop_y.max(0.0);
+    let x1 = (crop_x + crop_w).min(image_w);
+    let y1 = (crop_y + crop_h).min(image_h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let ctx = rgb_context(cols, rows)?;
+    CGContext::clear_rect(
+        Some(&ctx),
+        CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(cols as f64, rows as f64),
+        ),
+    );
+    let Some(cropped) = CGImage::with_image_in_rect(
+        Some(source.image),
+        CGRect::new(CGPoint::new(x0, y0), CGSize::new(x1 - x0, y1 - y0)),
+    ) else {
+        return None;
+    };
+    // The destination in the block bitmap, with the same fraction of the
+    // crop (so a clipped crop is not stretched).
+    let dest = CGRect::new(
+        CGPoint::new(
+            (x0 - crop_x) / crop_w * cols as f64,
+            // The block bitmap is y-up: rows count down from the crop.
+            (crop_y + crop_h - y1) / crop_h * rows as f64,
+        ),
+        CGSize::new(
+            (x1 - x0) / crop_w * cols as f64,
+            (y1 - y0) / crop_h * rows as f64,
+        ),
+    );
+    CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::Medium);
+    CGContext::draw_image(Some(&ctx), dest, Some(&cropped));
+    let image = CGBitmapContextCreateImage(Some(&ctx))?;
+    Some(MosaicImage {
+        image,
+        cols,
+        rows,
+        rect: Rect::new(
+            min_col as f64 * block_pts,
+            min_row as f64 * block_pts,
+            cols as f64 * block_pts,
+            rows as f64 * block_pts,
+        ),
+    })
+}
+
+/// Where a text shape's bitmap goes in an exported bitmap (pixels, y-up).
+pub fn text_destination(origin: Point, text: &TextImage, canvas_px: f64, scale: f64) -> CGRect {
+    CGRect::new(
+        CGPoint::new(
+            origin.x * scale,
+            canvas_px - origin.y * scale - text.height * scale,
+        ),
+        CGSize::new(text.width * scale, text.height * scale),
+    )
+}
+
+/// Where a mosaic block bitmap goes (pixels, y-up).
+pub fn mosaic_destination(rect: Rect, mosaic: &MosaicImage, canvas_px: f64, scale: f64) -> CGRect {
+    let _ = mosaic;
+    CGRect::new(
+        CGPoint::new(rect.x * scale, canvas_px - (rect.y + rect.h) * scale),
+        CGSize::new(rect.w * scale, rect.h * scale),
+    )
+}
+
+/// Replays every annotation into `ctx`, a bitmap context whose user space
+/// is the selection's pixels (origin bottom-left, no CTM applied).
+pub fn draw_shapes(
+    ctx: &CGContext,
+    shapes: &[Shape],
+    selection: Rect,
+    scale: f64,
+    source: Option<&Source<'_>>,
+) {
+    let canvas_px = (selection.h * scale).round().max(1.0);
+    let transform = ViewTransform::pixels(canvas_px, scale);
+    for shape in shapes {
+        match shape {
+            Shape::Text {
+                origin,
+                text,
+                color,
+                size,
+            } => {
+                let Some(image) = text_image(text, *size, *color, scale) else {
+                    continue;
+                };
+                let dest = text_destination(*origin, &image, canvas_px, scale);
+                CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
+                CGContext::draw_image(Some(ctx), dest, Some(&image.image));
+            }
+            Shape::Mosaic { points, brush } => {
+                let Some(source) = source else { continue };
+                let Some(mosaic) = mosaic_image(points, *brush, source, scale) else {
+                    continue;
+                };
+                let dest = mosaic_destination(mosaic.rect, &mosaic, canvas_px, scale);
+                CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::None);
+                CGContext::draw_image(Some(ctx), dest, Some(&mosaic.image));
+            }
+            vector => {
+                let (Some(path), Some(paint)) = (vector.path(), vector.paint()) else {
+                    continue;
+                };
+                CGContext::save_g_state(Some(ctx));
+                CGContext::concat_ctm(Some(ctx), transform.matrix());
+                CGContext::set_should_antialias(Some(ctx), true);
+                CGContext::add_path(Some(ctx), Some(&path));
+                match paint {
+                    Paint::Stroke { width, color } => {
+                        CGContext::set_line_width(Some(ctx), width);
+                        CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
+                        CGContext::set_line_join(Some(ctx), CGLineJoin::Round);
+                        let cg = color.cg();
+                        CGContext::set_stroke_color_with_color(Some(ctx), Some(&cg));
+                        CGContext::stroke_path(Some(ctx));
+                    }
+                    Paint::Fill { color } => {
+                        let cg = color.cg();
+                        CGContext::set_fill_color_with_color(Some(ctx), Some(&cg));
+                        CGContext::fill_path(Some(ctx));
+                    }
+                }
+                CGContext::restore_g_state(Some(ctx));
+            }
+        }
+    }
+}
+
+/// The preview needs the same path in layer coordinates.
+pub fn layer_path(shape: &Shape, transform: &ViewTransform) -> Option<CFRetained<CGPath>> {
+    let path = shape.path()?;
+    transform_path(&path, transform)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotations::{PRESETS, Style, Weight};
+
+    fn style() -> Style {
+        Style {
+            color: PRESETS[0],
+            weight: Weight::Thick,
+        }
+    }
+
+    /// Reads one pixel of an RGBA8 bitmap context at CoreGraphics' y-up
+    /// coordinates (the first row in memory is the image's top row).
+    fn pixel(ctx: &CGContext, x: usize, y: usize) -> (u8, u8, u8, u8) {
+        // SAFETY: our own bitmap context with known dimensions and format.
+        let data = objc2_core_graphics::CGBitmapContextGetData(Some(ctx)) as *const u8;
+        if data.is_null() {
+            return (0, 0, 0, 0);
+        }
+        let height = objc2_core_graphics::CGBitmapContextGetHeight(Some(ctx)) as usize;
+        let y = height.saturating_sub(1).saturating_sub(y);
+        let width = objc2_core_graphics::CGBitmapContextGetBytesPerRow(Some(ctx)) as usize;
+        let offset = y * width + x * 4;
+        unsafe {
+            (
+                *data.add(offset),
+                *data.add(offset + 1),
+                *data.add(offset + 2),
+                *data.add(offset + 3),
+            )
+        }
+    }
+
+    fn context(width: u32, height: u32) -> CFRetained<CGContext> {
+        rgb_context(width, height).expect("bitmap context")
+    }
+
+    #[test]
+    fn text_is_laid_out_and_rendered_at_the_requested_scale() {
+        let one = text_image("koma 截图 123", 21.0, PRESETS[0], 2.0).expect("text image");
+        assert!(one.width > 40.0);
+        assert!(one.height > 10.0);
+        assert_eq!(
+            CGImage::width(Some(&one.image)) as f64,
+            (one.width * 2.0).round()
+        );
+        // Two lines are taller than one, and an empty string is nothing.
+        let two = text_image("第一行\nsecond", 21.0, PRESETS[4], 2.0).expect("two lines");
+        assert!(two.height > one.height * 1.6);
+        assert!(text_image("   ", 21.0, PRESETS[0], 2.0).is_none());
+        assert!(text_image("", 21.0, PRESETS[0], 2.0).is_none());
+        // Red text really contains red pixels (antialiasing means the exact
+        // colour is not guaranteed at every edge, so count them).
+        assert!(
+            reddish_pixels(&one.image) > 20,
+            "the text bitmap has no red pixels"
+        );
+    }
+
+    /// Pixels that are clearly red in an image's own RGBA pixels.
+    fn reddish_pixels(image: &CGImage) -> usize {
+        let width = CGImage::width(Some(image)) as u32;
+        let height = CGImage::height(Some(image)) as u32;
+        let ctx = context(width, height);
+        CGContext::draw_image(
+            Some(&ctx),
+            CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(width as f64, height as f64),
+            ),
+            Some(image),
+        );
+        let mut count = 0;
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let (r, g, b, a) = pixel(&ctx, x, y);
+                if a > 90 && r > 150 && g < 140 && b < 140 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn a_stroked_rectangle_lands_on_the_expected_pixels() {
+        let ctx = context(100, 60);
+        CGContext::set_fill_color_with_color(
+            Some(&ctx),
+            Some(&objc2_core_graphics::CGColor::new_generic_rgb(
+                0.0, 0.0, 0.0, 1.0,
+            )),
+        );
+        CGContext::fill_rect(
+            Some(&ctx),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 60.0)),
+        );
+        let shape = Shape::Rect {
+            rect: Rect::new(5.0, 5.0, 20.0, 15.0),
+            style: style(),
+        };
+        let selection = Rect::new(0.0, 0.0, 50.0, 30.0);
+        draw_shapes(&ctx, &[shape], selection, 2.0, None);
+        // The rectangle's stroke at (5..25, 5..20) points is (10..50,
+        // 10..40) pixels, y-up so the top edge is at 60-10 = 50.
+        let top = pixel(&ctx, 30, 50);
+        assert!(top.0 > 150, "{top:?}");
+        let inside = pixel(&ctx, 30, 30);
+        assert!(inside.0 < 80, "{inside:?}");
+        // Outside the stroke stays black.
+        let outside = pixel(&ctx, 2, 2);
+        assert!(outside.0 < 40, "{outside:?}");
+    }
+
+    #[test]
+    fn an_arrow_is_filled_solid() {
+        let ctx = context(200, 120);
+        CGContext::clear_rect(
+            Some(&ctx),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(200.0, 120.0)),
+        );
+        let shape = Shape::Arrow {
+            from: Point::new(5.0, 30.0),
+            to: Point::new(80.0, 30.0),
+            style: Style {
+                color: PRESETS[0],
+                weight: Weight::Medium,
+            },
+        };
+        let selection = Rect::new(0.0, 0.0, 100.0, 60.0);
+        draw_shapes(&ctx, &[shape], selection, 2.0, None);
+        // The shaft runs along y = 30 pt → 60 px from the bottom.
+        let shaft = pixel(&ctx, 40, 60);
+        assert!(shaft.0 > 150 && shaft.3 > 200, "{shaft:?}");
+        // The head is wider than the shaft: just past its base there is
+        // colour well above the centre line.
+        let head = pixel(&ctx, 130, 66);
+        assert!(head.0 > 100, "{head:?}");
+        // Below the shaft, outside the head, stays empty.
+        let below = pixel(&ctx, 20, 10);
+        assert!(below.3 < 40, "{below:?}");
+    }
+
+    #[test]
+    fn mosaic_blocks_average_the_frozen_pixels() {
+        // A frozen frame: left half red, right half blue, 100 × 40 px.
+        let frame = context(100, 40);
+        let red = objc2_core_graphics::CGColor::new_generic_rgb(1.0, 0.0, 0.0, 1.0);
+        let blue = objc2_core_graphics::CGColor::new_generic_rgb(0.0, 0.0, 1.0, 1.0);
+        CGContext::set_fill_color_with_color(Some(&frame), Some(&red));
+        CGContext::fill_rect(
+            Some(&frame),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(50.0, 40.0)),
+        );
+        CGContext::set_fill_color_with_color(Some(&frame), Some(&blue));
+        CGContext::fill_rect(
+            Some(&frame),
+            CGRect::new(CGPoint::new(50.0, 0.0), CGSize::new(50.0, 40.0)),
+        );
+        let frozen = CGBitmapContextCreateImage(Some(&frame)).expect("frozen image");
+        let screen = Screen {
+            id: 1,
+            frame: Rect::new(0.0, 0.0, 50.0, 20.0),
+            scale: 2.0,
+        };
+        let selection = Rect::new(0.0, 0.0, 50.0, 20.0);
+        let source = Source {
+            image: &frozen,
+            screen: &screen,
+            selection,
+        };
+        // A stroke across the whole selection with 10 pt blocks (20 px).
+        let mosaic = mosaic_image(
+            &[Point::new(0.0, 10.0), Point::new(50.0, 10.0)],
+            10.0,
+            &source,
+            2.0,
+        )
+        .expect("mosaic image");
+        assert!(mosaic.cols >= 4 && mosaic.rows >= 1);
+        // Read the block bitmap: blocks left of the red/blue boundary are
+        // red, the ones after are blue.
+        let ctx = context(mosaic.cols, mosaic.rows);
+        CGContext::draw_image(
+            Some(&ctx),
+            CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(mosaic.cols as f64, mosaic.rows as f64),
+            ),
+            Some(&mosaic.image),
+        );
+        let left = pixel(&ctx, 0, 0);
+        assert!(left.0 > 200 && left.2 < 60, "{left:?}");
+        let right = pixel(&ctx, mosaic.cols as usize - 1, 0);
+        assert!(right.2 > 200 && right.0 < 60, "{right:?}");
+        // A stroke that runs over the selection's edge is clipped, not lost.
+        let edge = mosaic_image(&[Point::new(0.0, 10.0)], 16.0, &source, 2.0);
+        assert!(edge.is_some());
+        // A stroke entirely outside the frozen frame has nothing to sample.
+        let outside = mosaic_image(&[Point::new(-400.0, -400.0)], 16.0, &source, 2.0);
+        assert!(outside.is_none());
+    }
+
+    #[test]
+    fn text_and_mosaic_destinations_sit_where_the_model_says() {
+        let text = TextImage {
+            image: CGBitmapContextCreateImage(Some(&context(2, 2))).unwrap(),
+            width: 10.0,
+            height: 4.0,
+        };
+        let dest = text_destination(Point::new(5.0, 6.0), &text, 100.0, 2.0);
+        assert_eq!(dest.origin.x, 10.0);
+        assert_eq!(dest.origin.y, 100.0 - 12.0 - 8.0);
+        assert_eq!(dest.size.width, 20.0);
+        let mosaic = MosaicImage {
+            image: CGBitmapContextCreateImage(Some(&context(2, 2))).unwrap(),
+            cols: 2,
+            rows: 2,
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        };
+        let dest = mosaic_destination(mosaic.rect, &mosaic, 100.0, 2.0);
+        assert_eq!(dest.origin.y, 100.0 - 20.0);
+        assert_eq!(dest.size.width, 20.0);
+    }
+}

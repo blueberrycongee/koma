@@ -14,6 +14,8 @@
 #[cfg(target_os = "macos")]
 mod agent;
 #[cfg(target_os = "macos")]
+mod annotations;
+#[cfg(target_os = "macos")]
 mod app;
 #[cfg(target_os = "macos")]
 mod capture_app;
@@ -22,17 +24,27 @@ mod capture_view;
 #[cfg(target_os = "macos")]
 mod geometry;
 #[cfg(target_os = "macos")]
+mod ocr;
+#[cfg(target_os = "macos")]
+mod ocr_app;
+#[cfg(target_os = "macos")]
 mod output;
 #[cfg(target_os = "macos")]
 mod permission;
 #[cfg(target_os = "macos")]
+mod pin;
+#[cfg(target_os = "macos")]
 mod probe;
+#[cfg(target_os = "macos")]
+mod render;
 #[cfg(target_os = "macos")]
 mod sc;
 #[cfg(target_os = "macos")]
 mod screens;
 #[cfg(target_os = "macos")]
 mod session;
+#[cfg(target_os = "macos")]
+mod text_input;
 #[cfg(target_os = "macos")]
 mod ui;
 #[cfg(target_os = "macos")]
@@ -51,6 +63,11 @@ pub fn run() -> std::process::ExitCode {
     }
     if args.iter().any(|arg| arg == "--capture") {
         capture_app::run_capture()
+    } else if let Some(index) = args.iter().position(|arg| arg == "--ocr") {
+        let path = args.get(index + 1).map(std::path::PathBuf::from);
+        ocr_app::run_ocr(path)
+    } else if args.iter().any(|arg| arg == "--pin") {
+        pin::run_pin(&args)
     } else if args.iter().any(|arg| arg == "--m0-panel") {
         app::run_panel()
     } else {

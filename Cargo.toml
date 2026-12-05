@@ -30,9 +30,25 @@ objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
 objc2-app-kit = "0.3.2"
 objc2-core-foundation = { version = "0.3.2", features = ["CFArray", "CFDictionary", "CFNumber", "CFString"] }
-objc2-core-graphics = { version = "0.3.2", features = ["CGImage", "CGContext", "CGBitmapContext", "CGColorSpace", "CGWindow", "CGGeometry"] }
-objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CAShapeLayer", "CATextLayer"] }
+objc2-core-graphics = { version = "0.3.2", features = ["CGImage", "CGContext", "CGBitmapContext", "CGColorSpace", "CGWindow", "CGGeometry", "CGPath"] }
+objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CAShapeLayer", "CATextLayer", "CATransaction"] }
 objc2-screen-capture-kit = "0.3.2"
+# M2: text rendering for annotations (the same CoreText path previews and
+# exports, so what you see is exactly what is copied), PNG decoding for the
+# pin helper, and offline OCR through Apple's Vision framework.
+objc2-core-text = { version = "0.3.2", features = ["CTFont", "CTLine", "CTStringAttributes", "CTParagraphStyle"] }
+objc2-image-io = { version = "0.3.2", features = ["CGImageSource", "CGImageDestination"] }
+objc2-vision = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "VNDefines",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNRecognizeTextRequest",
+    "VNObservation",
+    "VNTypes",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 

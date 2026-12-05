@@ -28,6 +28,12 @@ pub fn run_capture() -> std::process::ExitCode {
     let headless = std::env::args().any(|a| a == "--headless");
     let auto = std::env::args().any(|a| a == "--selftest") || headless;
     let synthetic = std::env::args().any(|a| a == "--synthetic");
+    // `--annotate`: the headless selftest also draws every annotation kind,
+    // so `scripts/measure-memory.sh` measures the annotation/compose path.
+    let demo = std::env::args().any(|a| a == "--annotate");
+    // `--preview`: an automated screenshot of the UI itself (selection,
+    // toolbar and style bar), for visual QA without a human.
+    let preview = std::env::args().any(|a| a == "--preview");
 
     // Discover the displays first and start ScreenCaptureKit before any of
     // AppKit/NSH's slower initialization. `screens::screen_set` only needs
@@ -76,7 +82,9 @@ pub fn run_capture() -> std::process::ExitCode {
         components.clone(),
         started,
         use_synthetic,
-        auto,
+        auto || preview,
+        demo,
+        preview,
     );
     session::install(session);
 

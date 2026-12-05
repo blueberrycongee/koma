@@ -1,10 +1,16 @@
-//! A tiny command queue from the main thread to NSH's engine thread.
+//! A tiny command queue from the main thread to NSH's engine thread, plus
+//! the reactive glue for the toolbar's state.
 //!
 //! NSH core functions (`open_window`, `WindowRef::set_bounds`, `quit`) must
 //! run where the reactive runtime lives: the engine thread. koma's state
 //! and AppKit work live on the main thread. The two meet here: main pushes
 //! plain `Send` commands, an 8 ms engine interval drains them and owns the
 //! NSH window handles.
+//!
+//! The toolbar shows live state (is there something to undo? which tool is
+//! active?) through signals created inside its component. The engine thread
+//! keeps their handles ([`Signals`]) so a command from the main thread can
+//! update them without re-creating the window.
 
 use std::{cell::RefCell, collections::VecDeque, sync::Mutex};
 
@@ -17,7 +23,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use crate::session::toolbar;
+use crate::session::{self, toolbar};
 
 #[derive(Clone, Debug)]
 pub enum UiCommand {
@@ -40,7 +46,31 @@ pub enum UiCommand {
         y: f64,
     },
     CloseToolbar,
+    /// The annotation style panel, tucked under the toolbar.
+    OpenStyles {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        width: u8,
+        color: u8,
+    },
+    MoveStyles {
+        x: f64,
+        y: f64,
+    },
+    CloseStyles,
+    /// The overlay views are gone with the selection.
     CloseOverlays,
+    /// The toolbar's undo/redo availability changed.
+    SetHistory {
+        can_undo: bool,
+        can_redo: bool,
+    },
+    /// The active annotation tool changed (`u8::MAX` = none).
+    SetTool {
+        tool: u8,
+    },
     Quit,
 }
 
@@ -52,14 +82,64 @@ pub fn push(command: UiCommand) {
     }
 }
 
+/// The toolbar's live state, written from the engine thread.
 #[derive(Default)]
 struct UiState {
     toolbar: Option<nsh_core::element::desktop::WindowRef>,
     overlays: Vec<nsh_core::element::desktop::WindowRef>,
+    styles: Option<nsh_core::element::desktop::WindowRef>,
+    signals: Signals,
+}
+
+/// Signal handles for state the toolbar displays. They are created by the
+/// toolbar's component (on the engine thread) and updated by [`pump`].
+#[derive(Default)]
+struct Signals {
+    can_undo: Option<Signal<bool>>,
+    can_redo: Option<Signal<bool>>,
+    tool: Option<Signal<u8>>,
+}
+
+impl Signals {
+    fn set_history(&self, can_undo: bool, can_redo: bool) {
+        if let Some(signal) = self.can_undo {
+            signal.set(can_undo);
+        }
+        if let Some(signal) = self.can_redo {
+            signal.set(can_redo);
+        }
+    }
+
+    fn set_tool(&self, tool: u8) {
+        if let Some(signal) = self.tool {
+            signal.set(tool);
+        }
+    }
 }
 
 thread_local! {
     static UI: RefCell<UiState> = RefCell::new(UiState::default());
+}
+
+/// Called by the toolbar's component so the engine can update its view.
+pub(crate) fn register_signals(can_undo: Signal<bool>, can_redo: Signal<bool>, tool: Signal<u8>) {
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        ui.signals.can_undo = Some(can_undo);
+        ui.signals.can_redo = Some(can_redo);
+        ui.signals.tool = Some(tool);
+    });
+}
+
+/// The style bar's first highlight values, set just before the panel opens.
+static INITIAL_STYLE: Mutex<(u8, u8)> = Mutex::new((1, 0));
+
+/// The weights/colour the style bar should start with.
+pub fn initial_style() -> (u8, u8) {
+    INITIAL_STYLE
+        .lock()
+        .map(|initial| *initial)
+        .unwrap_or((1, 0))
 }
 
 /// Drains the queue on the engine thread. Called by an engine interval.
@@ -135,7 +215,10 @@ fn apply(command: UiCommand) {
                 }
                 let mut attributes = WindowAttributes::default();
                 attributes.frame = Some(nsh_core::desktop::WindowFrameStyle::None);
-                attributes.backdrop = Some(nsh_core::desktop::Backdrop::Hud);
+                // No window material: the toolbar draws its own rounded,
+                // translucent panel, so a backdrop would only add a halo
+                // around it (and it does not follow koma's dark appearance).
+                attributes.backdrop = Some(nsh_core::desktop::Backdrop::None);
                 attributes.transparent = Some(true);
                 attributes.shadow = Some(true);
                 attributes.level = Some(WindowLevel::AboveDock);
@@ -184,15 +267,112 @@ fn apply(command: UiCommand) {
                     toolbar.close();
                 }
             }
+            UiCommand::OpenStyles {
+                x,
+                y,
+                w,
+                h,
+                width,
+                color,
+            } => {
+                // The panel's content is tool-independent (weights + colours),
+                // so an open panel just moves; the colours and weights are
+                // its own signals.
+                if let Some(styles) = &ui.styles {
+                    styles.set_bounds(WindowFrame {
+                        x: Some(Points(x as f32)),
+                        y: Some(Points(y as f32)),
+                        width: Some(Points(w as f32)),
+                        height: Some(Points(h as f32)),
+                        animated: Some(false),
+                    });
+                    return;
+                }
+                INITIAL_STYLE
+                    .lock()
+                    .map(|mut initial| *initial = (width, color))
+                    .ok();
+                let mut attributes = WindowAttributes::default();
+                attributes.frame = Some(nsh_core::desktop::WindowFrameStyle::None);
+                attributes.backdrop = Some(nsh_core::desktop::Backdrop::None);
+                attributes.transparent = Some(true);
+                attributes.shadow = Some(true);
+                attributes.level = Some(WindowLevel::AboveDock);
+                attributes.workspaces = Some(Workspaces::All);
+                attributes.movable = Some(false);
+                attributes.resizable = Some(false);
+                attributes.closable = Some(false);
+                attributes.focusable = Some(false);
+                attributes.activate = Some(false);
+                attributes.close_on_blur = Some(false);
+                attributes.close_on_escape = Some(false);
+                attributes.pointer_events = Some(WindowPointerEvents::Auto);
+                let opened = open_window(
+                    window()
+                        .id("koma-styles")
+                        .kind(WindowKind::Popup)
+                        .title("koma")
+                        .default_size(Size::new(Points(w as f32), Points(h as f32)))
+                        .default_position(WindowPosition::At(point(
+                            Points(x as f32),
+                            Points(y as f32),
+                        )))
+                        .attributes(attributes)
+                        .content(session::style_panel),
+                );
+                match opened {
+                    Some(opened) => {
+                        ui.styles = Some(opened);
+                        log::info!("capture: style panel at ({x:.0}, {y:.0})");
+                    }
+                    None => log::warn!("capture: style panel did not open"),
+                }
+            }
+            UiCommand::MoveStyles { x, y } => {
+                if let Some(styles) = &ui.styles {
+                    styles.set_bounds(WindowFrame {
+                        x: Some(Points(x as f32)),
+                        y: Some(Points(y as f32)),
+                        width: None,
+                        height: None,
+                        animated: Some(false),
+                    });
+                }
+            }
+            UiCommand::CloseStyles => {
+                if let Some(styles) = ui.styles.take() {
+                    styles.close();
+                }
+            }
             UiCommand::CloseOverlays => {
                 for overlay in ui.overlays.drain(..) {
                     overlay.close();
                 }
+                if let Some(styles) = ui.styles.take() {
+                    styles.close();
+                }
+                ui.signals = Signals::default();
             }
+            UiCommand::SetHistory { can_undo, can_redo } => {
+                ui.signals.set_history(can_undo, can_redo)
+            }
+            UiCommand::SetTool { tool } => ui.signals.set_tool(tool),
             UiCommand::Quit => {
                 log::info!("capture: quitting");
                 quit();
             }
         }
+    });
+}
+
+/// Updates the toolbar's undo/redo availability.
+pub fn set_history(can_undo: bool, can_redo: bool) {
+    push(UiCommand::SetHistory { can_undo, can_redo });
+}
+
+/// Updates the toolbar's active tool highlight.
+pub fn set_tool(tool: Option<u8>) {
+    push(UiCommand::SetTool {
+        tool: tool.unwrap_or(u8::MAX),
     });
 }

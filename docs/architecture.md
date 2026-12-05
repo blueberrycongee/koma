@@ -1,7 +1,7 @@
-# koma 架构（V1）与 M0 内存基线
+# koma 架构（V1）与内存基线
 
-> 状态：**M0 完成，M1 完成**（见 §8）。本文档是 V1 的实现依据，不是愿景稿；
-> 所有结论都来自本机 NSH 0.8.0 源码、可运行的 M0/M1 和实测数据。
+> 状态：**M0、M1、M2 完成**（M1 见 §8，M2 见 §9）。本文档是 V1 的实现依据，
+> 不是愿景稿；所有结论都来自本机 NSH 0.8.0 源码、可运行的 M0/M1/M2 和实测数据。
 >
 > 环境：macOS 27.0.1 (26A434) / arm64；rustc 1.100.1；cargo 1.102.0；
 > `nsh 0.8.0 (96acc34 nightly 2026-12-02)`；NSH 源码
@@ -31,7 +31,12 @@
      （agent 里直接 objc2）。
    - NSH：helper 里的窗口生命周期（Panel/Popup/Overlay 属性）、工具栏、
      设置、OCR 结果面板、Pin 的右键菜单与 UI 组件。
-4. **M0 实测（release，`scripts/measure-memory.sh`）：**
+4. **M2 实测（release，`scripts/measure-memory.sh`，六次连续 PASS）：** agent
+   空闲 **11.3–11.5 MiB**；带完整标注的 capture helper 峰值 **27–43 MiB**；
+   单张 1980×982 px 的 Pin 常驻 **19.9–20.0 MiB**（78–87 ms 出现）；
+   Vision 热调用 **330–390 ms**，OCR helper 峰值 107–130 MiB（短命进程，退出
+   即归还）；agent 在所有 helper 之后仍回落到 11.2–11.4 MiB。
+5. **M0 实测（release，`scripts/measure-memory.sh`）：**
 
    | 角色/状态 | physical footprint | RSS | 说明 |
    |---|---:|---:|---|
@@ -164,8 +169,9 @@ launchd / Finder
     ├── 配置/临时文件清理
     └── spawn（同一可执行文件）
         ├── koma --capture   ← 每次截图一个进程；完成/取消/超时即退出
-        ├── koma --pins      ← 所有 Pin 共享一个进程；最后一个 Pin 关闭即退出
-        └── koma --settings  ← 设置窗口关闭即退出
+        ├── koma --pin …     ← 每张贴图一个进程（M2 起）；窗口关闭即退出
+        ├── koma --ocr …     ← 每次 OCR 一个进程；面板关闭即退出
+        └── koma --settings  ← 设置窗口关闭即退出（M3）
 ```
 
 - **TCC 身份**：所有角色是同一个可执行文件/同一个 app bundle。Screen
@@ -386,6 +392,9 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape>, draft: Option<Shape> 
 
 ### 3.9 悬浮贴图 Pin
 
+> **M2 实现改为「每张贴图一个 `--pin` 进程」**，理由与实测见 §9.5；
+> 下面保留 M1 的设计草案作为对照（共享一个 `--pins` 进程）。
+
 - 所有 Pin 共享一个 `koma --pins` helper 进程；最后一个 Pin 关闭即退出。
 - 每个 Pin 是一个 NSH `Panel` 窗口：
   - `frame: None`、`transparent`、`shadow: true`、`level: AboveDock`、
@@ -430,7 +439,8 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape>, draft: Option<Shape> 
 | 截图态：单屏 6K | ≤ 3× RGBA + 32 MiB | 冻结图 + CA copy + 标注层 + 放大镜/工具栏 |
 | 截图态：双 5K | ≤ 2× 单屏估算 + 32 MiB | 只抓经过的显示器 |
 | OCR 峰值 | base + 裁剪图 + Vision 临时 | 裁剪图后立即释放 |
-| Pin helper（一个 Pin） | base + 2× 图片 | 关最后一个 Pin 即退出 |
+| Pin 进程（一张贴图） | 实测 **~20 MiB**（1980×982 px 图） | 每张一个进程；关窗即退出 |
+| OCR helper | 实测峰值 **107–110 MiB**（Vision 缓冲） | 短命进程，面板关闭即归还 |
 | 释放后 | **helper 进程 0；agent 回到 ±0.5 MiB** | 进程退出是最终回收 |
 
 具体数值（RGBA = W×H×4）：
@@ -506,15 +516,17 @@ M3 加 Pin 进程的创建/关闭。
 - [x] 退出路径：Esc、动作完成、60 s deadline；内存脚本扩展。
 - [x] 验收：常驻 ≤15 MiB；单屏峰值 23.6–42.1 MiB；overlay 162–198 ms。
 
-### M2：标注与 OCR
+### M2：标注、Pin 与 OCR（已完成，见 §9）
 
-- 矩形/箭头/画笔/马赛克/文字；颜色/粗细；撤销/重做。
-- 最终合成 → 复制 / 保存 / 保存临时并复制路径。
-- Vision OCR（中英）+ 结果面板。
-- 验收：标注期间不重绘整屏快照；OCR 后释放裁剪图；helper 退出 0；
-  选区像素与 Retina 坐标逐像素对齐（截图对比测试）。
+- [x] 矩形/椭圆/箭头/画笔/马赛克/文字；颜色/粗细；二级样式条；撤销/重做。
+- [x] 最终合成按像素倍率重放 → 复制 / 保存 / 临时路径 / Pin。
+- [x] `koma --pin …`：每张贴图一个低内存进程，拖拽、滚轮缩放、右键菜单。
+- [x] Vision OCR（中英）+ 结果面板 + `koma --ocr …` 短命进程。
+- [x] 验收：标注期间不重绘整屏快照；OCR 后释放裁剪图；helper/Pin/OCR 退出 0；
+      单测覆盖箭头顶点、马赛克块网格、撤销/重做、合成像素、Pin 缩放钳制、
+      Vision 端到端；`scripts/measure-memory.sh` 全部 PASS。
 
-### M3：Pin、设置与发布
+### M3：设置与发布
 
 - `--pins` helper：多 Pin、拖拽、滚轮缩放、右键菜单、Esc、跨 Space。
 - 设置窗口 + 配置热重载；热键冲突提示。
@@ -675,7 +687,7 @@ cdhash 每次构建都变，系统会把它当成新 app（重新询问）；正
   动作/取消/最后窗口关闭都走 `quit()`；进程退出即回收所有 CGImage、
   CA layer 和 NSH 窗口。
 
-### 8.5 已知限制与 M2 接口
+### 8.5 已知限制（M2 已按此接入，见 §9）
 
 - 本机只有一块屏，跨屏拖拽/第二个 overlay 的实测留给多屏环境；坐标、
   `local_part`、`dominant_screen` 和跨屏合成已有单元测试。
@@ -684,9 +696,266 @@ cdhash 每次构建都变，系统会把它当成新 app（重新询问）；正
   物理按键验证留给真机手按（代码路径与 M0 一致）。
 - 全屏复制时 TIFF 是未压缩的（本机 3600×2338 约 33 MiB）——粘贴板
   兼容性要求；它在 helper 的瞬时峰值内，进程退出即归还。
-- M2 槽位：`CaptureView` 已有 `border`/`handles`/`labels` 层，新增
-  `annotation` layer 不影响 base/遮罩；`output::compose` 已按像素
-  组合，标注重放只需在其后画 `Vec<Shape>`；工具栏标注组已灰显，
-  `MainAction` 可加 `Ocr/Pin/Undo`；Vision OCR 在选中区裁剪图上跑
-  `VNRecognizeTextRequest`（后台队列 + autoreleasepool），结果面板
-  走 NSH `Panel`。
+- M2 槽位（已实现）：`CaptureView` 新增 `anno_root` 容器层，不影响
+  base/遮罩；`output::compose` 在其后重放 `Vec<Shape>`；工具栏标注组接上
+  `MainAction::{Undo,Redo,Tool,Width,Color,Ocr,Pin}`；Vision OCR 在选区
+  裁剪图上跑 `VNRecognizeTextRequest`（独立线程 + autoreleasepool），
+  结果面板走 NSH `Panel`。实现与实测见 §9。
+
+## 9. M2 实现与实测（本轮）
+
+> 环境同 §8：macOS 27.0.1 / arm64；内置 1800×1169 pt @2×（3600×2338 px）；
+> release 构建。M2 代码为 `src/annotations.rs`、`render.rs`、`text_input.rs`、
+> `pin.rs`、`ocr.rs`、`ocr_app.rs`，并改动了 `session.rs`、`capture_view.rs`、
+> `ui.rs`、`output.rs`、`geometry.rs` 与 `scripts/measure-memory.sh`。
+
+### 9.1 实测（`scripts/measure-memory.sh`，三次连续 PASS）
+
+| 指标 | 实测 | 门禁 |
+|---|---:|---|
+| agent 空闲 footprint | **11.27–11.52 MiB** | ≤ 15 MiB |
+| agent RSS | 45 MiB | — |
+| capture 峰值（六个标注 + 合成，`--annotate`） | **27.1–42.7 MiB** | ≤ 96 MiB |
+| helper 退出码 | 0 | 0 |
+| agent helper 退出后 | 11.2–11.4 MiB | 增量 ≤ 0.5 MiB |
+| 实测增量 | **−0.05 ~ −0.09 MiB** | ≤ 0.5 MiB |
+| `--capture` → overlay 可交互 | **150–203 ms**（六次的中位 162–184） | ≤ 200 ms（三次中位） |
+| SCK precapture | 122–141 ms | — |
+| Pin（1980×982 px 图，常驻） | **19.89–20.02 MiB** | ≤ 24 MiB |
+| Pin 出现耗时 | 78–87 ms | — |
+| Pin 退出码 / agent 增量 | 0 / 0 | 0 / ≤ 0.5 MiB |
+| Vision 热调用 | **327–390 ms** | ≤ 3000 ms |
+| OCR helper 就绪 | 331–393 ms | — |
+| OCR helper 峰值 | 107–130 MiB | ≤ 256 MiB |
+| OCR 退出码 / agent 增量 | 0 / 0 | 0 / ≤ 0.5 MiB |
+| 二进制 | 11.0 MiB | — |
+| `cargo test` | **66 passed** | 全绿 |
+
+三次 capture 峰值 27–43 MiB 的差异仍是采样时机：SCK 的 `CGImage` 由
+IOSurface 支撑，只有 CA 提交后才全部计入 footprint；注解本身是 KB 级
+几何，马赛克预览是「每块一像素」的小位图。6 MiB 的标注/合成开销远低于
+§4.1 对 6K 的估算，因为本机只冻结一帧、只合成一张选区图。
+
+**首次 OCR 的一次性成本**：新构建的二进制第一次调用 Vision 时，macOS
+会为它的签名编译/缓存识别模型，本机实测 **13.5–24 s**；同一构建后续调用
+稳定在 330–390 ms。发布版使用固定 Developer ID 签名时该成本只在首张截图后
+发生一次。`scripts/measure-memory.sh` 因此先做一次不计时的预热，再测
+热路径耗时与峰值，并把「cold start」单独打印出来。
+
+### 9.2 标注模型：一份几何，两种画布
+
+`src/annotations.rs` 只有纯几何与数据：
+
+```rust
+enum Shape {
+    Rect   { rect, style },  Ellipse { rect, style },
+    Arrow  { from, to, style }, Pen { points: Vec<Point>, style },
+    Mosaic { points: Vec<Point>, brush: f64 },
+    Text   { origin, text, color, size },
+}
+struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape> }  // undo/redo
+```
+
+- 坐标是**选区局部 points**（选区左上角为原点，y 向下）；一次仿射矩阵
+  `ViewTransform` 把它送到两个画布：
+  - 预览：`tx = 选区在该屏的局部 x`，`ty = 视图高度 − 局部 y`（AppKit
+    layer 的 y 向上）；
+  - 导出：`scale = 屏倍率`，`ty = 位图高度`（CoreGraphics y 向上）。
+  同一个 `CGPath` 经 `CGPathCreateCopyByTransformingPath` 给 `CAShapeLayer`，
+  导出时则把矩阵 `concat` 到 bitmap context 后填充/描边同一路径——预览与
+  文件不可能各写一套几何。
+- 箭头是**一个填充多边形**（矩形杆 + 三角头），头宽 `3.6×线宽`、头长
+  `4.2×线宽`（上限为箭长的 85 %），所以细箭头锐、粗箭头像微信；顶点由
+  `arrow_polygon()` 生成并有单测。
+- 画笔用二次贝塞尔的中点平滑（`pen_segments()`）：每两个采样点的中点为
+  段终点、中间采样点为控制点，首段起笔、末段连到最后一点；采样去重阈值
+  1.2 pt，单笔上限 4000 点。
+- 马赛克把选区划成 `brush × brush` 的方块网格，**只取被笔刷圆覆盖或笔尖
+  所在的块**，按折线密集采样（步长 brush/4）保证快速拖动不断线；块颜色
+  来自冻结帧对应的像素区域——把该区域 `CGContext` 缩小到「每块一像素」
+  （box 均值），再以最近邻放大绘制，因此预览与导出是同一份块数据。块网格
+  剪裁到选区内，不会画出没有源像素的块。
+- 文字用 CoreText（`CTLine` + 系统 UI 字体）渲染成小位图：按 `\n` 分行、
+  取最大行宽，预览用屏倍率、导出用输出倍率，`CALayer.contents` 与
+  `CGContextDrawImage` 用的是同一张图。中文由 CoreText 的字体回退覆盖。
+- 撤销/重做是 `Vec<Shape>` 两个栈（新 shape 清空 redo），上限 400 条；
+  每条只是几何，KB 级。
+
+`src/render.rs` 是唯一的「形状长什么样」实现：`text_image()`、
+`mosaic_image()`、`draw_shapes()`（导出）。预览侧
+`capture_view::shape_layers()` 只负责把同样的路径/位图塞进
+`CAShapeLayer`/`CALayer`。
+
+### 9.3 预览分层与交互
+
+- `CaptureView` 里新增一个 `anno_root` 容器层：矢量形状是
+  `CAShapeLayer`（frame = 视图，path 已变换到 layer 坐标），文字/马赛克是
+  小 `CALayer`（`contents` = 位图，马赛克 `magnificationFilter = nearest`）。
+  冻结帧仍是 root layer 的 `contents`，鼠标移动只改几何，从不重绘整屏。
+- 只在**历史变化**（`state.revision`）时重建已提交形状的图层；拖动中的
+  草稿由 `draft_version` 单独重建，一次拖动最多几层。
+- 工具激活后选区固定（与微信一致）：在选区内按下即开始画，不再移动/缩放
+  选区。`Shift` 正方形/正圆并保持拖拽象限，`Option` 从中心画。新选区会
+  清空旧标注（标注坐标是选区局部的，跨选区没有意义）。
+- 文字工具在点击处插入一个无边框透明 `NSTextView`（`src/text_input.rs`）：
+  它自己处理 marked text、候选窗与组合输入——**中文 IME 不吞字**。编辑期间
+  helper 的 key monitor 只拦 `Esc`（取消）与 `⌘Enter`（确认），其余按键全部
+  交给 text view；点击别处也会先确认。`setHorizontallyResizable` + 通知
+  观察者让它随输入变宽。
+- 工具栏改成 M2 版本：六个工具、↶ ↷（可用态由 NSH signal 驱动，主线程写、
+  engine 线程读）、OCR / 贴图 / 复制 / 保存 / 临时 / 取消。二级样式条
+  （3 档粗细 + 6 个预设色）是第二个 NSH Popup，紧贴工具栏右对齐，工具
+  关闭时一起收起。
+- `Esc` 分层退出：取消文字 → 取消工具 → 清空选区 → 退出 helper。
+- overlay 是**非激活 panel**，但 helper 在创建 overlay 时调用
+  `activateIgnoringOtherApps(true)`，并在每次 `mouseDown` 重新激活一次：
+  否则另一个 app 抢回激活后，`Esc`/`⌘Z`/工具字母都会发给那个 app（本机实测
+  过一次，表现为「快捷键突然失灵」）。
+
+**两个 NSH/AppKit 细节（M2 修复）**：
+
+1. 工具栏和样式条与 overlay 同为 `NSStatusWindowLevel`；macOS 在点击时把
+   **被点的窗口**提到同层最前，于是点选区会把按钮埋到 overlay 下面。
+   `session::raise_popups()` 把这两个小窗口提到 `NSStatusWindowLevel + 2`，
+   按钮在整次截图里都可点（`--preview` + 合成点击已验证）。
+2. NSH Popup 的 `Backdrop::Hud` 在非激活 app 里会渲染成浅色底板，套在深色
+   内容外像一圈灰边；改为 `Backdrop::None`，让 koma 自己的圆角面板成为
+   唯一背景。
+
+### 9.4 像素级输出
+
+`output::compose()` 先按像素画出选区底图（跨屏时逐屏裁剪），再调用
+`render::draw_shapes()` 用**同一个输出倍率**重放标注：
+
+- 矢量：`concat(scale, -scale, 0, height_px)` 后在模型坐标系里填充/描边
+  （线宽按 points，矩阵自动放大）；
+- 文字/马赛克：位图按像素矩形直接 `drawImage`（1:1，无需二次缩放）；
+- 复制、保存、临时路径、Pin 全部走这一条路径，所见即所得。
+
+单测 `output::compose_replays_annotations_at_device_pixels` 在合成的
+100×50 px 冻结帧上画一个红框，断言：描边落在预期像素、框内像素与未标注
+合成逐像素相同、框外完全不变（标注不污染底图）。
+
+### 9.5 Pin：每张贴图一个进程
+
+- **决策变更**：M1 计划所有 Pin 共用一个 `--pins` helper（§3.9、D7）。M2
+  改为 `koma --pin <png> --x <x> --y <y> --w <w> --h <h>`：capture helper
+  把合成图写入 `/tmp/koma/pin-<pid>.png`、以选区的逻辑坐标拉起 pin、立刻
+  `quit()`。好处：
+  - 整屏冻结帧、overlay 与 NSH 引擎在贴图出现的瞬间就被回收（M1 的共享
+    进程会一直背着 ~40 MiB 的 capture 状态）；
+  - 多张贴图互不影响，关一张只结束一个进程；
+  - pin 进程不需要 NSH：纯 AppKit 一个 `NSPanel` + 一张 `CGImage`。
+- **窗口**：`NSPanel` + `Titled | FullSizeContentView | NonactivatingPanel`，
+  标题栏透明/隐藏、三个红绿灯隐藏 → 观感仍是「无边框 + 原生阴影 + 1 px
+  细边 + 4 px 圆角」，但 `canBecomeKeyWindow` 为真，`⌘C/⌘S/⌘0/Esc` 才收得到
+  （无边框窗口默认永远不能成为 key）。`level = NSStatusWindowLevel`、
+  `CanJoinAllSpaces | FullScreenAuxiliary`、`hidesOnDeactivate = false`。
+- **拖拽**：`mouseDown` 记下窗口原点与指针，`mouseDragged` 直接
+  `setFrameOrigin`；拖动/缩放后 `keep_visible()` 保证至少 60 pt 留在屏内。
+- **无极缩放**：`scrollWheel` 的 `scrollingDeltaY` 走指数步进
+  `scale *= exp(delta * 0.02)`（触控板捏合走 `magnifyWithEvent`），钳制在
+  **20 %–400 %**；缩放以指针为锚点（`pin_zoom()`），保持宽高比，右上角
+  角标显示 `125%` 0.9 s 后消失。`⌘0` 回到 100 %。
+- **右键菜单**：复制图像 / 另存为 PNG… / 保存临时文件并复制路径 / 本地
+  OCR 识字 / 重置 100 % / 半透明 50 %（或 100 %）/ 关闭贴图。
+  菜单项由 `MenuTarget` 派发到 `Pin`（与 agent 的菜单同一套 objc2 写法）。
+- **位图解码**：`CGImageSourceCreateWithURL` + `kCGImageSourceShouldCacheImmediately`
+  在删除临时文件**之前**强制解码。实测教训：ImageIO 默认惰性解码，先删
+  文件会让 CGImage 变成「能读出尺寸、画不出像素」的空图——M2 最初遇到的
+  Pin 空白就是这个原因；M1 的 `synthetic_frame` 也有类似的坐标 bug
+  （`height * t / 8` 把 8 条色带压进底部 1/8 屏），一并修复并加了
+  「合成帧处处不透明」的单测。
+- **内存**：AppKit 地板（~10.4 MiB）+ 解码位图（1980×982 × 4 ≈ 7.8 MiB）
+  + 窗口 backing（960×480 × 4 ≈ 1.8 MiB）≈ **19.9–20.0 MiB**；贴图内容
+  越大占用越高，与屏幕尺寸无关。关闭窗口 → `windowWillClose` →
+  `NSApplication.terminate` → 进程退出 0，零残留。
+
+### 9.6 OCR：Vision + 短命面板进程
+
+- **流程**：工具栏 `OCR`（`O`）→ `compose()` 出标注后的选区图 →
+  `/tmp/koma-ocr/shot-<pid>.png` → 拉起 `koma --ocr <path>` →
+  capture helper 立刻退出（40 MiB 冻结帧与 overlay 同时消失）。Pin 的右键
+  「本地 OCR 识字」走同一条路。
+- **识别**（`src/ocr.rs`）：`VNRecognizeTextRequest`，
+  `recognitionLevel = .accurate`，`recognitionLanguages = ["zh-Hans",
+  "zh-Hant", "en-US"]`，`usesLanguageCorrection = true`，
+  `automaticallyDetectsLanguage = true`；`VNImageRequestHandler(cgImage:)` +
+  `performRequests` 放在**独立线程**、整个调用包在一个 `autoreleasepool`
+  里，结果只把 `String`/置信度/归一化包围盒拷出来，handler/request/
+  observation 随 pool 释放。行序按 `boundingBox` 从上到下、同一行内从左到右
+  （y 容差取行高一半）。
+- **面板**（`src/ocr_app.rs`）：NSH `Panel`，标题行显示「N 字 · X ms ·
+  离线 Vision」，正文是原生 `NSTextView`（可划选复制、垂直滚动），底部
+  「复制全部 ⌘C」「关闭 Esc」；无文字时优雅显示「未识别到文字」。`⌘C` 由
+  主线程的 local key monitor 处理，`Esc` 走 NSH 的 `close_on_escape`。
+- **文件交接**：OCR helper 解码 → 识别 → 才删除临时文件（同样的惰性解码
+  陷阱，见 §9.5）。
+- **耗时**：热调用 327–334 ms（1980×982、45 行的截图）；首次调用有一次性
+  模型编译（13–24 s）。峰值 107–110 MiB 是 Vision 自己的中间缓冲，全部
+  在短命 helper 内，agent 不受影响。
+
+### 9.7 快捷键与界面（M2 全量）
+
+| 按键 | 作用 |
+|---|---|
+| `⌃⌘A`（回退 `⌥⌘A` / `⌃⇧A` / `⌘⇧A`） | 全局唤起截图 |
+| 拖拽 / `Shift` / `Option` | 选区 / 正方形·正圆 / 从中心 |
+| `⌘A`、方向键、`Shift`+方向键 | 全屏、1 px、10 px 微调 |
+| `R` `E` `A` `B` `M` `T` | 矩形、椭圆、箭头、画笔、马赛克、文字 |
+| 再按同一工具键 | 关闭该工具（收起样式条） |
+| `⌘Z` / `⌘⇧Z` | 撤销 / 重做（工具栏按钮同步可用态） |
+| `⌘Enter` | 确认文字标注 |
+| `Esc` | 取消文字 → 关闭工具 → 清空选区 → 退出 |
+| `Enter` / `⌘C` | 复制并退出 |
+| `⌘S` / `⌘⇧C` | 另存为 / 落盘临时文件并复制路径 |
+| `O` / `P`（或 `⌘P`） | OCR / Pin（都让 capture helper 退出） |
+| Pin：拖拽 / 滚轮·捏合 / `⌘0` / `⌘C` / `⌘S` / `Esc` | 移动 / 20–400 % 缩放 / 重置 / 复制 / 另存 / 关闭 |
+
+### 9.8 自动化测试（M2）
+
+`cargo test`：**66 passed**。M2 新增：
+
+- `annotations`: 预设色、档位映射（线宽/马赛克块/字号）、箭头顶点随线宽
+  与方向、画笔中点平滑与单点落笔、采样去重与点数上限、马赛克块网格
+  （连续无洞、单点、块大小随档位、排序去重）、撤销/重做状态机、历史上限、
+  `ViewTransform` 映射、文字权重回推。
+- `geometry`: `Rect::expanded`、Pin 缩放钳制 20 %/400 %、以指针为锚点缩放
+  （含回退到 100 %）、滚动步进单调有界、离屏拖拽的最小可见钳制。
+- `render`: 文字排版（1 行 vs 2 行、空串）、文字位图确有彩色像素、矢量
+  矩形落在预期像素、箭头实心且头部更宽、马赛克块颜色（红/蓝分界）、
+  文字/马赛克目标矩形位置。
+- `output`: 标注合成逐像素校验（描边、内部不变、外部不变）。
+- `pin`: 命令行解析、缺少参数/正面尺寸校验、PNG 往返解码（并断言交接
+  文件被删除）。
+- `ocr`: 行序排序；**真实 Vision 端到端**——用 CoreGraphics 渲染
+  「koma screenshot 123 / 截图工具」的 `CGImage`，调用本地识别模块，断言
+  中英文关键词、字数、耗时；空白图不报错、零字符。
+- `sc`: 合成冻结帧处处不透明（回归 M1 的色带 bug）。
+- `session`: 拖拽草稿几何（矩形/椭圆/箭头/画笔/马赛克、越界裁剪）、
+  「单击不算图形」、样式条贴靠与翻位、预设色索引往返。
+
+### 9.9 已知限制与 M3 接口
+
+- 文字标注是「一次性」的：确认后不能双击再编辑（与微信一致，靠撤销重做）。
+- 跨屏选区里的马赛克只采样选区中心所在的那块屏（导出倍率也取该屏），
+  与工具栏/文字一致；多屏异倍率下的马赛克边缘可能有半像素差异。
+- OCR 面板与选图不在同一个进程：面板期间不能再改选区（这是低内存的代价，
+  也是设计意图）。
+- Vision 首次模型编译的 13–24 s 会落在第一张截图的 OCR 上；M3 可以在
+  agent 空闲时做一次「预热」helper（不创建窗口、不驻留缓冲）来把它挪到
+  后台。
+- Pin 暂无「贴图内再标注」「贴图组管理」「贴图位置持久化」；都留给 M3。
+- 滚动长截图、设置窗口、签名/公证、首次启动引导按 §3.8/§3.10 留到 M3。
+
+### 9.10 决策记录（M2 增补）
+
+| # | 决策 | 理由 |
+|---|---|---|
+| D7′ | Pin 改为**每张一个进程**，废弃共享 `--pins` | capture 状态在贴图出现后立刻归零；多贴图互不影响；单贴图 ~20 MiB 且有上限 |
+| D11 | 标注几何只存一份，预览与导出靠同一个仿射矩阵/同一批位图 | 预览/文件不可能漂移；像素级导出可单测 |
+| D12 | 文字用原生 `NSTextView`（而非 canvas 自绘输入） | 中文 IME 的 marked text/候选窗由 AppKit 负责，不吞字 |
+| D13 | 马赛克是「每块一像素」的位图 + 最近邻放大 | 与「块平均」语义一致；内存 KB 级；导出与预览同源 |
+| D14 | 工具栏/样式条提到 `NSStatusWindowLevel + 2` | 点击 overlay 会把同层窗口压到下面，按钮必须更高一层 |
+| D15 | Pin 用 `Titled + FullSizeContentView + 隐藏标题栏` | 无边框窗口无法成为 key，快捷键会失效；隐藏标题栏后观感不变 |
+| D16 | PNG 解码用 `kCGImageSourceShouldCacheImmediately`，先解码后删文件 | ImageIO 惰性解码；删除文件会让 CGImage 画不出像素 |

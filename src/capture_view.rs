@@ -31,13 +31,15 @@ use objc2_core_graphics::{
 };
 use objc2_quartz_core::{
     CALayer, CAShapeLayer, CATextLayer, kCAAlignmentLeft, kCAFillRuleEvenOdd, kCAFilterNearest,
-    kCAGravityResize, kCATruncationEnd,
+    kCAGravityResize, kCALineCapRound, kCALineJoinRound, kCATruncationEnd,
 };
 
 use crate::{
+    annotations::{Shape, ViewTransform},
     geometry::{
         Handle, Hit, Point, Rect, Screen, hex, hit_test, magnifier_origin, magnifier_sample,
     },
+    render,
     session::{Drag, Session},
 };
 
@@ -76,6 +78,18 @@ pub struct Ivars {
     mag_ctx: RefCell<Option<CFRetained<CGContext>>>,
     did_appear: Cell<bool>,
     mag_visible: Cell<bool>,
+    // --- M2: annotation layers -----------------------------------------
+    /// Container for the committed shapes and the live draft. Previews are
+    /// `CAShapeLayer`s over the frozen frame plus, for text and mosaic, one
+    /// small bitmap layer — never a re-rasterized screen.
+    anno_root: Retained<CALayer>,
+    anno_layers: RefCell<Vec<Retained<CALayer>>>,
+    draft_layers: RefCell<Vec<Retained<CALayer>>>,
+    /// The committed-shape revision and selection the layers were built
+    /// for; the draft version the draft layers were built for.
+    anno_revision: Cell<u64>,
+    anno_selection: Cell<Option<Rect>>,
+    draft_built: Cell<u64>,
 }
 
 define_class!(
@@ -165,12 +179,14 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let global = self.global_point(event);
+            log::debug!("view: mouseDown at ({:.0}, {:.0}) clicks {}", global.x, global.y, event.clickCount());
             let flags = event.modifierFlags();
             self.ivars().session.mouse_down(
                 global,
                 event.clickCount().max(1) as usize,
                 flags.contains(NSEventModifierFlags::Shift),
                 flags.contains(NSEventModifierFlags::Option),
+                self,
             );
             self.update_cursor(global);
         }
@@ -178,6 +194,7 @@ define_class!(
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
             let global = self.global_point(event);
+            log::debug!("view: mouseDragged to ({:.0}, {:.0})", global.x, global.y);
             let flags = event.modifierFlags();
             self.ivars().session.mouse_dragged(
                 global,
@@ -193,6 +210,7 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             let global = self.global_point(event);
+            log::debug!("view: mouseUp at ({:.0}, {:.0})", global.x, global.y);
             let flags = event.modifierFlags();
             self.ivars().session.mouse_up(
                 global,
@@ -299,6 +317,8 @@ impl CaptureView {
         let mag_text = label_text(display.scale);
         mag_text.setFontSize(10.0);
 
+        let anno_root = CALayer::new();
+        root.addSublayer(&anno_root);
         root.addSublayer(&shade);
         root.addSublayer(&hover);
         root.addSublayer(&border);
@@ -336,6 +356,12 @@ impl CaptureView {
             mag_ctx: RefCell::new(None),
             did_appear: Cell::new(false),
             mag_visible: Cell::new(false),
+            anno_root,
+            anno_layers: RefCell::new(Vec::new()),
+            draft_layers: RefCell::new(Vec::new()),
+            anno_revision: Cell::new(u64::MAX),
+            anno_selection: Cell::new(None),
+            draft_built: Cell::new(u64::MAX),
         };
         let view = Self::alloc(mtm).set_ivars(ivars);
         // SAFETY: NSView's designated initializer, on the main thread.
@@ -411,6 +437,8 @@ impl CaptureView {
             ivars.root.setContentsGravity(unsafe { kCAGravityResize });
             ivars.root.setContentsScale(scale);
         }
+
+        self.sync_annotations(&state, image.map(|image| &**image));
 
         let selection = state.selection;
         let sel_local = selection.and_then(|s| ivars.display.local_part(s));
@@ -695,6 +723,80 @@ impl CaptureView {
         ivars.mag_text.setHidden(false);
     }
 
+    /// Rebuilds only what changed: committed shapes when the history moved,
+    /// the draft while a drag is in flight. The frozen frame is never
+    /// redrawn, and a text/mosaic preview is one small bitmap.
+    fn sync_annotations(&self, state: &crate::session::State, image: Option<&CGImage>) {
+        let ivars = self.ivars();
+        let size = self.bounds().size;
+        if size.width <= 0.0 || size.height <= 0.0 {
+            return;
+        }
+        ivars.anno_root.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(size.width, size.height),
+        ));
+        let selection = state.selection;
+        let changed =
+            ivars.anno_revision.get() != state.revision || ivars.anno_selection.get() != selection;
+        if changed {
+            for layer in ivars.anno_layers.borrow_mut().drain(..) {
+                layer.removeFromSuperlayer();
+            }
+            let mut built = Vec::new();
+            if let Some(selection) = selection {
+                let origin = Point::new(
+                    selection.x - ivars.display.frame.x,
+                    selection.y - ivars.display.frame.y,
+                );
+                let transform = ViewTransform::layer(size.height, origin);
+                for shape in state.annotations.shapes() {
+                    built.extend(shape_layers(
+                        shape,
+                        &transform,
+                        selection,
+                        &ivars.display,
+                        image,
+                        (size.width, size.height),
+                    ));
+                }
+            }
+            for layer in &built {
+                ivars.anno_root.addSublayer(layer);
+            }
+            *ivars.anno_layers.borrow_mut() = built;
+            ivars.anno_revision.set(state.revision);
+            ivars.anno_selection.set(selection);
+            ivars.draft_built.set(u64::MAX);
+        }
+        if ivars.draft_built.get() != state.draft_version {
+            for layer in ivars.draft_layers.borrow_mut().drain(..) {
+                layer.removeFromSuperlayer();
+            }
+            let mut built = Vec::new();
+            if let (Some(selection), Some(draft)) = (selection, state.draft.as_ref()) {
+                let origin = Point::new(
+                    selection.x - ivars.display.frame.x,
+                    selection.y - ivars.display.frame.y,
+                );
+                let transform = ViewTransform::layer(size.height, origin);
+                built.extend(shape_layers(
+                    draft,
+                    &transform,
+                    selection,
+                    &ivars.display,
+                    image,
+                    (size.width, size.height),
+                ));
+            }
+            for layer in &built {
+                ivars.anno_root.addSublayer(layer);
+            }
+            *ivars.draft_layers.borrow_mut() = built;
+            ivars.draft_built.set(state.draft_version);
+        }
+    }
+
     fn magnifier_context(&self, side: usize) -> Option<CFRetained<CGContext>> {
         if let Some(ctx) = self.ivars().mag_ctx.borrow().as_ref() {
             return Some(CFRetained::clone(ctx));
@@ -745,6 +847,137 @@ impl nsh_platform_macos::NativeComponent for CaptureViewComponent {
     }
 
     fn set_prop(&mut self, _name: &str, _value: Option<&nsh_core::JsonValue>) {}
+}
+
+/// The preview layers for one shape on one display: vector shapes become a
+/// `CAShapeLayer` with the same `CGPath` the exporter draws, text becomes a
+/// `CALayer` holding the CoreText bitmap at the display's scale, and a mosaic
+/// stroke becomes a `CALayer` holding one pixel per block (nearest-neighbour
+/// when enlarged, so the squares stay crisp).
+fn shape_layers(
+    shape: &Shape,
+    transform: &ViewTransform,
+    selection: Rect,
+    display: &Screen,
+    image: Option<&CGImage>,
+    view: (f64, f64),
+) -> Vec<Retained<CALayer>> {
+    let mut out = Vec::new();
+    let Some(part) = display.local_part(selection) else {
+        return out;
+    };
+    let selection_origin = Point::new(selection.x - display.frame.x, selection.y - display.frame.y);
+    // The display's part of the selection, in selection-local points: shapes
+    // outside it are culled (a cross-screen selection only shows each shape
+    // on the display it belongs to).
+    let local_part = Rect::new(
+        part.x - selection_origin.x,
+        part.y - selection_origin.y,
+        part.w,
+        part.h,
+    );
+    match shape {
+        Shape::Text {
+            origin,
+            text,
+            color,
+            size,
+        } => {
+            let Some(text_image) = render::text_image(text, *size, *color, display.scale) else {
+                return out;
+            };
+            let rect = Rect::new(origin.x, origin.y, text_image.width, text_image.height);
+            if !rect.intersects(&local_part) {
+                return out;
+            }
+            let layer = CALayer::new();
+            let frame = transform.rect(rect);
+            layer.setFrame(CGRect::new(
+                CGPoint::new(frame.x, frame.y),
+                CGSize::new(frame.w, frame.h),
+            ));
+            // SAFETY: the layer retains its contents; the bitmap is alive.
+            let raw = CFRetained::as_ptr(&text_image.image).as_ptr();
+            let object: &AnyObject = unsafe { &*(raw as *const AnyObject) };
+            unsafe { layer.setContents(Some(object)) };
+            layer.setContentsGravity(unsafe { kCAGravityResize });
+            layer.setContentsScale(display.scale);
+            out.push(layer);
+        }
+        Shape::Mosaic { points, brush } => {
+            let Some(image) = image else { return out };
+            let source = render::Source {
+                image,
+                screen: display,
+                selection,
+            };
+            let Some(mosaic) = render::mosaic_image(points, *brush, &source, display.scale) else {
+                return out;
+            };
+            log::debug!(
+                "view: mosaic {}x{} block(s) at ({:.0}, {:.0})",
+                mosaic.cols,
+                mosaic.rows,
+                mosaic.rect.x,
+                mosaic.rect.y
+            );
+            if !mosaic.rect.intersects(&local_part) {
+                return out;
+            }
+            let layer = CALayer::new();
+            let frame = transform.rect(mosaic.rect);
+            layer.setFrame(CGRect::new(
+                CGPoint::new(frame.x, frame.y),
+                CGSize::new(frame.w, frame.h),
+            ));
+            // SAFETY: the layer retains its contents; the bitmap is alive.
+            let raw = CFRetained::as_ptr(&mosaic.image).as_ptr();
+            let object: &AnyObject = unsafe { &*(raw as *const AnyObject) };
+            unsafe { layer.setContents(Some(object)) };
+            layer.setContentsGravity(unsafe { kCAGravityResize });
+            layer.setMagnificationFilter(unsafe { kCAFilterNearest });
+            layer.setMinificationFilter(unsafe { kCAFilterNearest });
+            layer.setContentsScale(display.scale);
+            out.push(layer);
+        }
+        vector => {
+            if let Some(bounds) = vector.bounds()
+                && !bounds.intersects(&local_part)
+            {
+                return out;
+            }
+            let Some(path) = render::layer_path(vector, transform) else {
+                return out;
+            };
+            let Some(paint) = vector.paint() else {
+                return out;
+            };
+            let shape_layer = CAShapeLayer::new();
+            shape_layer.setFrame(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(view.0, view.1),
+            ));
+            shape_layer.setPath(Some(&path));
+            shape_layer.setContentsScale(display.scale);
+            match paint {
+                crate::annotations::Paint::Stroke { width, color } => {
+                    let cg = color.cg();
+                    shape_layer.setFillColor(None);
+                    shape_layer.setStrokeColor(Some(&cg));
+                    shape_layer.setLineWidth(width);
+                    shape_layer.setLineCap(unsafe { kCALineCapRound });
+                    shape_layer.setLineJoin(unsafe { kCALineJoinRound });
+                }
+                crate::annotations::Paint::Fill { color } => {
+                    let cg = color.cg();
+                    shape_layer.setFillColor(Some(&cg));
+                    shape_layer.setStrokeColor(None);
+                }
+            }
+            out.push(Retained::into_super(shape_layer));
+        }
+    }
+    out
 }
 
 fn label_background() -> Retained<CALayer> {
