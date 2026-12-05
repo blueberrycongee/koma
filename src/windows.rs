@@ -203,6 +203,11 @@ pub fn window_at(
     point: Point,
     cycle: Option<usize>,
 ) -> Option<&WindowInfo> {
+    // The pointer-move path asks with `cycle: None`: return the first hit
+    // without allocating the `Vec` `windows_at` would build.
+    if cycle.is_none() {
+        return windows.iter().find(|w| w.bounds.contains(point));
+    }
     let hits = windows_at(windows, point);
     if hits.is_empty() {
         return None;

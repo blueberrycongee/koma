@@ -180,9 +180,10 @@ The project builds against the local NSH checkout (`../nsh`):
 
 ```sh
 cargo build --release
-cargo test                             # 66 unit/integration tests, incl. Vision
+cargo test                             # 67 unit/integration tests, incl. Vision
 ./target/release/koma                  # resident agent (menu bar)
 ./scripts/measure-memory.sh            # latency + memory + pin + OCR gates
+./scripts/perf-probe.sh                # 120 Hz hot path: 200 paced frames/phase
 ./scripts/bundle-app.sh                # build/Koma.app (LSUIElement, ad-hoc)
 ```
 
@@ -191,7 +192,8 @@ Notes:
 - `./target/release/koma --capture` opens the overlay. `--headless` selects
   a region, annotates (with `--annotate`) and copies it, then exits (for CI);
   `--synthetic` skips ScreenCaptureKit; `--preview` leaves the toolbar and
-  style bar on screen for a screenshot.
+  style bar on screen for a screenshot; `--perf-probe` drives 200 paced
+  moves/drags per phase and prints median/P99 hot-path latency.
 - `koma --pin <png> --x … --y … --w … --h … [--autoclose ms]` is a floating
   pin; `koma --ocr <png> [--selftest]` runs Vision and (without `--selftest`)
   shows the result panel.

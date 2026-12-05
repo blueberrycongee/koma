@@ -23,7 +23,7 @@ use crate::geometry::{Point, Rect};
 pub const MAX_SHAPES: usize = 400;
 /// Drag samples closer than this (points) are dropped from pen/mosaic
 /// strokes: below one pixel at 2× and below what a hand can add.
-pub const MIN_STEP: f64 = 1.2;
+pub const MIN_STEP: f64 = 1.5;
 /// A runaway drag cannot allocate more than this per stroke.
 pub const MAX_POINTS: usize = 4000;
 
@@ -482,12 +482,25 @@ pub struct Block {
 /// selection's size in points: blocks outside it are never painted, so the
 /// grid always maps onto real pixels.
 pub fn mosaic_blocks(points: &[Point], brush: f64, bounds: (f64, f64)) -> Vec<Block> {
+    let mut set = BTreeSet::new();
+    mosaic_blocks_into(&mut set, points, brush, bounds);
+    set.into_iter().collect()
+}
+
+/// Adds the blocks a stroke segment covers to an existing set. The preview's
+/// draft uses this to stamp only the newest samples, so a long stroke does
+/// not re-walk every earlier point on every mouse event.
+pub fn mosaic_blocks_into(
+    set: &mut BTreeSet<Block>,
+    points: &[Point],
+    brush: f64,
+    bounds: (f64, f64),
+) {
     let brush = brush.max(1.0);
     let radius = brush / 2.0;
     // The block counts the selection actually has.
     let max_col = (bounds.0 / brush).ceil() as i32 - 1;
     let max_row = (bounds.1 / brush).ceil() as i32 - 1;
-    let mut set = BTreeSet::new();
     let stamp = |p: Point, set: &mut BTreeSet<Block>| {
         let col0 = (((p.x - radius) / brush).floor() as i32 - 1).max(0);
         let col1 = (((p.x + radius) / brush).ceil() as i32 + 1).min(max_col);
@@ -511,7 +524,7 @@ pub fn mosaic_blocks(points: &[Point], brush: f64, bounds: (f64, f64)) -> Vec<Bl
     };
     match points.len() {
         0 => {}
-        1 => stamp(points[0], &mut set),
+        1 => stamp(points[0], set),
         _ => {
             let step = (brush / 4.0).max(0.75);
             for pair in points.windows(2) {
@@ -522,12 +535,11 @@ pub fn mosaic_blocks(points: &[Point], brush: f64, bounds: (f64, f64)) -> Vec<Bl
                 let steps = (distance / step).ceil().max(1.0) as usize;
                 for i in 0..=steps {
                     let t = i as f64 / steps as f64;
-                    stamp(Point::new(a.x + dx * t, a.y + dy * t), &mut set);
+                    stamp(Point::new(a.x + dx * t, a.y + dy * t), set);
                 }
             }
         }
     }
-    set.into_iter().collect()
 }
 
 /// Adds `p` to a freehand stroke unless it is a duplicate or the stroke is

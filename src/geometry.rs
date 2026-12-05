@@ -642,8 +642,22 @@ pub const PIN_MAX_SCALE: f64 = 4.0;
 /// delta (positive = up = zoom in); the exponential keeps every notch the
 /// same ratio, so zooming feels linear to the hand. Never无极 beyond the
 /// clamp, so holding the wheel cannot run away.
+#[allow(dead_code)]
 pub fn pin_scale_step(scale: f64, delta: f64) -> f64 {
-    (scale * (delta * 0.02).exp()).clamp(PIN_MIN_SCALE, PIN_MAX_SCALE)
+    pin_scroll_scale(scale, delta, true)
+}
+
+/// The same zoom for both input devices. A trackpad reports many small,
+/// precise deltas, so the exponential is applied continuously; a classic
+/// wheel reports one notch at a time (usually ±1), so each event is one
+/// deliberate 12 % step instead of a tiny fractional nudge.
+pub fn pin_scroll_scale(scale: f64, delta: f64, precise: bool) -> f64 {
+    let factor = if precise {
+        (delta * 0.015).exp()
+    } else {
+        (delta.signum() * 0.12).exp()
+    };
+    (scale * factor).clamp(PIN_MIN_SCALE, PIN_MAX_SCALE)
 }
 
 /// Rescales a pin window from `current` to `scale × natural`, keeping the
@@ -1093,6 +1107,14 @@ mod tests {
         assert!(pin_scale_step(1.0, 1.0) > 1.0);
         assert!(pin_scale_step(1.0, -1.0) < 1.0);
         approx(pin_scale_step(1.0, 0.0), 1.0);
+        // A classic wheel steps by a fixed ratio; a precise trackpad delta
+        // is smooth and smaller.
+        approx(pin_scroll_scale(1.0, 1.0, false), 0.12_f64.exp());
+        assert!(pin_scroll_scale(1.0, 1.0, false) > pin_scroll_scale(1.0, 1.0, true));
+        approx(
+            pin_scroll_scale(1.0, 1.0, false) / pin_scroll_scale(1.0, 2.0, false),
+            1.0,
+        );
         // A 400 pt pin at 125 % reports the same scale.
         approx(
             pin_scale(

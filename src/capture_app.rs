@@ -34,6 +34,9 @@ pub fn run_capture() -> std::process::ExitCode {
     // `--preview`: an automated screenshot of the UI itself (selection,
     // toolbar and style bar), for visual QA without a human.
     let preview = std::env::args().any(|a| a == "--preview");
+    // `--perf-probe`: drive 200 synthetic mouse moves/drags through the
+    // real overlay and report per-frame median/P99 latency.
+    let perf_probe = std::env::args().any(|a| a == "--perf-probe");
 
     // Discover the displays first and start ScreenCaptureKit before any of
     // AppKit/NSH's slower initialization. `screens::screen_set` only needs
@@ -85,6 +88,7 @@ pub fn run_capture() -> std::process::ExitCode {
         auto || preview,
         demo,
         preview,
+        perf_probe,
     );
     session::install(session);
 
@@ -118,7 +122,7 @@ fn begin_session() {
     }
     // NSH window handles live on the engine: open/close/move requests from
     // the main thread are drained here.
-    std::mem::forget(set_interval(Duration::from_millis(8), crate::ui::pump));
+    std::mem::forget(set_interval(Duration::from_millis(4), crate::ui::pump));
     session::dispatch(MainAction::Begin);
     // The tick only runs while the helper lives; the handle can be
     // forgotten because the process owns both.
