@@ -27,6 +27,7 @@ exact revision. If you update the path dependencies, update `Cargo.lock` and the
 
 ```sh
 ./scripts/version.sh check      # Cargo.toml = Cargo.lock = cask; CHANGELOG has [Unreleased]
+bash -n scripts/*.sh            # shell syntax gate (CI also runs this)
 cargo fmt -p koma --check       # Koma only; NSH's config targets nightly rustfmt
 cargo test --locked
 cargo build --release --locked --bins
@@ -64,7 +65,7 @@ the pull request. The hard rules are:
 | `src/pin.rs` | one floating pin per process |
 | `src/ocr.rs`, `src/ocr_app.rs` | Vision request and result panel |
 | `src/output.rs` | copy/save/temp output |
-| `scripts/` | packaging, memory gates, icon generation |
+| `scripts/` | packaging, release automation, memory gates, icon generation |
 | `assets/` | committed icon, menu-bar template and README banner |
 | `.github/workflows/` | CI and tag-driven release |
 
@@ -98,9 +99,10 @@ edits. These must always agree with it:
   for every released version).
 
 `./scripts/version.sh check` validates all of them and runs in CI; the release
-workflow runs `check --tag "$GITHUB_REF_NAME"`, so a tag whose version differs
-from `Cargo.toml` or has no changelog entry cannot publish. Git tags are
-`v<version>` with no independent version of their own.
+workflow runs `check --tag "$GITHUB_REF_NAME"`, which also rejects an empty
+`## [X.Y.Z]` section, so a tag whose version differs from `Cargo.toml` or has no
+release notes cannot publish. Git tags are `v<version>` with no independent
+version of their own.
 
 ### Semantic Versioning 2.0.0
 
@@ -155,44 +157,148 @@ Keep commits focused. A breaking change is `feat!:`/`fix!:` or a
 `BREAKING CHANGE:` footer, and it must be reflected in the version and the
 changelog. The release commit is `chore(release): vX.Y.Z`.
 
-### Standard release flow
+### One-command release
+
+Write the user-visible notes under `## [Unreleased]` first: `bump` moves that
+body under the new dated `## [X.Y.Z]` heading. Then run:
 
 ```sh
-# 1. choose the next version; updates Cargo.toml, Cargo.lock, the cask and
-#    inserts a dated CHANGELOG heading below [Unreleased]
-./scripts/version.sh bump minor          # or patch | major | 0.2.0
+# always start with a plan; no file, commit, tag or upload is touched
+./scripts/release.sh minor --dry-run
 
-# 2. review/edit CHANGELOG.md: the Unreleased notes are now the release notes
-#    for the new version; add anything missing
+# sign, notarise, staple, sync the cask checksum, commit, tag and publish
+CODESIGN_IDENTITY="Developer ID Application: …" \
+NOTARY_PROFILE="<your-notarytool-profile>" \
+./scripts/release.sh minor --publish
+```
 
-# 3. run the gates before committing
-./scripts/version.sh check --tag v0.2.0
+The target is `patch`, `minor`, `major`, an exact `X.Y.Z`, or `current`
+(package what `Cargo.toml` already says). `./scripts/release.sh current
+--publish` publishes a version whose release commit already exists (for example
+after preparing it by hand).
+
+| Option | Effect |
+|---|---|
+| `--publish` | annotated tag `vX.Y.Z`, push `main` and the tag, extract the exact `## [X.Y.Z]` section as release notes, `gh release create` with the notarised DMG + `.sha256`. Refuses to overwrite an existing Release or move an existing tag. |
+| `--install` | install the stapled app into `/Applications/Koma.app` and restart it after notarisation. |
+| `--dry-run` | validate the branch, worktree, version, changelog and credentials; print the complete plan. It never bumps, builds, commits, tags, installs or uploads. |
+| `--skip-gates` | emergency only: skip `perf-probe.sh` and `measure-memory.sh`. `cargo fmt --check` and `cargo test` still run. |
+
+The real pipeline is fail-fast:
+
+1. require branch `main` and a clean worktree;
+2. `./scripts/version.sh bump <target>` (skipped for `current`);
+3. `./scripts/version.sh check --tag "v$VERSION"`, which requires a non-empty
+   `## [$VERSION]` changelog section;
+4. `cargo fmt -p koma --check`, `cargo test --locked` (after the same
+   one-time Vision warm-up CI uses), `cargo build --release --locked --bins`,
+   then `./scripts/perf-probe.sh` and `./scripts/measure-memory.sh`;
+5. `./scripts/notarize.sh`: Developer ID signature, Apple notarisation,
+   stapling, `spctl` verification and the DMG + `.sha256`;
+6. write the notarised DMG's SHA-256 into `packaging/homebrew/koma.rb`;
+7. commit `chore(release): vX.Y.Z` if version or cask files changed;
+8. only with `--publish`, tag, push and create the GitHub Release.
+
+If the run fails before step 7, the four version files are restored to `HEAD`;
+a half-release is never published. `bump` itself still does not commit or tag,
+so the manual flow below remains available.
+
+### Apple credentials
+
+`scripts/notarize.sh` accepts either local or CI authentication; they are
+interchangeable and never stored in the repository:
+
+```sh
+# local: a notarytool profile created once
+xcrun notarytool store-credentials "<profile>" \
+  --apple-id "…" --team-id "…" --password "<app-specific-password>"
+CODESIGN_IDENTITY="Developer ID Application: …" \
+NOTARY_PROFILE="<profile>" ./scripts/notarize.sh
+
+# CI: App Store Connect API key
+APPLE_API_KEY=/path/to/AuthKey_<id>.p8 \
+APPLE_API_KEY_ID="<id>" \
+APPLE_API_ISSUER="<issuer-uuid>" \
+CODESIGN_IDENTITY="Developer ID Application: …" ./scripts/notarize.sh
+```
+
+For GitHub Actions, keep these repository secrets. The certificate and key are
+base64-encoded; `APPLE_SIGNING_CERT_P12` is the exported `.p12`,
+`APPLE_API_KEY_P8` is the `.p8` (raw PEM also works), and the workflow deletes
+both from `$RUNNER_TEMP` and removes the temporary keychain in an `always()`
+step:
+
+| Secret | Contents |
+|---|---|
+| `APPLE_SIGNING_CERT_P12` | base64 of the Developer ID Application `.p12` |
+| `APPLE_SIGNING_CERT_PASSWORD` | password for that `.p12` |
+| `APPLE_API_KEY_P8` | base64 of `AuthKey_<id>.p8` |
+| `APPLE_API_KEY_ID` | the App Store Connect key ID |
+| `APPLE_API_ISSUER` | the App Store Connect issuer UUID |
+| `CODESIGN_IDENTITY` | e.g. `Developer ID Application: Name (TEAMID)` |
+
+### CI release safety
+
+`.github/workflows/release.yml` is deliberately not a second, competing
+publisher:
+
+- A `v*` tag push runs the shell/version gates, formatting, tests, release
+  build, `bundle-app.sh` and `build-dmg.sh`. With no Apple secrets it uploads
+  the DMG and `.sha256` as a **workflow artifact for 14 days** and writes this
+  to the step summary:
+  `未配置 Apple 公证 Secrets，跳过覆盖 GitHub Release；正式公证包请使用本机 ./scripts/release.sh 发布。`
+- It **never overwrites an existing GitHub Release**. If `gh release view` finds
+  the tag, the existing assets and notes are preserved, even when the run has
+  full Apple credentials.
+- When all six Apple secrets above are configured, CI signs, notarises and
+  staples the artefacts with the same `scripts/notarize.sh`, then creates the
+  Release only if it does not already exist.
+- `workflow_dispatch` takes an existing `tag` and a `publish_unsigned` boolean
+  (default `false`). An unsigned **pre-release** is created only when that box
+  is explicitly checked *and* the target Release is absent. It is never attached
+  to an existing Release.
+- This is what makes the local flow safe: after `./scripts/release.sh --publish`
+  uploads the notarised DMG, the tag-triggered CI run finds the Release and
+  leaves it alone.
+
+The workflow re-runs the tag gate before building, so never move or reuse a tag
+to make a mismatched version pass; bump and tag a new version instead.
+
+### Manual release (fallback)
+
+```sh
+./scripts/version.sh bump minor          # or patch | major | 0.3.0
+# edit CHANGELOG.md: [Unreleased] was moved under the new dated heading
+./scripts/version.sh check --tag v0.3.0  # also rejects an empty section
 cargo fmt -p koma --check
 cargo test --locked
 cargo build --release --locked --bins
+./scripts/perf-probe.sh
 ./scripts/measure-memory.sh
 
-# 4. commit and create an annotated tag
-git add -A
-git commit -m "chore(release): v0.2.0"
-git tag -a v0.2.0 -m "Koma v0.2.0"
-
-# 5a. local signed + notarised build (Developer ID and Apple credentials)
 CODESIGN_IDENTITY="Developer ID Application: …" \
 NOTARY_PROFILE="<your-notarytool-profile>" \
 ./scripts/notarize.sh
 
-# 5b. or push the tag for CI-built artefacts
-git push origin main v0.2.0
+# release.sh does this automatically; for a manual run, replace the cask sha256
+# with build/Koma-<version>-arm64.dmg.sha256, then commit, tag and publish.
+git add -A
+git commit -m "chore(release): v0.3.0"
+git tag -a v0.3.0 -m "Koma v0.3.0"
+git push origin main v0.3.0
+gh release create v0.3.0 --title "Koma 0.3.0" --notes-file <notes> \
+  build/Koma-0.3.0-arm64.dmg build/Koma-0.3.0-arm64.dmg.sha256
 ```
 
-`bump` deliberately does not commit or tag. Review the diff first. The release
-workflow re-runs the tag gate before building, so never move or reuse a tag to
-make a mismatched version pass; bump and tag a new version instead.
+`gh release create` fails if the Release already exists; do not delete or
+force-overwrite a published Release to work around that. Fix the release notes
+or bump to a new version instead. If `gh release create` fails after the tag is
+pushed, create the Release from the existing `build/Koma-<version>-arm64.dmg`
+and `.sha256`; do not rebuild, move the tag, or overwrite a Release.
 
-After a signed DMG exists, replace `sha256` in `packaging/homebrew/koma.rb`
-with the value in `build/Koma-<version>-arm64.dmg.sha256` (the version line is
-already kept in sync by `bump`).
+`packaging/homebrew/koma.rb` must always point at the notarised DMG. The
+one-command flow rewrites its `sha256` from the `.sha256` produced by
+`notarize.sh`; the cask `version` is kept in sync by `scripts/version.sh bump`.
 
 ## License
 
