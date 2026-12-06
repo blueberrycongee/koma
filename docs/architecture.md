@@ -828,7 +828,7 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape> }  // undo/redo
   helper 的 key monitor 只拦 `Esc`（取消）与 `⌘Enter`（确认），其余按键全部
   交给 text view；点击别处也会先确认。`setHorizontallyResizable` + 通知
   观察者让它随输入变宽。
-- 工具栏是浅色磨砂胶囊（516×40pt）：六个标注工具、Pin / 长图 / OCR /
+- 工具栏是浅色磨砂胶囊（548×40pt）：六个标注工具、Pin / 长图 / OCR / 美化 /
   临时、撤销 / 重做 / 保存 / 取消 / 复制，图标全部是手绘矢量细线（无图片
   资产，Retina 矢量）。撤销/重做的可用态由 NSH signal 驱动（主线程写、
   engine 线程读），图标 `contentTintColor` 随之变淡。二级样式条

@@ -149,6 +149,7 @@ pub fn run() -> std::process::ExitCode {
             "--capture"
                 | "--pin"
                 | "--ocr"
+                | "--beautify"
                 | "--scroll"
                 | "--settings"
                 | "--m0-panel"
