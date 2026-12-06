@@ -51,9 +51,12 @@ use crate::geometry::{
 };
 use crate::{ocr_app, output, screens};
 
-/// How long the zoom badge stays visible.
+/// How long the zoom/action badge stays visible.
 const BADGE_SECONDS: f64 = 0.9;
-const BADGE_SIZE: (f64, f64) = (62.0, 22.0);
+const BADGE_HEIGHT: f64 = 22.0;
+/// Narrow badges ("125%", "已复制") share the compact zoom pill's width;
+/// a longer confirmation grows it instead of clipping ("已复制路径").
+const BADGE_MIN_WIDTH: f64 = 62.0;
 /// The hairline rim on the pin's rounded corner: a pale line that separates
 /// the bitmap from whatever is behind it without boxing it in.
 const BORDER_ALPHA: f64 = 0.14;
@@ -156,14 +159,35 @@ impl Pin {
 
     fn copy(&self) {
         match output::copy_image(&self.image) {
-            Ok(()) => log::info!("pin: copied to the clipboard"),
+            Ok(()) => {
+                self.view.show_badge("已复制");
+                log::info!("pin: copied to the clipboard");
+            }
             Err(e) => log::warn!("pin: copy failed: {e}"),
         }
     }
 
     fn save(&self) {
+        // `output::present_panel` puts the save dialog at
+        // `NSStatusWindowLevel + 4`, above this pin's status level. Keep the
+        // invariant explicit: should a future change ever raise the pin,
+        // step it below the dialog for the duration of the modal instead
+        // of letting it bury the save box.
+        let save_level = NSStatusWindowLevel + 4;
+        let previous_level = self.panel.level();
+        if previous_level >= save_level {
+            self.panel.setLevel(save_level - 1);
+        }
         let name = output::default_name();
-        match output::save_panel(&self.image, &name) {
+        let saved = output::save_panel(&self.image, &name);
+        if previous_level >= save_level {
+            self.panel.setLevel(previous_level);
+        }
+        // The modal dialog took key status; give the pin its keyboard
+        // shortcuts (⌘C/⌘S/⌘0/Esc) back without a second click.
+        self.panel.makeKeyWindow();
+        self.panel.makeFirstResponder(Some(&*self.view));
+        match saved {
             Some(path) => log::info!("pin: saved to {}", path.display()),
             None => log::info!("pin: save cancelled"),
         }
@@ -171,7 +195,10 @@ impl Pin {
 
     fn temp_path(&self) {
         match output::temp_png(&self.image) {
-            Ok(path) => log::info!("pin: wrote {} and copied its path", path.display()),
+            Ok(path) => {
+                self.view.show_badge("已复制路径");
+                log::info!("pin: wrote {} and copied its path", path.display());
+            }
             Err(e) => log::warn!("pin: temp file failed: {e}"),
         }
     }
@@ -188,6 +215,7 @@ impl Pin {
         let alpha = self.panel.alphaValue();
         let next = if alpha < 0.99 { 1.0 } else { TRANSLUCENT_ALPHA };
         self.panel.setAlphaValue(next);
+        self.view.show_badge(&format!("{:.0}%", next * 100.0));
         log::info!("pin: opacity {:.0}%", next * 100.0);
     }
 
@@ -203,6 +231,8 @@ struct PinViewIvars {
     badge_bg: Retained<CALayer>,
     badge_timer: RefCell<Option<Retained<NSTimer>>>,
     badge_text: RefCell<String>,
+    /// The badge's current width; grows for longer confirmations.
+    badge_width: Cell<f64>,
     drag: Cell<Option<(Rect, Point)>>,
     primary_height: Cell<f64>,
     /// The image pointed at by `root.contents` and the last laid-out size:
@@ -363,7 +393,7 @@ impl PinView {
         )));
         badge_bg.setBorderColor(Some(&CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.09)));
         badge_bg.setBorderWidth(0.5);
-        badge_bg.setCornerRadius(BADGE_SIZE.1 / 2.0);
+        badge_bg.setCornerRadius(BADGE_HEIGHT / 2.0);
         badge_bg.setHidden(true);
         let badge = CATextLayer::new();
         badge.setFontSize(11.0);
@@ -388,6 +418,7 @@ impl PinView {
             badge_bg,
             badge_timer: RefCell::new(None),
             badge_text: RefCell::new(String::new()),
+            badge_width: Cell::new(0.0),
             drag: Cell::new(None),
             primary_height: Cell::new(primary_height),
             image: Cell::new(0),
@@ -468,26 +499,39 @@ impl PinView {
             ivars.nearest.set(Some(nearest));
         }
         // The badge sits in the top-right corner, inside the image. Its
-        // frames only depend on the view size, so a drag does not touch
-        // them; a zoom (which resizes the panel) does.
-        if resized || ivars.badge.frame().size.width == 0.0 {
-            let x = (bounds.width - BADGE_SIZE.0 - 8.0).max(0.0);
-            let y = (bounds.height - BADGE_SIZE.1 - 8.0).max(0.0);
-            ivars.badge_bg.setFrame(CGRect::new(
-                CGPoint::new(x, y),
-                CGSize::new(BADGE_SIZE.0, BADGE_SIZE.1),
-            ));
-            ivars.badge.setFrame(CGRect::new(
-                CGPoint::new(x, y + 4.0),
-                CGSize::new(BADGE_SIZE.0, 14.0),
-            ));
+        // width follows the text ("已复制路径" is wider than a zoom
+        // percentage), so it is laid out both on resize and on every new
+        // message.
+        if resized || ivars.badge_width.get() == 0.0 {
+            self.layout_badge(ivars.badge_width.get().max(BADGE_MIN_WIDTH));
         }
     }
 
-    /// Shows "125%" for a moment, then hides it.
+    /// Places the badge capsule in the view's top-right corner, `width`
+    /// wide, clamped so it never leaves the image.
+    fn layout_badge(&self, width: f64) {
+        let ivars = self.ivars();
+        let bounds = self.bounds().size;
+        let width = width.min((bounds.width - 16.0).max(BADGE_MIN_WIDTH));
+        let _no_animations = NoAnimations::new();
+        let x = (bounds.width - width - 8.0).max(0.0);
+        let y = (bounds.height - BADGE_HEIGHT - 8.0).max(0.0);
+        ivars.badge_bg.setFrame(CGRect::new(
+            CGPoint::new(x, y),
+            CGSize::new(width, BADGE_HEIGHT),
+        ));
+        ivars.badge.setFrame(CGRect::new(
+            CGPoint::new(x, y + 4.0),
+            CGSize::new(width, 14.0),
+        ));
+        ivars.badge_width.set(width);
+    }
+
+    /// Shows "125%" (or "已复制") for a moment, then hides it.
     fn show_badge(&self, text: &str) {
         let ivars = self.ivars();
         let _no_animations = NoAnimations::new();
+        self.layout_badge(badge_width(text));
         ivars.badge_bg.setHidden(false);
         ivars.badge.setHidden(false);
         // Re-setting the same percentage restarts CoreText for nothing;
@@ -528,18 +572,20 @@ impl PinView {
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("koma pin"));
         menu.setAutoenablesItems(false);
         let opacity = if pin.panel.alphaValue() < 0.99 {
-            "不透明 100%"
+            "恢复不透明"
         } else {
-            "半透明 50%"
+            "半透明显示"
         };
+        // Three groups, in the order the user reaches for them: what the
+        // picture goes into, how it is shown, and the way out.
         let items: [(&str, &str, Sel); 7] = [
-            ("复制图像", "c", sel!(copyPin:)),
-            ("另存为 PNG…", "s", sel!(savePin:)),
-            ("保存临时文件并复制路径", "", sel!(tempPin:)),
-            ("本地 OCR 识字", "", sel!(ocrPin:)),
-            ("重置 100%", "0", sel!(resetPin:)),
+            ("复制图片", "c", sel!(copyPin:)),
+            ("存储为…", "s", sel!(savePin:)),
+            ("复制文件路径", "", sel!(tempPin:)),
+            ("识别文字", "", sel!(ocrPin:)),
+            ("实际大小", "0", sel!(resetPin:)),
             (opacity, "", sel!(opacityPin:)),
-            ("关闭贴图", "", sel!(closePin:)),
+            ("关闭贴图", "\u{1b}", sel!(closePin:)),
         ];
         for (title, key, action) in items {
             // SAFETY: AppKit's item initializer; the target answers every
@@ -554,9 +600,17 @@ impl PinView {
                 )
             };
             item.setEnabled(true);
+            // Key equivalents default to Command; Esc is the exception, so
+            // the menu shows a plain "esc" next to 关闭贴图.
+            if key == "\u{1b}" {
+                item.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+            }
             // SAFETY: as above.
             unsafe { item.setTarget(Some(&*target as &AnyObject)) };
             menu.addItem(&item);
+            if action == sel!(ocrPin:) || action == sel!(opacityPin:) {
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+            }
         }
         let location = self.convertPoint_fromView(event.locationInWindow(), None);
         menu.popUpMenuPositioningItem_atLocation_inView(None, location, Some(self));
@@ -706,6 +760,16 @@ fn load_image(path: &std::path::Path) -> Result<CFRetained<CGImage>, String> {
     };
     let _ = std::fs::remove_file(path);
     Ok(image)
+}
+
+/// The panel's badge width for `text`: CJK glyphs are about 11 pt and
+/// Latin ones 7 pt at this size, with a margin each side.
+fn badge_width(text: &str) -> f64 {
+    let content: f64 = text
+        .chars()
+        .map(|c| if c.is_ascii() { 7.0 } else { 11.0 })
+        .sum();
+    (content + 18.0).max(BADGE_MIN_WIDTH)
 }
 
 fn screen_bounds_at(point: Point) -> Rect {
@@ -998,6 +1062,16 @@ mod tests {
         // file was unlinked would read back as black).
         let (r, g, b) = crate::sc::sample_pixel(&loaded, 40, 20);
         assert!(r as u32 + g as u32 + b as u32 > 6, "decoded image is black");
+    }
+
+    #[test]
+    fn a_long_confirmation_widens_the_badge() {
+        // Zoom readouts and the short "已复制" keep the compact pill.
+        assert_eq!(badge_width("100%"), BADGE_MIN_WIDTH);
+        assert_eq!(badge_width("55%"), BADGE_MIN_WIDTH);
+        assert_eq!(badge_width("已复制"), BADGE_MIN_WIDTH);
+        // "已复制路径" is longer: the capsule grows instead of clipping.
+        assert!(badge_width("已复制路径") > BADGE_MIN_WIDTH);
     }
 
     #[test]
