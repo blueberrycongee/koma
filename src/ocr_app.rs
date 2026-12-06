@@ -4,11 +4,11 @@
 //! this helper and exits — so the 40 MiB frozen screen frame and the
 //! overlay are gone before the user reads a single recognised word. This
 //! process decodes the crop, runs Vision on a background thread, deletes
-//! the temp file and shows a compact NSH panel with the text in a native
-//! `NSTextView` (selectable, scrollable, copyable) and the character count.
-//! The card is only as tall as the text needs: a few lines make a small
-//! Quick Look–like card, a long result grows to a scrollable reading card.
-//! Closing the panel exits the process.
+//! the temp file and shows a compact NSH panel: a drag strip, then a white
+//! code block whose bar carries the character count and a Copy button over
+//! a native, selectable `NSTextView`. The block is only as tall as the text
+//! needs — a few lines make a tight card, a long result stops at 440 pt and
+//! scrolls — and closing the panel exits the process.
 
 use std::{
     path::PathBuf,
@@ -46,41 +46,57 @@ const PANEL: &str = "koma-ocr";
 /// The card's geometry, in points. The width is fixed; the height follows
 /// the recognised text (see [`panel_height`]).
 const PANEL_WIDTH: f32 = 440.0;
-const HEADER_H: f32 = 42.0;
-const FOOTER_H: f32 = 46.0;
-/// The breathing room around the white reading card: 12 pt above, 12 pt
-/// below, and 8 pt under the action bar.
-const BODY_TOP_GAP: f32 = 12.0;
-const BODY_BOTTOM_GAP: f32 = 12.0;
-const PANEL_BOTTOM_GAP: f32 = 8.0;
-/// The panel never shrinks below a small card or grows past a tall one.
-const MIN_PANEL_H: f32 = 200.0;
-const MAX_PANEL_H: f32 = 460.0;
-/// The reading card: about 26 Chinese-equivalent characters per visual
-/// line, 22.5 pt per line, two 12 pt insets and 6 pt of breathing room.
-const CHARS_PER_LINE: f32 = 26.0;
-const TEXT_LINE_H: f32 = 22.5;
-const TEXT_BASE_H: f32 = 30.0;
-const MIN_TEXT_H: f32 = 84.0;
-const MAX_TEXT_H: f32 = 340.0;
-/// The card's hairline and rounded edge shave a few points off the native
-/// view NSH lays out; the measured scroll view is 412 × (card − 4) pt.
-const CARD_CHROME: f32 = 4.0;
+/// The drag strip: the title on the left, the close button on the right.
+const HEADER_H: f32 = 38.0;
+const HEADER_PX: f32 = 14.0;
+/// The code block's own top bar: the count on the left, Copy on the right.
+const CODE_BAR_H: f32 = 30.0;
+/// Air above and below the code block, inside the shell.
+const CARD_GAP: f32 = 12.0;
+/// The shell's and the card's hairlines. NSH lays borders out inside a
+/// box (CSS border-box), so each pair costs two points of the height the
+/// native text view really gets.
+const HAIRLINE: f32 = 1.0;
+/// Everything a non-empty panel spends outside the text area: the header,
+/// both gaps, the shell's and the card's hairlines, and the code block's
+/// bar (38 + 12 + 12 + 2 + 2 + 30 = 96 pt).
+const BODY_CHROME: f32 = HEADER_H + 2.0 * CARD_GAP + 4.0 * HAIRLINE + CODE_BAR_H;
+/// The same without the code block's bar: the empty card's chrome (66 pt).
+const EMPTY_BODY_CHROME: f32 = HEADER_H + 2.0 * CARD_GAP + 4.0 * HAIRLINE;
+/// The panel never shrinks below a one-line card or grows past a tall one.
+const MIN_PANEL_H: f32 = 164.0;
+const MAX_PANEL_H: f32 = 440.0;
 const TEXT_INSET_X: f32 = 14.0;
-const TEXT_INSET_Y: f32 = 12.0;
-/// The text view's width with its scroller hidden, and the text container
-/// width inside its two insets (412 − 28 = 384).
-const TEXT_VIEW_WIDTH: f32 = PANEL_WIDTH - 2.0 * 12.0 - CARD_CHROME;
+const TEXT_INSET_Y: f32 = 11.0;
+/// The paragraph gap that gives Chinese and Latin lines the same breath.
+const TEXT_LINE_GAP: f32 = 5.5;
+/// The reading card: about 26 Chinese-equivalent characters per visual
+/// line, 21.6 pt per line (13.5 pt type plus the paragraph gap), and the
+/// first line's leading inside the two 11 pt insets.
+const CHARS_PER_LINE: f32 = 26.0;
+const TEXT_LINE_H: f32 = 21.6;
+const TEXT_BASE_H: f32 = 2.0 * TEXT_INSET_Y - TEXT_LINE_GAP;
+const MAX_TEXT_H: f32 = MAX_PANEL_H - BODY_CHROME;
+/// The native scroll view's width (the card's content box: 440 − 2 shell
+/// − 24 gaps − 2 card borders = 412), and the text container's width
+/// inside the two 14 pt insets (384).
+const TEXT_VIEW_WIDTH: f32 = PANEL_WIDTH - 4.0 * HAIRLINE - 2.0 * CARD_GAP;
 const TEXT_CONTENT_WIDTH: f32 = TEXT_VIEW_WIDTH - 2.0 * TEXT_INSET_X;
 
 /// The result, shared with the engine thread through a `static` (the NSH
 /// engine renders on its own thread; `Ocr` is plain `Send` data).
 static RESULT: OnceLock<ocr::Ocr> = OnceLock::new();
-/// The measured card height, taken once on the main thread with the same
+/// The measured panel height, taken once on the main thread with the same
 /// TextKit stack the panel uses. Falls back to [`panel_height`] if absent.
 static CARD_HEIGHT: OnceLock<f32> = OnceLock::new();
 /// The recognised text, for the pasteboard actions.
 static TEXT: Mutex<String> = Mutex::new(String::new());
+// The panel's one text view, so the ⌘C monitor can tell an empty selection
+// (copy every word) from a fragment the user selected (let AppKit copy it).
+thread_local! {
+    static LIVE_TEXT: std::cell::RefCell<Option<Retained<NSTextView>>> =
+        const { std::cell::RefCell::new(None) };
+}
 /// The host-channel events that reach the panel from AppKit's main thread:
 /// a copy landed (the keyboard monitor has no engine thread of its own),
 /// and Escape asked to dismiss the panel. The host channel is the
@@ -154,26 +170,25 @@ pub fn visual_lines(text: &str) -> usize {
         .sum()
 }
 
-/// The reading card's target height: every visual line gets 22.5 pt, plus
-/// two insets, clamped so an empty result still has a comfortable card and
-/// a long one starts scrolling instead of growing without bound.
+/// The reading card's target text-area height: one line per 26
+/// Chinese-equivalent characters, 21.6 pt per line plus the first line's
+/// leading, clamped so a long result scrolls instead of growing without
+/// bound.
 pub fn text_area_height(text: &str) -> f32 {
-    (visual_lines(text) as f32 * TEXT_LINE_H + TEXT_BASE_H).clamp(MIN_TEXT_H, MAX_TEXT_H)
+    if text.trim().is_empty() {
+        return 0.0;
+    }
+    (visual_lines(text) as f32 * TEXT_LINE_H + TEXT_BASE_H).min(MAX_TEXT_H)
 }
 
-/// Everything around the reading card: the header, both gaps, the bottom
-/// breathing room, and the action bar.
-fn panel_chrome() -> f32 {
-    HEADER_H + BODY_TOP_GAP + BODY_BOTTOM_GAP + PANEL_BOTTOM_GAP + FOOTER_H
-}
-
-/// The window height for `text`: the card plus its chrome, clamped to
+/// The window height for `text`: header, both 12 pt gaps, the code block's
+/// bar (when there is text) and the text area, clamped to
 /// `MIN_PANEL_H..=MAX_PANEL_H`. An empty result is the smallest card.
 pub fn panel_height(text: &str) -> f32 {
     if text.trim().is_empty() {
         return MIN_PANEL_H;
     }
-    (panel_chrome() + text_area_height(text)).clamp(MIN_PANEL_H, MAX_PANEL_H)
+    (BODY_CHROME + text_area_height(text)).clamp(MIN_PANEL_H, MAX_PANEL_H)
 }
 
 /// The exact height TextKit will use for `text` at the card's content
@@ -182,7 +197,7 @@ pub fn panel_height(text: &str) -> f32 {
 /// than its words.
 fn laid_out_text_height(text: &str) -> f32 {
     if text.trim().is_empty() {
-        return MIN_TEXT_H;
+        return 0.0;
     }
     let storage = NSTextStorage::new();
     storage.setAttributedString(&styled_text(text));
@@ -200,20 +215,35 @@ fn laid_out_text_height(text: &str) -> f32 {
     used.size.height as f32 + 2.0 * TEXT_INSET_Y
 }
 
-/// The reading card's height: TextKit's real layout, clamped so a long
+/// The reading card's text area: TextKit's real layout, clamped so a long
 /// result scrolls instead of turning the panel into a column.
 fn measured_text_height(text: &str) -> f32 {
-    laid_out_text_height(text).clamp(MIN_TEXT_H, MAX_TEXT_H)
+    laid_out_text_height(text).min(MAX_TEXT_H)
 }
 
 /// [`panel_height`], but using TextKit's real line breaks. The heuristic is
 /// the fallback (and what the unit tests pin); this is what the window gets,
 /// so hard OCR line breaks and ragged last lines never leave a white void.
+/// Whole points keep the borderless window's edges crisp.
 fn measured_panel_height(text: &str) -> f32 {
     if text.trim().is_empty() {
         return MIN_PANEL_H;
     }
-    (panel_chrome() + CARD_CHROME + measured_text_height(text)).clamp(MIN_PANEL_H, MAX_PANEL_H)
+    (BODY_CHROME + measured_text_height(text))
+        .clamp(MIN_PANEL_H, MAX_PANEL_H)
+        .ceil()
+}
+
+/// The native text area's height: the window minus the header, both gaps,
+/// both hairlines and (with text) the code block's bar. This is exactly
+/// the height NSH lays the native scroll view out to, so the insets are
+/// symmetric and no strip is left under the last line.
+fn text_body_height(text: &str) -> f32 {
+    if text.trim().is_empty() {
+        MIN_PANEL_H - EMPTY_BODY_CHROME
+    } else {
+        measured_panel_height(text) - BODY_CHROME
+    }
 }
 
 /// Runs the OCR helper. Must be called on the main thread.
@@ -275,10 +305,11 @@ pub fn run_ocr(path: Option<PathBuf>) -> std::process::ExitCode {
     let height = measured_panel_height(&result.text);
     let _ = CARD_HEIGHT.set(height);
     log::info!(
-        "ocr: card {} × {:.0} pt (heuristic {:.0} pt)",
+        "ocr: panel {} × {:.0} pt (heuristic {:.0} pt, text area {:.1} pt)",
         PANEL_WIDTH,
         height,
-        panel_height(&result.text)
+        panel_height(&result.text),
+        text_body_height(&result.text)
     );
     let _ = RESULT.set(result);
     install_keys();
@@ -321,8 +352,8 @@ fn open_panel() {
     let result = RESULT.get();
     let empty = result.map(|r| r.text.trim().is_empty()).unwrap_or(true);
     let text = result.map(|r| r.text.as_str()).unwrap_or("");
-    // The count is the only subtitle worth showing: recognition time and
-    // the engine's name are implementation details to the reader.
+    // The count is the bar's only label: recognition time and the engine's
+    // name are implementation details to the reader.
     let summary = result.map(|r| format!("{} 字", r.char_count()));
     let height = CARD_HEIGHT
         .get()
@@ -375,9 +406,8 @@ fn open_panel() {
                     });
                 }
 
-                let header = header(summary.clone(), empty);
-                let body = reading_card(empty);
-                let footer = action_bar(empty, copied);
+                let header = header();
+                let card = reading_card(empty, summary.clone(), copied);
 
                 view()
                     .flex_col()
@@ -391,12 +421,9 @@ fn open_panel() {
                     .bg(rgba(0xF8F9FBF5))
                     .macos_backdrop(capsule_backdrop())
                     .child(header)
-                    .child(body)
-                    .child(footer)
-                    // The window is a card, not a sheet with a title bar;
-                    // a little air under the action bar keeps the shadow
-                    // from feeling clipped.
-                    .child(view().w_full().h(px(PANEL_BOTTOM_GAP)))
+                    // The card is the whole body now: there is no footer to
+                    // leave a strip of shell under the last line.
+                    .child(card)
             }),
     );
     if opened.is_none() {
@@ -405,33 +432,26 @@ fn open_panel() {
     }
 }
 
-/// The header: the title and its quiet count on the left, a light circular
-/// close button on the right. The whole row drags the borderless window.
-fn header(summary: Option<String>, empty: bool) -> impl IntoElement {
-    let mut title = view().flex_row().items_center().gap(px(8.0)).child(
-        text("识别文字")
-            .text_size(px(13.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgba(0x1D1D1FFF)),
-    );
-    if !empty && let Some(summary) = summary {
-        title = title.child(
-            text(summary)
-                .text_size(px(11.5))
-                .text_color(rgba(0x8E8E93FF)),
-        );
-    }
+/// The 38 pt drag strip: the title on the left, a light circular close
+/// button on the right. The count now lives in the code block's bar, so the
+/// header carries nothing but the panel's name and one accessory.
+fn header() -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
         .justify_between()
         .w_full()
         .h(px(HEADER_H))
-        .px(px(16.0))
+        .px(px(HEADER_PX))
         // A borderless card has no title bar to grab; the header is the
         // drag handle (the close button keeps its own presses).
         .window_drag(true)
-        .child(title)
+        .child(
+            text("识别文字")
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgba(0x1D1D1FFF)),
+        )
         .child(close_button())
 }
 
@@ -466,58 +486,142 @@ fn close_button() -> impl IntoElement {
         }))
 }
 
-/// The white reading card, inset 12 pt from the shell's sides. A long text
-/// scrolls inside it; a short one leaves no dead space below.
-fn reading_card(empty: bool) -> impl IntoElement {
-    let mut card = view()
+/// The white code block: a 30 pt bar with the count and Copy over a
+/// selectable native text view, inset 12 pt from the shell. A long text
+/// scrolls inside it; a short one ends exactly where its words do.
+fn reading_card(empty: bool, summary: Option<String>, copied: Signal<bool>) -> impl IntoElement {
+    let card = view()
         .w_full()
         .h_full()
         .rounded(px(9.0))
         .border_1()
-        .border_color(rgba(0x0000000D))
+        .border_color(rgba(0x00000010))
         .bg(rgba(0xFFFFFFFF))
-        .overflow_hidden();
-    if empty {
-        card = card.items_center().justify_center().child(
+        .overflow_hidden()
+        .flex_col();
+
+    let card = if empty {
+        card.items_center().justify_center().child(
             text("未识别到文字")
                 .text_size(px(13.0))
                 .text_color(rgba(0x8E8E93FF)),
-        );
+        )
     } else {
-        card = card.child(native(TEXT_NAME).w_full().h_full());
-    }
+        card.child(code_bar(summary.unwrap_or_default(), copied))
+            .child(
+                view()
+                    .w_full()
+                    .flex_1()
+                    .child(native(TEXT_NAME).w_full().h_full()),
+            )
+    };
+
     view()
         .w_full()
         .flex_1()
-        .mt(px(BODY_TOP_GAP))
-        .mb(px(BODY_BOTTOM_GAP))
-        .px(px(12.0))
+        .mt(px(CARD_GAP))
+        .mb(px(CARD_GAP))
+        .px(px(CARD_GAP))
         .child(card)
 }
 
-/// The action bar: a quiet instruction on the left and exactly one primary
-/// action on the right (or one subdued close button for an empty result).
-fn action_bar(empty: bool, copied: Signal<bool>) -> impl IntoElement {
-    let mut bar = view()
+/// The code block's own top bar: a very pale character count on the left,
+/// the Copy affordance on the right, and one hairline separating both from
+/// the text.
+fn code_bar(count: String, copied: Signal<bool>) -> impl IntoElement {
+    view()
         .flex_row()
         .items_center()
+        .justify_between()
         .w_full()
-        .h(px(FOOTER_H))
-        .px(px(16.0));
-    if !empty {
-        bar = bar.child(
-            text("可划选部分文字")
-                .text_size(px(11.5))
-                .text_color(rgba(0x8E8E93FF)),
-        );
-    }
-    // A spacer keeps the action at the trailing edge whether or not the
-    // hint is there.
-    bar.child(view().flex_1()).child(if empty {
-        quiet_button("关闭", quit).into_element()
-    } else {
-        copy_button(copied).into_element()
-    })
+        .h(px(CODE_BAR_H))
+        .px(px(12.0))
+        .bg(rgba(0xF7F8FAFF))
+        .border_b_1()
+        .border_color(rgba(0x0000000B))
+        .child(text(count).text_size(px(11.5)).text_color(rgba(0x8E8E93FF)))
+        .child(inline_copy_button(copied))
+}
+
+/// The code block's Copy action: a 22 pt quiet pill in the bar that turns
+/// green for 650 ms once the text lands on the clipboard. The glyph is two
+/// hairline rounded squares drawn from 12 × 12 pt layout boxes, so it aligns
+/// with the 11.5 pt label on the same centre line.
+fn inline_copy_button(copied: Signal<bool>) -> impl IntoElement {
+    let hovered = signal(false);
+    // The bar's paper, or the bar plus the button's 5 % hover ink: the
+    // front square fills with it to occlude the back square's edges.
+    let paper = move || {
+        if hovered.get() {
+            rgba(0xEBECEEFF)
+        } else {
+            rgba(0xF7F8FAFF)
+        }
+    };
+
+    button()
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .role(AccessibilityRole::Button)
+        .accessibility_label("复制")
+        .bg(move || {
+            if copied.get() {
+                rgba(0x07C1601A)
+            } else if hovered.get() {
+                rgba(0x0000000C)
+            } else {
+                rgba(0x00000000)
+            }
+        })
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .on_press(copy_all)
+        .child(when(move || !copied.get(), move || copy_glyph(paper)).into_element())
+        .child(
+            text(move || {
+                if copied.get() {
+                    "✓ 已复制"
+                } else {
+                    "复制"
+                }
+            })
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || {
+                if copied.get() {
+                    rgba(0x07C160FF)
+                } else {
+                    rgba(0x52555EFF)
+                }
+            }),
+        )
+}
+
+/// A 12 pt copy mark: a back page whose hidden edges are covered by the
+/// front page's opaque paper, exactly as the standard two-sheet glyph is
+/// cut. Pure layout boxes keep it crisp at every scale.
+fn copy_glyph(paper: impl Fn() -> Rgba + 'static) -> impl IntoElement {
+    let page = |top: f32, left: f32| {
+        view()
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .w(px(7.0))
+            .h(px(8.5))
+            .rounded(px(1.6))
+            .border_1()
+            .border_color(rgba(0x52555EFF))
+    };
+    view()
+        .w(px(12.0))
+        .h(px(12.0))
+        .child(page(0.5, 0.5))
+        .child(page(3.0, 4.0).bg(paper))
 }
 
 fn copy_all() {
@@ -545,68 +649,19 @@ fn capsule_backdrop() -> MacOsBackdrop {
     backdrop
 }
 
-/// The primary action: a crisp macOS rectangular button (not a capsule)
-/// that turns green for a moment once the text is on the clipboard.
-fn copy_button(copied: Signal<bool>) -> impl IntoElement {
-    button()
-        .h(px(28.0))
-        .px(px(14.0))
-        .rounded(px(7.0))
-        .items_center()
-        .justify_center()
-        .bg(move || {
-            if copied.get() {
-                rgba(0x07C1601A)
-            } else {
-                rgba(0x007AFFFF)
-            }
-        })
-        .hover(|style| style.brightness(0.97))
-        .active(|style| style.brightness(0.92))
-        .on_press(copy_all)
-        .child(
-            text(move || {
-                if copied.get() {
-                    "✓ 已复制".to_owned()
-                } else {
-                    "复制全部".to_owned()
-                }
-            })
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || {
-                if copied.get() {
-                    rgba(0x07C160FF)
-                } else {
-                    rgba(0xFFFFFFFF)
-                }
-            }),
-        )
+/// Whether the native text view has a non-empty selection. Reading it is
+/// cheap; the view lives on the main thread with the monitor.
+fn has_text_selection() -> bool {
+    LIVE_TEXT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|view| view.selectedRange().length > 0)
+    })
 }
 
-/// The quiet dismissal for an empty result: a pale grey rectangle, never
-/// competing with a primary action.
-fn quiet_button(label: &'static str, action: impl Fn() + 'static) -> impl IntoElement {
-    button()
-        .h(px(28.0))
-        .px(px(14.0))
-        .rounded(px(7.0))
-        .items_center()
-        .justify_center()
-        .bg(rgba(0x0000000A))
-        .hover(|style| style.brightness(0.97))
-        .active(|style| style.brightness(0.92))
-        .on_press(action)
-        .child(
-            text(label)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgba(0x1D1D1FFF)),
-        )
-}
-
-/// ⌘C copies the whole text; Esc asks the panel to close through the host
-/// channel (the read-only text view would otherwise swallow the key). The
+/// Esc closes the panel; ⌘C copies the whole result and lights the bar's
+/// feedback when nothing is selected, or leaves the key to AppKit when the
+/// user selected a fragment (the standard Copy of that fragment). The
 /// panel is koma's only window, so a local monitor is enough.
 fn install_keys() {
     use block2::RcBlock;
@@ -628,9 +683,13 @@ fn install_keys() {
             return std::ptr::null_mut();
         }
         if cmd && event.keyCode() == 8 {
-            // The same path as the button, so ⌘C lights the same feedback.
-            copy_all();
-            return std::ptr::null_mut();
+            // With no selection this is the Copy-all path, so ⌘C lights the
+            // same feedback as the bar's button. A selected fragment keeps
+            // AppKit's own Copy rather than replacing it with every word.
+            if !has_text_selection() {
+                copy_all();
+                return std::ptr::null_mut();
+            }
         }
         event as *const NSEvent as *mut NSEvent
     });
@@ -647,7 +706,7 @@ fn install_keys() {
 /// Chinese and Latin lines both breathe.
 fn styled_text(content: &str) -> Retained<NSAttributedString> {
     let paragraph = NSMutableParagraphStyle::new();
-    paragraph.setLineSpacing(5.5);
+    paragraph.setLineSpacing(TEXT_LINE_GAP as f64);
     let font = NSFont::systemFontOfSize(13.5);
     let ink = NSColor::colorWithSRGBRed_green_blue_alpha(0.114, 0.114, 0.122, 1.0);
     // SAFETY: the three attribute-name statics are immutable AppKit
@@ -681,15 +740,20 @@ impl OcrTextView {
             .map(|r| r.text.clone())
             .unwrap_or_else(|| "未识别到文字".to_owned());
         let laid_out = laid_out_text_height(&content);
-        // At the panel's 460 pt ceiling the card is 340 pt tall and its
-        // native scroll view 336 pt: cap the document to what the card can
-        // really show, and let the overlay scroller cover the overflow.
-        let card_inner = measured_panel_height(&content) - panel_chrome() - CARD_CHROME;
-        let content_height = laid_out.min(card_inner).clamp(MIN_TEXT_H, MAX_TEXT_H);
-        let scrolling = laid_out > card_inner;
+        // The card's body is the window minus its chrome; the window is
+        // sized from the same TextKit layout, so a result that fits uses
+        // every point and one that does not scrolls under an overlay
+        // scroller (never a reserved trough).
+        let body_h = text_body_height(&content);
+        let scrolling = laid_out > body_h + 0.5;
+        let document_h = if scrolling { laid_out } else { body_h };
         let frame = NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(TEXT_VIEW_WIDTH as f64, content_height as f64),
+            NSSize::new(TEXT_VIEW_WIDTH as f64, body_h as f64),
+        );
+        let text_frame = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(TEXT_VIEW_WIDTH as f64, document_h as f64),
         );
         let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
         // A result that fits gets no scroller at all: nothing to reserve,
@@ -707,7 +771,7 @@ impl OcrTextView {
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
-        let text = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
+        let text = NSTextView::initWithFrame(NSTextView::alloc(mtm), text_frame);
         text.setEditable(false);
         text.setSelectable(true);
         text.setRichText(false);
@@ -721,12 +785,12 @@ impl OcrTextView {
         text.setBackgroundColor(&NSColor::clearColor());
         text.setVerticallyResizable(true);
         text.setHorizontallyResizable(false);
-        text.setMinSize(NSSize::new(0.0, content_height as f64));
+        text.setMinSize(NSSize::new(0.0, document_h as f64));
         text.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
         text.setTextContainerInset(NSSize::new(TEXT_INSET_X as f64, TEXT_INSET_Y as f64));
         text.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         let paragraph = NSMutableParagraphStyle::new();
-        paragraph.setLineSpacing(5.5);
+        paragraph.setLineSpacing(TEXT_LINE_GAP as f64);
         text.setDefaultParagraphStyle(Some(&paragraph));
         // SAFETY: setting the storage of a text view we own from the main
         // thread is AppKit's documented path; the attributed string is
@@ -737,6 +801,9 @@ impl OcrTextView {
             text.setString(&NSString::from_str(&content));
         }
         scroll.setDocumentView(Some(&text));
+        // The attributed string can make the text view grow: put it back on
+        // the exact document height the card was measured for.
+        text.setFrameSize(NSSize::new(TEXT_VIEW_WIDTH as f64, document_h as f64));
         // SAFETY: AppKit's documented accessor on a text view we own.
         // Configure the container after installing the document view:
         // that is when AppKit finalizes the clip view's geometry.
@@ -746,8 +813,9 @@ impl OcrTextView {
             // line-fragment padding hiding inside it.
             container.setLineFragmentPadding(0.0);
             log::info!(
-                "ocr: text container padding {:.1} pt, width {:.1} pt, scrolling {}",
-                container.lineFragmentPadding(),
+                "ocr: body {:.1} pt, document {:.1} pt, container {:.1} pt wide, scrolling {}",
+                body_h,
+                document_h,
                 container.size().width,
                 scrolling
             );
@@ -757,6 +825,9 @@ impl OcrTextView {
         // and keep a 17 pt scroller trough reserved.
         scroll.setScrollerStyle(NSScrollerStyle::Overlay);
         scroll.setAutohidesScrollers(true);
+        // The ⌘C monitor reads this view's selection: one panel, one text
+        // view, on the monitor's own thread.
+        LIVE_TEXT.with(|slot| *slot.borrow_mut() = Some(text.clone()));
         OcrTextView { scroll, text }
     }
 }
@@ -773,6 +844,7 @@ impl Drop for OcrTextView {
     fn drop(&mut self) {
         // Dropping the text view releases the recognised string with the
         // panel; the process exits right after.
+        LIVE_TEXT.with(|slot| slot.borrow_mut().take());
         let _ = &self.text;
         log::info!("ocr: result text view dropped");
     }
@@ -789,8 +861,16 @@ mod tests {
     #[test]
     fn empty_text_is_the_compact_card() {
         assert_eq!(visual_lines(""), 0);
+        assert_eq!(text_area_height(""), 0.0);
         assert_eq!(panel_height(""), MIN_PANEL_H);
         assert_eq!(panel_height("   \n  "), MIN_PANEL_H);
+        // The empty native body is the card inside the shell, without a bar.
+        assert_eq!(text_body_height(""), 98.0);
+        // No bar, no footer: just the header, both gaps and a short card.
+        assert_eq!(
+            MIN_PANEL_H,
+            HEADER_H + 2.0 * CARD_GAP + 4.0 * HAIRLINE + 98.0
+        );
     }
 
     #[test]
@@ -798,9 +878,12 @@ mod tests {
         assert_eq!(visual_lines(SHORT), 4);
         let height = panel_height(SHORT);
         assert!(
-            (225.0..=240.0).contains(&height),
+            (195.0..=202.0).contains(&height),
             "four lines should make a compact card, got {height}"
         );
+        // One tight code block: header, both gaps, the bar, the text area
+        // and the four hairlines — and nothing else.
+        assert_eq!(height, BODY_CHROME + 4.0 * TEXT_LINE_H + TEXT_BASE_H);
     }
 
     #[test]
@@ -819,12 +902,9 @@ mod tests {
     #[test]
     fn short_text_keeps_the_reading_card_comfortable() {
         assert_eq!(visual_lines("你好"), 1);
-        // One line is still taller than the minimum card.
-        assert_eq!(text_area_height("你好"), MIN_TEXT_H);
-        assert_eq!(
-            panel_height("你好"),
-            HEADER_H + BODY_TOP_GAP + BODY_BOTTOM_GAP + PANEL_BOTTOM_GAP + FOOTER_H + MIN_TEXT_H
-        );
+        // One line is still taller than the minimum window.
+        assert_eq!(text_area_height("你好"), TEXT_LINE_H + TEXT_BASE_H);
+        assert_eq!(panel_height("你好"), MIN_PANEL_H);
     }
 
     #[test]
