@@ -195,6 +195,19 @@ changelog_has_version() {
     ' "$CHANGELOG"
 }
 
+# A release heading is not a release: at least one non-blank line of prose or
+# a list item must follow it before the next '## ' heading. Sub-headings such as
+# '### Added' do not count on their own.
+changelog_version_has_notes() {
+    awk -v v="$1" '
+        $0 == "## [" v "]" || index($0, "## [" v "] ") == 1 { inside = 1; next }
+        inside && /^## / { exit }
+        inside && /^###/ { next }
+        inside && NF > 0 { found = 1; exit }
+        END { exit found ? 0 : 1 }
+    ' "$CHANGELOG"
+}
+
 check_versions() {
     local tag="${1:-}"
 
@@ -227,7 +240,9 @@ check_versions() {
             die "tag '$tag' does not match Cargo.toml version '$cargo'"
         changelog_has_version "$tag_version" ||
             die "CHANGELOG.md has no '## [$tag_version]' release entry"
-        printf 'version: OK %s (Cargo.toml = Cargo.lock = cask; tag %s; CHANGELOG entry present)\n' "$cargo" "$tag"
+        changelog_version_has_notes "$tag_version" ||
+            die "CHANGELOG.md '## [$tag_version]' section is empty; add release notes before tagging"
+        printf 'version: OK %s (Cargo.toml = Cargo.lock = cask; tag %s; CHANGELOG entry present and non-empty)\n' "$cargo" "$tag"
     else
         printf 'version: OK %s (Cargo.toml = Cargo.lock = cask; CHANGELOG Unreleased present)\n' "$cargo"
     fi
@@ -298,20 +313,17 @@ write_changelog_entry() {
     commit_temp "$CHANGELOG"
 }
 
-bump() {
+# Print the version a bump would produce without writing anything. Both
+# `bump` and `next` go through here so a --dry-run release plan cannot drift
+# from the real bump.
+compute_target() {
     local requested="$1"
-    require_file "$CARGO_TOML"
-    require_file "$CARGO_LOCK"
-    require_file "$CASK"
-    require_file "$CHANGELOG"
+    local current major minor patch_and_pre patch target order
 
-    local current target
     current="$(cargo_version)"
     [ -n "$current" ] || die "could not read the [package] version from Cargo.toml"
     semver_ok "$current" || die "current version '$current' is not SemVer 2.0.0"
-    changelog_has_unreleased || die "CHANGELOG.md is missing the '## [Unreleased]' section"
 
-    local major minor patch_and_pre patch
     IFS=. read -r major minor patch_and_pre <<< "$current"
     patch="${patch_and_pre%%-*}"
 
@@ -327,9 +339,24 @@ bump() {
     esac
 
     semver_ok "$target" || die "computed target '$target' is not SemVer 2.0.0"
-    local order
     order="$(semver_cmp "$current" "$target")"
     [ "$order" = "-1" ] || die "target $target must be greater than current version $current"
+    printf '%s\n' "$target"
+}
+
+bump() {
+    local requested="$1"
+    require_file "$CARGO_TOML"
+    require_file "$CARGO_LOCK"
+    require_file "$CASK"
+    require_file "$CHANGELOG"
+
+    local current target
+    current="$(cargo_version)"
+    [ -n "$current" ] || die "could not read the [package] version from Cargo.toml"
+    semver_ok "$current" || die "current version '$current' is not SemVer 2.0.0"
+    changelog_has_unreleased || die "CHANGELOG.md is missing the '## [Unreleased]' section"
+    target="$(compute_target "$requested")"
 
     BUMP_BACKUP="$(mktemp -d)"
     cp -p "$CARGO_TOML" "$BUMP_BACKUP/Cargo.toml"
@@ -373,6 +400,7 @@ usage: scripts/version.sh <command>
   check [--tag vX.Y.Z]             verify Cargo.toml, Cargo.lock, the cask and
                                    CHANGELOG.md (and a release tag, if given)
   bump <patch|minor|major|X.Y.Z>   move all files to a new SemVer version
+  next <patch|minor|major|X.Y.Z>   print the version bump would use (read-only)
 
 Cargo.toml is the single source of truth. Tags are v<version>.
 USAGE
@@ -421,6 +449,10 @@ case "$command" in
     bump)
         [ "$#" -eq 1 ] || die "bump needs exactly one of patch, minor, major or X.Y.Z"
         bump "$1"
+        ;;
+    next)
+        [ "$#" -eq 1 ] || die "next needs exactly one of patch, minor, major or X.Y.Z"
+        compute_target "$1"
         ;;
     help | -h | --help)
         usage

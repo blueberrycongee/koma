@@ -34,6 +34,10 @@ jobs:
         working-directory: koma
         run: ./scripts/version.sh check
 
+      - name: Check shell script syntax
+        working-directory: koma
+        run: bash -n scripts/*.sh
+
       # public repository, no token needed. Pinned to the NSH revision this
       # tree was developed against: v0.8.0-397-g440b2d2c5. Update this SHA
       # and Cargo.lock together when moving to a newer NSH.

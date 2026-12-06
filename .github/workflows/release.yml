@@ -1,18 +1,36 @@
 name: Release
 
-# Push a tag such as v0.1.0. The workflow builds the arm64 Koma.app, wraps it
-# in a distribution DMG (with an /Applications symlink), writes a SHA256
-# checksum and attaches both to the GitHub Release.
+# Two safe paths, no surprises:
+#
+#   * A v* tag runs the full version/build gate and attaches the DMG + SHA-256
+#     to the workflow run for 14 days. It publishes a GitHub Release only when
+#     every Apple signing/notarisation secret is configured, and even then it
+#     refuses to touch an existing Release.
+#   * workflow_dispatch can rebuild an existing tag. An unsigned pre-release is
+#     allowed only when publish_unsigned is explicitly true AND the target
+#     Release does not exist. The normal signed release is produced locally
+#     with ./scripts/release.sh.
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to verify and build (vX.Y.Z)"
+        required: true
+        type: string
+      publish_unsigned:
+        description: "Publish an unsigned pre-release only if this Release does not exist"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -20,22 +38,50 @@ env:
 
 jobs:
   release:
-    name: build DMG and publish
+    name: verify · package · publish safely
+    # macos-15 is GitHub's arm64 (Apple silicon) hosted image.
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      PUBLISH_UNSIGNED: ${{ github.event.inputs.publish_unsigned }}
     steps:
-      - name: Checkout Koma
+      - name: Validate the requested tag
+        id: tag
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG:-}"
+          if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "release: tag '$tag' must be vX.Y.Z or vX.Y.Z-pre" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "### Koma $tag" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout Koma at the release tag
         uses: actions/checkout@v4
         with:
           path: koma
+          ref: ${{ steps.tag.outputs.tag }}
+
+      - name: Check shell script syntax
+        working-directory: koma
+        run: bash -n scripts/*.sh
 
       # The tag is the release identity: it must match Cargo.toml exactly and
-      # CHANGELOG.md must already contain the corresponding release section.
-      # This runs before the expensive build so a bad tag never publishes.
+      # CHANGELOG.md must already contain a non-empty release section. This runs
+      # before the expensive build so a bad tag never uploads or publishes.
       - name: Check version gate (tag, Cargo.toml, CHANGELOG)
         working-directory: koma
-        run: ./scripts/version.sh check --tag "${GITHUB_REF_NAME}"
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: ./scripts/version.sh check --tag "$TAG"
 
+      # public repository, no token needed. Pinned to the NSH revision this
+      # tree was developed against: v0.8.0-397-g440b2d2c5. Update this SHA
+      # and Cargo.lock together when moving to a newer NSH.
       - name: Checkout NSH (sibling path dependency)
         uses: actions/checkout@v4
         with:
@@ -45,14 +91,22 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: koma
 
-      # Same cold-cache warm-up as CI: the first Vision call compiles the
-      # model for 13.5–25 s, while the end-to-end test's budget is 10 s.
+      # `--all` would also format the sibling NSH checkout, whose rustfmt
+      # config targets nightly. Scope the gate to Koma's own package.
+      - name: Check formatting
+        working-directory: koma
+        run: cargo fmt -p koma --check
+
+      # A fresh runner's first Vision call compiles the recognition model
+      # (13.5–25 s); the end-to-end test asserts <10 s once warm.
       - name: Warm the one-time Vision model cache
         working-directory: koma
         run: |
@@ -63,42 +117,306 @@ jobs:
         working-directory: koma
         run: cargo test --locked
 
-      - name: Build Koma.app, DMG and SHA256
+      - name: Build release binaries
         working-directory: koma
+        run: cargo build --release --locked --bins
+
+      - name: Detect Apple signing and notarisation credentials
+        id: signing
+        env:
+          APPLE_SIGNING_CERT_P12: ${{ secrets.APPLE_SIGNING_CERT_P12 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
+          missing=()
+          for name in \
+            APPLE_SIGNING_CERT_P12 \
+            APPLE_SIGNING_CERT_PASSWORD \
+            APPLE_API_KEY_P8 \
+            APPLE_API_KEY_ID \
+            APPLE_API_ISSUER \
+            CODESIGN_IDENTITY
+          do
+            if [ -z "${!name:-}" ]; then
+              missing+=("$name")
+            fi
+          done
+
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "mode=notarized" >> "$GITHUB_OUTPUT"
+            {
+              echo
+              echo "Apple signing secrets are complete: CI will sign, notarise"
+              echo "and staple the app and DMG before publishing."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "mode=unsigned" >> "$GITHUB_OUTPUT"
+            {
+              echo
+              echo "Missing Apple signing secrets: ${missing[*]}"
+              echo "The DMG will be an ad-hoc signed verification build."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # No Apple credentials: build the same ad-hoc verification package that
+      # CI builds, but never attach it to a GitHub Release automatically.
+      - name: Build the unsigned verification app and DMG
+        if: steps.signing.outputs.enabled != 'true'
+        working-directory: koma
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          KOMA_SKIP_BUILD: "1"
+        run: |
           KOMA_VERSION="$VERSION" KOMA_BUILD="${GITHUB_RUN_NUMBER}" \
             ./scripts/bundle-app.sh
-          KOMA_SKIP_BUILD=1 KOMA_SKIP_BUNDLE=1 ./scripts/build-dmg.sh
+          KOMA_VERSION="$VERSION" KOMA_SKIP_BUILD=1 KOMA_SKIP_BUNDLE=1 \
+            ./scripts/build-dmg.sh
+
+      # The .p12 and .p8 arrive base64-encoded. They exist only in $RUNNER_TEMP
+      # and are deleted by the always() cleanup step below.
+      - name: Import Developer ID certificate into a temporary keychain
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          APPLE_SIGNING_CERT_P12: ${{ secrets.APPLE_SIGNING_CERT_P12 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/koma-signing.keychain-db"
+          cert="$RUNNER_TEMP/koma-signing-cert.p12"
+          api_key="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+          password="$(openssl rand -hex 24)"
+
+          security delete-keychain "$keychain" >/dev/null 2>&1 || true
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+
+          printf '%s' "$APPLE_SIGNING_CERT_P12" | base64 -D > "$cert"
+          chmod 600 "$cert"
+          security import "$cert" -k "$keychain" -P "$APPLE_SIGNING_CERT_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$password" "$keychain" >/dev/null
+
+          keychains=("$keychain")
+          while IFS= read -r line; do
+            existing="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            [ -n "$existing" ] && keychains+=("$existing")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keychains[@]}"
+
+          case "$APPLE_API_KEY_P8" in
+            -----BEGIN*) printf '%s\n' "$APPLE_API_KEY_P8" > "$api_key" ;;
+            *) printf '%s' "$APPLE_API_KEY_P8" | base64 -D > "$api_key" ;;
+          esac
+          chmod 600 "$api_key"
+
+          security find-identity -v -p codesigning "$keychain" |
+            grep -F "$CODESIGN_IDENTITY" >/dev/null || {
+              echo "the imported certificate does not match CODESIGN_IDENTITY='$CODESIGN_IDENTITY'" >&2
+              security find-identity -v -p codesigning "$keychain" >&2 || true
+              exit 1
+            }
+
+          {
+            echo "APPLE_API_KEY=$api_key"
+            echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID"
+            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+          } >> "$GITHUB_ENV"
+
+      - name: Sign, notarise, staple and build the DMG
+        if: steps.signing.outputs.enabled == 'true'
+        working-directory: koma
+        env:
+          CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
+          KOMA_VERSION: ${{ steps.tag.outputs.version }}
+          KOMA_BUILD: ${{ github.run_number }}
+          KOMA_SKIP_BUILD: "1"
+        run: ./scripts/notarize.sh
+
+      - name: Remove the temporary signing keychain and API key
+        if: always() && steps.signing.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/koma-signing.keychain-db"
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain" >/dev/null 2>&1 || true
+          fi
+          rm -f "$RUNNER_TEMP/koma-signing-cert.p12" "$RUNNER_TEMP"/AuthKey_*.p8
 
       - name: Show artefacts
         working-directory: koma
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          SIGNED: ${{ steps.signing.outputs.enabled }}
         run: |
+          set -euo pipefail
           ls -lh build/*.dmg build/*.sha256
           cat build/*.sha256
           {
-            echo "### Koma ${GITHUB_REF_NAME}"
             echo
             echo '```'
             cat build/*.sha256
             echo '```'
             echo
-            if [ -n "${CODESIGN_IDENTITY:-}" ]; then
-              echo "Signed with the Developer ID identity configured in \`CODESIGN_IDENTITY\`."
+            if [ "$SIGNED" = "true" ]; then
+              echo "Developer ID signed, Apple notarised and stapled. CI will"
+              echo "create the GitHub Release only if \`$TAG\` does not already have one."
             else
-              echo "Ad-hoc signed: no \`CODESIGN_IDENTITY\` is configured in this workflow."
+              echo "Ad-hoc signed verification build (no Apple credentials)."
             fi
-            echo "This workflow does not notarise. A Developer ID-signed, notarised and"
-            echo "stapled build is produced locally with \`scripts/notarize.sh\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload the verification build (14 days)
+        if: success()
+        uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: koma-${{ steps.tag.outputs.version }}-${{ steps.signing.outputs.mode }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
             koma/build/*.dmg
             koma/build/*.sha256
-          generate_release_notes: true
-          draft: false
-          fail_on_unmatched_files: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          if-no-files-found: error
+          retention-days: 14
+
+      # A tag push without Apple secrets is a verification build only. It must
+      # never create (or overwrite) the official Release produced locally by
+      # ./scripts/release.sh.
+      - name: Record the unsigned-release safety decision
+        if: steps.signing.outputs.enabled != 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo
+            echo "### Release safety"
+            echo
+            echo '未配置 Apple 公证 Secrets，跳过覆盖 GitHub Release；正式公证包请使用本机 ./scripts/release.sh 发布。'
+            echo
+            echo "The DMG above is an ad-hoc signed verification build and is kept as a workflow artifact for 14 days."
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PUBLISH_UNSIGNED" = "true" ]; then
+              echo "Unsigned preview publishing was explicitly enabled for this manual run; it creates a new pre-release only when \`$TAG\` has no existing Release."
+            else
+              echo "No GitHub Release was created or modified."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Signed path: publish only when the Release does not exist yet. An
+      # existing Release is always preserved, including one produced locally
+      # just before the tag push.
+      - name: Publish the notarised GitHub Release (never overwrites)
+        if: steps.signing.outputs.enabled == 'true'
+        working-directory: koma
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            {
+              echo
+              echo "### Existing Release preserved"
+              echo
+              echo "\`$TAG\` already exists; this workflow refuses to overwrite its assets or notes."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          notes="$RUNNER_TEMP/release-notes.md"
+          awk -v v="$VERSION" '
+            $0 == "## [" v "]" || index($0, "## [" v "] ") == 1 { inside = 1; next }
+            inside && /^## / { exit }
+            inside { print }
+          ' CHANGELOG.md | awk '
+            NF { while (blank > 0) { print ""; blank-- } print; next }
+            { blank++ }
+          ' > "$notes"
+          [ -s "$notes" ] || {
+            echo "CHANGELOG.md has no non-empty '## [$VERSION]' section" >&2
+            exit 1
+          }
+
+          arch="$(uname -m)"
+          dmg="build/Koma-${VERSION}-${arch}.dmg"
+          sha="${dmg}.sha256"
+          [ -f "$dmg" ] && [ -f "$sha" ] || {
+            echo "missing $dmg or $sha" >&2
+            exit 1
+          }
+
+          args=(--title "Koma $VERSION" --notes-file "$notes" --verify-tag)
+          case "$VERSION" in
+            *-*) args+=(--prerelease) ;;
+          esac
+          gh release create "$TAG" "${args[@]}" "$dmg" "$sha"
+
+      # Manual opt-in only: an unsigned pre-release, and only if the target
+      # Release does not already exist. This can never replace a local
+      # notarised release.
+      - name: Publish the unsigned pre-release (manual opt-in only)
+        if: >-
+          steps.signing.outputs.enabled != 'true' &&
+          github.event_name == 'workflow_dispatch' &&
+          github.event.inputs.publish_unsigned == 'true'
+        working-directory: koma
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            {
+              echo
+              echo "### Existing Release preserved"
+              echo
+              echo "\`$TAG\` already exists; no unsigned build was uploaded."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          notes="$RUNNER_TEMP/unsigned-release-notes.md"
+          awk -v v="$VERSION" '
+            $0 == "## [" v "]" || index($0, "## [" v "] ") == 1 { inside = 1; next }
+            inside && /^## / { exit }
+            inside { print }
+          ' CHANGELOG.md | awk '
+            NF { while (blank > 0) { print ""; blank-- } print; next }
+            { blank++ }
+          ' > "$notes"
+          [ -s "$notes" ] || {
+            echo "CHANGELOG.md has no non-empty '## [$VERSION]' section" >&2
+            exit 1
+          }
+          {
+            echo
+            echo "> **Unsigned preview.** This build is ad-hoc signed and has not been"
+            echo "> notarised by Apple. Use the notarised release from \`./scripts/release.sh\`"
+            echo "> for normal installation."
+          } >> "$notes"
+
+          arch="$(uname -m)"
+          dmg="build/Koma-${VERSION}-${arch}.dmg"
+          sha="${dmg}.sha256"
+          [ -f "$dmg" ] && [ -f "$sha" ] || {
+            echo "missing $dmg or $sha" >&2
+            exit 1
+          }
+
+          gh release create "$TAG" \
+            --title "Koma $VERSION (unsigned preview)" \
+            --notes-file "$notes" \
+            --prerelease \
+            --verify-tag \
+            "$dmg" "$sha"

@@ -13,6 +13,15 @@
 #   NOTARY_PROFILE     profile created with
 #                      `xcrun notarytool store-credentials <profile>`
 #
+# CI can use an App Store Connect API key instead of a profile. Set all three:
+#
+#   APPLE_API_KEY      path to the AuthKey_<id>.p8 file
+#   APPLE_API_KEY_ID   the key ID (the <id> in the file name)
+#   APPLE_API_ISSUER   the issuer UUID
+#
+# The two authentication modes are interchangeable: the same script runs
+# locally with NOTARY_PROFILE and in GitHub Actions with the API key trio.
+#
 # The script enforces the version gate first, builds and signs the Hardened
 # Runtime bundle, notarises the zipped app, staples and validates it, then
 # signs, notarises, staples and validates the DMG and refreshes its SHA-256.
@@ -42,10 +51,27 @@ die() {
 
 [ -n "${CODESIGN_IDENTITY:-}" ] ||
     die "CODESIGN_IDENTITY is required (a Developer ID Application identity, never \"-\")"
-[ -n "${NOTARY_PROFILE:-}" ] ||
-    die "NOTARY_PROFILE is required (created by: xcrun notarytool store-credentials <profile>)"
 [ "$CODESIGN_IDENTITY" != "-" ] ||
     die "CODESIGN_IDENTITY=\"-\" is ad-hoc signing; notarisation needs a Developer ID Application certificate"
+
+# Apple accepts either a stored notarytool profile (local development) or the
+# App Store Connect API key triple (CI). The key file is temporary in CI and is
+# removed by the workflow's always() cleanup step.
+NOTARY_AUTH=()
+if [ -n "${APPLE_API_KEY:-}" ] || [ -n "${APPLE_API_KEY_ID:-}" ] || [ -n "${APPLE_API_ISSUER:-}" ]; then
+    if [ -z "${APPLE_API_KEY:-}" ] || [ -z "${APPLE_API_KEY_ID:-}" ] || [ -z "${APPLE_API_ISSUER:-}" ]; then
+        die "APPLE_API_KEY, APPLE_API_KEY_ID and APPLE_API_ISSUER must be set together"
+    fi
+    [ -f "$APPLE_API_KEY" ] || die "APPLE_API_KEY does not point at a file: $APPLE_API_KEY"
+    [ -r "$APPLE_API_KEY" ] || die "APPLE_API_KEY is not readable: $APPLE_API_KEY"
+    NOTARY_AUTH=(--key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+    NOTARY_MODE="App Store Connect API key $APPLE_API_KEY_ID"
+elif [ -n "${NOTARY_PROFILE:-}" ]; then
+    NOTARY_AUTH=(--keychain-profile "$NOTARY_PROFILE")
+    NOTARY_MODE="notarytool profile '$NOTARY_PROFILE'"
+else
+    die "set NOTARY_PROFILE, or APPLE_API_KEY + APPLE_API_KEY_ID + APPLE_API_ISSUER"
+fi
 
 case "$INSTALL_APP" in
     0 | 1) ;;
@@ -68,7 +94,7 @@ notary_submit() {
         echo "==> notarize $label (attempt $attempt/3)"
         set +e
         xcrun notarytool submit "$artifact" \
-            --keychain-profile "$NOTARY_PROFILE" --wait >"$log" 2>&1
+            "${NOTARY_AUTH[@]}" --wait >"$log" 2>&1
         status=$?
         set -e
         cat "$log"
@@ -81,7 +107,7 @@ notary_submit() {
             id="$(awk '/^ *id: / { print $2; exit }' "$log")"
             printf 'notarize: Apple rejected %s; submission log follows\n' "$label" >&2
             if [ -n "$id" ]; then
-                xcrun notarytool log "$id" --keychain-profile "$NOTARY_PROFILE" || true
+                xcrun notarytool log "$id" "${NOTARY_AUTH[@]}" || true
             fi
             return 1
         fi
@@ -120,6 +146,8 @@ verify_gatekeeper_dmg() {
 
 echo "==> version gate"
 "$ROOT/scripts/version.sh" check
+
+echo "==> notarization credentials: $NOTARY_MODE"
 
 echo "==> build + Developer ID sign Koma.app ($VERSION)"
 CODESIGN_IDENTITY="$CODESIGN_IDENTITY" "$ROOT/scripts/bundle-app.sh"
