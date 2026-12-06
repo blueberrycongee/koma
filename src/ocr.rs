@@ -148,17 +148,48 @@ pub fn recognize(image: &CGImage) -> Result<Ocr, String> {
 
 /// Top-to-bottom then left-to-right, tolerant of lines that are a few
 /// points apart vertically (Vision's boxes jitter).
+///
+/// Rows are found in one pass, anchored on each row's topmost line: a
+/// pairwise tolerance is not transitive (A ~ B and B ~ C, but A !~ C), and
+/// the standard library's sort panics when a comparator cycles. The row
+/// index is a per-line key, so the comparison is a strict total order.
 fn sort_reading_order(lines: &mut [Line]) {
-    lines.sort_by(|a, b| {
-        let ay = a.bounding_box.1 + a.bounding_box.3;
-        let by = b.bounding_box.1 + b.bounding_box.3;
-        let tolerance = (a.bounding_box.3.max(b.bounding_box.3) * 0.5).max(0.004);
-        if (ay - by).abs() > tolerance {
-            by.total_cmp(&ay)
-        } else {
-            a.bounding_box.0.total_cmp(&b.bounding_box.0)
-        }
+    if lines.len() < 2 {
+        return;
+    }
+    let top_edge = |line: &Line| line.bounding_box.1 + line.bounding_box.3;
+    // Vision's observations come in no promised order: start top-down.
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by(|&a, &b| {
+        top_edge(&lines[b])
+            .total_cmp(&top_edge(&lines[a]))
+            .then_with(|| lines[a].bounding_box.0.total_cmp(&lines[b].bounding_box.0))
     });
+    let mut row_of = vec![0usize; lines.len()];
+    let mut row = 0usize;
+    let mut anchor = 0.0f64;
+    let mut tolerance = 0.0f64;
+    for (position, &index) in order.iter().enumerate() {
+        let top = top_edge(&lines[index]);
+        if position == 0 || (anchor - top).abs() > tolerance {
+            if position > 0 {
+                row += 1;
+            }
+            anchor = top;
+            tolerance = (lines[index].bounding_box.3 * 0.5).max(0.004);
+        }
+        row_of[index] = row;
+    }
+    // Every row reads left to right, and the rows keep their top-down order.
+    order.sort_by(|&a, &b| {
+        row_of[a]
+            .cmp(&row_of[b])
+            .then_with(|| lines[a].bounding_box.0.total_cmp(&lines[b].bounding_box.0))
+    });
+    let sorted: Vec<Line> = order.iter().map(|&index| lines[index].clone()).collect();
+    for (line, sorted) in lines.iter_mut().zip(sorted) {
+        *line = sorted;
+    }
 }
 
 /// Renders text into an image for tests: white
@@ -254,6 +285,28 @@ mod tests {
         sort_reading_order(&mut lines);
         let order: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(order, vec!["top-left", "top-right", "bottom"]);
+    }
+
+    #[test]
+    fn reading_order_handles_jittered_rows_without_cycling() {
+        // Top edges 0.800, 0.815 and 0.830 with a 0.02 tolerance: each
+        // neighbour is within half a line height, but the outer pair is
+        // not. Comparing the pairs independently produced
+        // A < B < C < A; the pass anchors the row on C, so B and C share
+        // a row and A follows it.
+        let line = |text: &str, x: f64, y: f64| Line {
+            text: text.into(),
+            confidence: 1.0,
+            bounding_box: (x, y, 0.2, 0.04),
+        };
+        let mut lines = vec![
+            line("a", 0.1, 0.760),
+            line("b", 0.2, 0.775),
+            line("c", 0.3, 0.790),
+        ];
+        sort_reading_order(&mut lines);
+        let order: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(order, vec!["b", "c", "a"]);
     }
 
     /// The real thing: render text with CoreGraphics, ask Vision, assert the
