@@ -10,6 +10,22 @@ project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
+### Added
+
+- Shottr-style screenshot beautifier (`--beautify`): an independent, short-lived
+  macOS window with zero-latency `CALayer` live preview and Retina 2×
+  CoreGraphics export.
+- Eight curated backgrounds (transparent with checkerboard preview, Sunset,
+  Ocean, Aurora, Peach, Graphite, Mist, Paper), four-level padding (`0/24/48/72 pt`),
+  corner radius (`0/8/14/20 pt`), layered soft shadow (`None/Light/Medium/Strong`)
+  and aspect framing (`Auto`, `16:9`, `4:3`, `1:1`).
+- One-click export actions from the beautifier: copy (`⌘C` / `Enter`), save
+  (`⌘S`), temp file path copy (`⇧⌘C`) and pin directly to desktop.
+- 16th hairline vector toolbar icon (`F`, 美化背景) with 0.00 px alignment and a
+  new "美化背景…" entry in the floating pin context menu.
+
 ## [0.1.0] - 2026-12-06
 
 The first public milestone: the complete capture, annotate, pin, scroll and OCR
