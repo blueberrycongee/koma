@@ -10,6 +10,33 @@ project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
+### Added
+
+- Live corner-radius adjustment right on the capture selection: a Figma-style
+  inner top-left drag handle (plus `[` / `]` keyboard steps) with 120 Hz rounded
+  overlay cutout, masked annotations and true transparent rounded-corner PNG
+  export across copy, save, temp path, pin and beautifier.
+- Continuous native macOS `NSSlider` controls in the beautifier window for
+  padding (`0–120 pt`), corner radius (`0–40 pt`) and shadow strength
+  (`0–100%`) with zero-latency `CALayer` live preview.
+- Ten curated, low-saturation Shottr/Apple-style procedural backgrounds
+  (Transparent, Mist Blue, Nordic Pearl, Warm Sand, Sage Veil, Dusk Silk, Abyss
+  Slate, Nordic Aurora, Obsidian, Studio White) rendered with multi-stop radial
+  mesh glow and 1.2% anti-banding film grain.
+- Hardened CI/CD and one-command local notarized release pipeline
+  (`scripts/release.sh` + App Store Connect `.p8` support in
+  `scripts/notarize.sh`): CI never overwrites existing notarized GitHub
+  Releases when signing secrets are absent, and local releases automatically
+  gate, notarize, update Homebrew Cask SHA-256, tag and publish.
+
+### Fixed
+
+- Annotation tool cursor feedback on the capture overlay: selecting rect,
+  ellipse, arrow, pen or mosaic immediately switches the cursor to a precision
+  crosshair (and text to an I-Beam) instead of keeping the hand cursor.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added
