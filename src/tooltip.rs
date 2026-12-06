@@ -265,22 +265,8 @@ impl Tip {
         let gap = if key.is_empty() { 0.0 } else { GAP };
         let width = PAD_X + title_size.width + gap + key_size.width + PAD_X;
 
-        let mut x = anchor.origin.x + (anchor.size.width - width) / 2.0;
-        let mut y = anchor.origin.y + anchor.size.height + OFFSET_Y;
-        if let Some(area) = visible {
-            let top = area.origin.y + area.size.height;
-            if y + HEIGHT > top - 2.0 {
-                // No room above the toolbar (it sits near the menu bar):
-                // the capsule flips under the button instead.
-                y = anchor.origin.y - OFFSET_Y - HEIGHT;
-            }
-            let min_x = area.origin.x + 2.0;
-            let max_x = area.origin.x + area.size.width - width - 2.0;
-            x = x.max(min_x).min(max_x.max(min_x));
-            y = y.max(area.origin.y + 2.0);
-        }
-
-        let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, HEIGHT));
+        let origin = place_capsule(anchor, visible, width);
+        let frame = NSRect::new(origin, NSSize::new(width, HEIGHT));
         self.panel.setFrame_display(frame, false);
         self.backdrop.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
@@ -300,6 +286,26 @@ impl Tip {
         self.backdrop.setNeedsDisplay(true);
         self.panel.orderFrontRegardless();
     }
+}
+
+/// Where a `width`-wide, [`HEIGHT`]-tall capsule goes for an anchor button:
+/// centred over it, its bottom 6 pt above the button's top. When the screen
+/// has no room up there (a toolbar at the very top) it flips under the
+/// button, and it is always kept 2 pt inside `visible`'s edges.
+fn place_capsule(anchor: NSRect, visible: Option<NSRect>, width: f64) -> NSPoint {
+    let mut x = anchor.origin.x + (anchor.size.width - width) / 2.0;
+    let mut y = anchor.origin.y + anchor.size.height + OFFSET_Y;
+    if let Some(area) = visible {
+        let top = area.origin.y + area.size.height;
+        if y + HEIGHT > top - 2.0 {
+            y = anchor.origin.y - OFFSET_Y - HEIGHT;
+        }
+        let min_x = area.origin.x + 2.0;
+        let max_x = area.origin.x + area.size.width - width - 2.0;
+        x = x.max(min_x).min(max_x.max(min_x));
+        y = y.max(area.origin.y + 2.0);
+    }
+    NSPoint::new(x, y)
 }
 
 define_class!(
@@ -333,5 +339,40 @@ impl Backdrop {
         let view = Backdrop::alloc(mtm).set_ivars(());
         // SAFETY: NSView's designated initializer, on the main thread.
         unsafe { msg_send![super(view), initWithFrame: frame] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    #[test]
+    fn the_capsule_sits_six_points_over_the_button() {
+        let button = rect(500.0, 700.0, 30.0, 30.0);
+        let screen = rect(0.0, 0.0, 1800.0, 1169.0);
+        let at = place_capsule(button, Some(screen), 60.0);
+        assert_eq!(at.x, 485.0, "centred on the button");
+        assert_eq!(at.y, 736.0, "6 pt of air above the button");
+    }
+
+    #[test]
+    fn the_capsule_flips_under_a_toolbar_hugging_the_menu_bar() {
+        let button = rect(500.0, 1130.0, 30.0, 30.0);
+        let screen = rect(0.0, 0.0, 1800.0, 1169.0);
+        let at = place_capsule(button, Some(screen), 60.0);
+        // Above would end at 1186, past the screen's 1169: flip below.
+        assert_eq!(at.y, 1130.0 - 6.0 - 20.0);
+    }
+
+    #[test]
+    fn a_capsule_at_the_left_edge_stays_on_screen() {
+        let button = rect(2.0, 700.0, 30.0, 30.0);
+        let screen = rect(0.0, 0.0, 1800.0, 1169.0);
+        let at = place_capsule(button, Some(screen), 120.0);
+        assert_eq!(at.x, 2.0, "clamped to the visible frame's edge");
     }
 }

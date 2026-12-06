@@ -1157,8 +1157,9 @@ Carbon 的当前组合先映射成 `NSMenuItem.keyEquivalent` + `keyEquivalentMo
   按下 overlay、`hide_toolbar()`、`save_now()` 与 `hide_windows_now()` 都会
   立即 `orderOut`；面板在第一次悬停时才创建，之后复用（+0.5 MiB 一次，
   重复悬停不增长，从未悬停时为 0）。
-- 本轮门禁：`cargo fmt --check`、`cargo test`（126 + 24）、
+- 本轮门禁：`cargo fmt --check`、`cargo test`（129 + 24）、
   `cargo build --release --bins`（koma 自身 0 warning）、
-  `./scripts/perf-probe.sh`（最差中位 0.442 ms / P99 1.934 ms）、
-  `./scripts/measure-memory.sh`（常驻 10.84 MiB / capture 27.70 MiB /
-  pin 19.99 MiB / scroll 4.83 MiB / settings 25.11 MiB，helper 全退出零残留）。
+  `./scripts/perf-probe.sh`（多次运行最差中位 0.12–0.50 ms、P99
+  0.51–1.93 ms）、`./scripts/measure-memory.sh`（常驻 10.78–10.97 MiB /
+  capture 27.7–42.1 MiB / pin 19.8–20.0 MiB / scroll 4.81–4.83 MiB /
+  settings 25.1–25.3 MiB，helper 全退出零残留）。
