@@ -23,7 +23,7 @@ use nsh_platform_macos::{
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage, CGPath,
 };
 
 use crate::annotations::Shape;
@@ -41,11 +41,14 @@ pub struct FrozenDisplay<'a> {
 /// then replays `shapes` on top at the same device-pixel scale. The output
 /// scale is the scale of the display in the selection's centre, so a
 /// single-display capture is a pure 1:1 crop and the annotations land on the
-/// same pixels the overlay's layers drew them at.
+/// same pixels the overlay's layers drew them at. `corner_radius` (points)
+/// clips the bitmap to a transparent, antialiased rounded rectangle; 0 keeps
+/// the original square crop.
 pub fn compose(
     selection: Rect,
     displays: &[FrozenDisplay<'_>],
     shapes: &[Shape],
+    corner_radius: f64,
 ) -> Result<CFRetained<CGImage>, String> {
     if selection.is_empty() {
         return Err("the selection is empty".to_owned());
@@ -73,6 +76,20 @@ pub fn compose(
         )
     }
     .ok_or_else(|| "cannot create the output bitmap".to_owned())?;
+    let full = objc2_core_foundation::CGRect::new(
+        objc2_core_foundation::CGPoint::new(0.0, 0.0),
+        objc2_core_foundation::CGSize::new(width as f64, height as f64),
+    );
+    // A fresh bitmap context is transparent; clearing makes that explicit
+    // before the rounded clip below decides which pixels may be written.
+    CGContext::clear_rect(Some(&ctx), full);
+    if corner_radius > 0.0 {
+        let radius = (corner_radius * scale).clamp(0.0, width.min(height) as f64 / 2.0);
+        // SAFETY: a finite rounded-rect path inside our own bitmap.
+        let clip = unsafe { CGPath::with_rounded_rect(full, radius, radius, std::ptr::null()) };
+        CGContext::add_path(Some(&ctx), Some(&clip));
+        CGContext::clip(Some(&ctx));
+    }
     let mut drew = false;
     for d in displays {
         let Some(part) = d.screen.local_part(selection) else {
@@ -511,7 +528,7 @@ mod tests {
             image: &frozen,
         };
         let selection = Rect::new(0.0, 0.0, 25.0, 25.0);
-        let plain = compose(selection, &[display], &[]).expect("plain compose");
+        let plain = compose(selection, &[display], &[], 0.0).expect("plain compose");
         // 25 pt at 2× is exactly 50 px.
         assert_eq!(CGImage::width(Some(&plain)), 50);
         assert_eq!(CGImage::height(Some(&plain)), 50);
@@ -531,6 +548,7 @@ mod tests {
                 image: &frozen,
             }],
             &[shape],
+            0.0,
         )
         .expect("annotated compose");
         // The stroke (7 pt = 14 px wide) covers the rectangle's top edge at
@@ -543,6 +561,45 @@ mod tests {
         // source frame.
         assert_eq!(pixel(&annotated, 2, 48), pixel(&plain, 2, 48));
         assert_eq!(pixel(&annotated, 48, 2), pixel(&plain, 48, 2));
+    }
+
+    #[test]
+    fn compose_with_a_corner_radius_leaves_transparent_antialiased_corners() {
+        let frozen = crate::sc::synthetic_frame(100, 100).expect("synthetic frame");
+        let screen = Screen {
+            id: 1,
+            frame: Rect::new(0.0, 0.0, 100.0, 100.0),
+            scale: 1.0,
+        };
+        let display = FrozenDisplay {
+            screen: &screen,
+            image: &frozen,
+        };
+        let selection = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let rounded = compose(selection, &[display], &[], 30.0).expect("rounded compose");
+        assert_eq!(CGImage::width(Some(&rounded)), 100);
+        assert_eq!(CGImage::height(Some(&rounded)), 100);
+        // All four corners are outside the 30 pt (30 px at 1×) clip: alpha 0.
+        for (x, y) in [(0, 0), (99, 0), (0, 99), (99, 99)] {
+            assert_eq!(pixel(&rounded, x, y).3, 0, "corner ({x}, {y}) is opaque");
+        }
+        // The centre and a point just inside the straight edge stay opaque.
+        assert_eq!(pixel(&rounded, 50, 50).3, 255);
+        assert_eq!(pixel(&rounded, 50, 1).3, 255);
+        // A 0 radius is the original square crop: every corner is opaque.
+        let square = compose(
+            selection,
+            &[FrozenDisplay {
+                screen: &screen,
+                image: &frozen,
+            }],
+            &[],
+            0.0,
+        )
+        .expect("square compose");
+        for (x, y) in [(0, 0), (99, 0), (0, 99), (99, 99)] {
+            assert_eq!(pixel(&square, x, y).3, 255);
+        }
     }
 
     #[test]
@@ -594,7 +651,7 @@ mod tests {
 
     #[test]
     fn composing_without_displays_fails_cleanly() {
-        let err = compose(Rect::new(0.0, 0.0, 10.0, 10.0), &[], &[]).unwrap_err();
+        let err = compose(Rect::new(0.0, 0.0, 10.0, 10.0), &[], &[], 0.0).unwrap_err();
         assert!(err.contains("display") || err.contains("empty"));
     }
 }

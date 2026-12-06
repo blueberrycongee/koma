@@ -2,8 +2,8 @@
 //! frozen frame.
 //!
 //! Layers, not a redrawn bitmap: the full-screen freeze is a single
-//! `CALayer.contents`, the dimming is four rectangles around a hole (the
-//! even-odd result, built without re-tessellating a full-screen path), the
+//! `CALayer.contents`, the dimming is four rectangles around a square hole
+//! (or one cached even-odd path while the corners are rounded), the
 //! selection/handles/labels are vector layers, and the magnifier is one
 //! 15×13 px context. Mouse moves change layer geometry only, so nothing
 //! re-rasterizes the screen.
@@ -39,16 +39,17 @@ use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontUIFontType, kCTFontTraitsAttribute, kCTFontWeightTrait,
 };
 use objc2_quartz_core::{
-    CALayer, CAShapeLayer, CATextLayer, kCAAlignmentCenter, kCAAlignmentLeft, kCAFilterNearest,
-    kCAGravityResize, kCALineCapRound, kCALineJoinRound, kCATruncationEnd,
+    CALayer, CAShapeLayer, CATextLayer, kCAAlignmentCenter, kCAAlignmentLeft, kCAFillRuleEvenOdd,
+    kCAFilterNearest, kCAGravityResize, kCALineCapRound, kCALineJoinRound, kCATruncationEnd,
 };
 
 use crate::{
-    annotations::{Block, Paint, Shape, ViewTransform},
+    annotations::{Block, Paint, Shape, Tool, ViewTransform},
     ca::{NoAnimations, disable_implicit_actions, set_layer_image},
     geometry::{
-        Handle, Hit, MagnifierSample, Point, Rect, Screen, hex, hit_test, magnifier_origin,
-        magnifier_sample,
+        CORNER_HANDLE_DIAMETER, CORNER_HIT_RADIUS, CursorKind, Handle, Hit, MagnifierSample, Point,
+        Rect, Screen, corner_handle_at, corner_handle_center, corner_handle_enabled, hex, hit_test,
+        magnifier_origin, magnifier_sample, max_corner_radius,
     },
     render,
     session::{Drag, Session},
@@ -74,6 +75,8 @@ const MAG_ROW_TOP: f64 = MAG_ROW_BOTTOM + MAG_LINE_H * 2.0;
 const MAG_SWATCH: f64 = 8.0;
 const MAG_FONT: f64 = 10.5;
 const HANDLE_SIZE: f64 = 8.0;
+/// How long the size pill announces a keyboard corner-radius change.
+const CORNER_FEEDBACK_MS: u64 = 900;
 const LABEL_H: f64 = 22.0;
 const LABEL_PAD: f64 = 8.0;
 const LABEL_FONT: f64 = 11.5;
@@ -99,10 +102,23 @@ pub struct Ivars {
     /// The hovered window's outline: a plain bordered layer over the hole
     /// the scrim leaves, so the window reads as already lifted out.
     hover: Retained<CALayer>,
-    /// A plain bordered layer: like the mask, a frame change instead of a
-    /// re-tessellated path on every selection drag frame.
-    border: Retained<CALayer>,
+    /// A path-stroked outline: the selection's exact square or rounded
+    /// rectangle, rebuilt only when the geometry or radius changes.
+    border: Retained<CAShapeLayer>,
+    /// The five-layer scrim becomes one even-odd path only while the
+    /// selection has rounded corners; square selections keep the faster
+    /// four-rectangle mask.
+    shade_rounded: Retained<CAShapeLayer>,
+    shade_rounded_visible: Cell<bool>,
     handles: Vec<Retained<CALayer>>,
+    /// The Figma-style corner control: a white dot with a blue rim and a
+    /// tiny blue centre, distinct from the hollow resize handles.
+    corner_dot: Retained<CALayer>,
+    corner_visible: Cell<bool>,
+    /// Masks the annotation roots to the rounded selection, so a shape near
+    /// a corner is clipped on screen exactly as it is in the exported PNG.
+    anno_mask: Retained<CALayer>,
+    anno_masked: Cell<bool>,
     sel_bg: Retained<CALayer>,
     sel_text: Retained<CATextLayer>,
     hover_bg: Retained<CALayer>,
@@ -127,9 +143,9 @@ pub struct Ivars {
     root_size: Cell<(f64, f64)>,
     /// Last inputs whose vector layers were built, so unchanged paths,
     /// labels and handles are skipped.
-    shade_key: Cell<Option<Option<Rect>>>,
+    shade_key: Cell<Option<(Option<Rect>, u64, u64, u64)>>,
     hover_key: Cell<Option<Option<Rect>>>,
-    border_key: Cell<Option<(Option<Rect>, bool)>>,
+    border_key: Cell<Option<(Option<Rect>, bool, u64, bool, bool)>>,
     /// Visibility flags: calling `setHidden(false)` on a layer that is
     /// already visible still dirties it, and a selection drag changes
     /// enough layers per frame already. Only toggle on real transitions.
@@ -369,6 +385,13 @@ impl CaptureView {
             layer.setHidden(index != 0);
             layer
         });
+        // A rounded selection needs one even-odd path (screen minus a
+        // rounded hole). It stays hidden for square selections, where the
+        // four plain rectangles are cheaper to move.
+        let shade_rounded = CAShapeLayer::new();
+        shade_rounded.setFillColor(Some(&shade_color));
+        shade_rounded.setFillRule(unsafe { kCAFillRuleEvenOdd });
+        shade_rounded.setHidden(true);
         // The hovered window is lifted out of the scrim by the hole, so its
         // outline is just the crisp system-blue hairline.
         let hover = CALayer::new();
@@ -376,10 +399,13 @@ impl CaptureView {
         hover.setBorderColor(Some(&blue));
         hover.setBorderWidth(1.5);
         hover.setHidden(true);
-        let border = CALayer::new();
-        border.setBackgroundColor(None);
-        border.setBorderColor(Some(&blue));
-        border.setBorderWidth(1.5);
+        // A shape layer: the outline is always one exact path, square or
+        // rounded, so a full-frame CAShapeLayer border can never leak onto
+        // the screen edge while the corner radius is being dragged.
+        let border = CAShapeLayer::new();
+        border.setFillColor(None);
+        border.setStrokeColor(Some(&blue));
+        border.setLineWidth(1.5);
         border.setHidden(true);
         let handles: Vec<Retained<CALayer>> = (0..8)
             .map(|_| {
@@ -414,6 +440,7 @@ impl CaptureView {
                 h
             })
             .collect();
+        let corner_dot = corner_handle_layer(&blue, display.scale);
         let sel_bg = label_background();
         let sel_text = label_text(display.scale);
         let hover_bg = label_background();
@@ -434,6 +461,10 @@ impl CaptureView {
         let anno_root = CALayer::new();
         let committed_root = CALayer::new();
         let draft_root = CALayer::new();
+        let anno_mask = CALayer::new();
+        anno_mask.setBackgroundColor(Some(&white));
+        anno_mask.setContentsScale(display.scale);
+        anno_mask.setHidden(false);
         let draft_vector = CAShapeLayer::new();
         draft_vector.setFillColor(None);
         draft_vector.setHidden(true);
@@ -450,11 +481,13 @@ impl CaptureView {
         for layer in &shade {
             root.addSublayer(layer);
         }
+        root.addSublayer(&shade_rounded);
         root.addSublayer(&hover);
         root.addSublayer(&border);
         for h in &handles {
             root.addSublayer(h);
         }
+        root.addSublayer(&corner_dot);
         root.addSublayer(&hover_bg);
         root.addSublayer(&hover_text);
         root.addSublayer(&sel_bg);
@@ -462,14 +495,16 @@ impl CaptureView {
         root.addSublayer(&mag);
 
         // No implicit 0.25 s animations on anything the pointer moves.
-        let animated: [&CALayer; 14] = [
+        let animated: [&CALayer; 17] = [
             &root,
             &shade[0],
             &shade[1],
             &shade[2],
             &shade[3],
+            &shade_rounded,
             &hover,
             &border,
+            &corner_dot,
             &sel_bg,
             &hover_bg,
             &mag,
@@ -477,6 +512,7 @@ impl CaptureView {
             &mag_image,
             &anno_root,
             &committed_root,
+            &anno_mask,
         ];
         for layer in animated {
             disable_implicit_actions(layer);
@@ -500,9 +536,15 @@ impl CaptureView {
             display,
             root,
             shade,
+            shade_rounded,
+            shade_rounded_visible: Cell::new(false),
             hover,
             border,
             handles,
+            corner_dot,
+            corner_visible: Cell::new(false),
+            anno_mask,
+            anno_masked: Cell::new(false),
             sel_bg,
             sel_text,
             hover_bg,
@@ -570,47 +612,28 @@ impl CaptureView {
     #[allow(deprecated)]
     fn update_cursor(&self, global: Point) {
         let state = self.ivars().session.state.borrow();
-        // While dragging, the cursor must describe the gesture, not the
-        // pixel under the pointer: moving a selection uses the closed hand,
-        // resizing keeps the handle's resize cursor, and drawing a new
-        // selection/annotation stays a crosshair.
-        let cursor = match state.drag {
-            Drag::Move { .. } => Some(NSCursor::closedHandCursor()),
-            Drag::Resize { handle, .. } => Some(match handle.cursor_kind() {
-                crate::geometry::CursorKind::ResizeVertical => NSCursor::resizeUpDownCursor(),
-                crate::geometry::CursorKind::ResizeHorizontal => NSCursor::resizeLeftRightCursor(),
-                crate::geometry::CursorKind::ResizeDiagonalDown
-                | crate::geometry::CursorKind::ResizeDiagonalUp => NSCursor::crosshairCursor(),
-            }),
-            Drag::New { .. } | Drag::Draw { .. } => Some(NSCursor::crosshairCursor()),
-            Drag::None => None,
-        };
-        if let Some(cursor) = cursor {
-            cursor.set();
-            return;
-        }
         let display = &self.ivars().display;
         let local = display.to_local(global);
         let local_selection = state
             .selection
             .map(|r| Rect::new(r.x - display.frame.x, r.y - display.frame.y, r.w, r.h));
-        let cursor = match local_selection {
-            Some(rect) => match hit_test(Some(rect), local, 7.0) {
-                Hit::Handle(h) => match h.cursor_kind() {
-                    crate::geometry::CursorKind::ResizeVertical => NSCursor::resizeUpDownCursor(),
-                    crate::geometry::CursorKind::ResizeHorizontal => {
-                        NSCursor::resizeLeftRightCursor()
-                    }
-                    crate::geometry::CursorKind::ResizeDiagonalDown
-                    | crate::geometry::CursorKind::ResizeDiagonalUp => NSCursor::crosshairCursor(),
-                },
-                Hit::Inside => match state.drag {
-                    Drag::Move { .. } => NSCursor::closedHandCursor(),
-                    _ => NSCursor::openHandCursor(),
-                },
-                Hit::Outside => NSCursor::crosshairCursor(),
-            },
-            None => NSCursor::crosshairCursor(),
+        let cursor = match cursor_style(
+            state.drag,
+            state.tool,
+            local_selection,
+            local,
+            state.corner_radius,
+        ) {
+            CursorStyle::Crosshair => NSCursor::crosshairCursor(),
+            CursorStyle::OpenHand => NSCursor::openHandCursor(),
+            CursorStyle::ClosedHand => NSCursor::closedHandCursor(),
+            CursorStyle::IBeam => NSCursor::IBeamCursor(),
+            CursorStyle::PointingHand => NSCursor::pointingHandCursor(),
+            CursorStyle::Resize(CursorKind::ResizeVertical) => NSCursor::resizeUpDownCursor(),
+            CursorStyle::Resize(CursorKind::ResizeHorizontal) => NSCursor::resizeLeftRightCursor(),
+            CursorStyle::Resize(CursorKind::ResizeDiagonalDown | CursorKind::ResizeDiagonalUp) => {
+                NSCursor::crosshairCursor()
+            }
         };
         cursor.set();
     }
@@ -670,38 +693,71 @@ impl CaptureView {
         // plain frame changes instead of a re-tessellated full-screen path.
         let hole = sel_local.or(hover_local);
 
-        // Dimming: four rectangles around the hole. Plain frame changes, no
-        // per-frame path tessellation.
-        if ivars.shade_key.get() != Some(hole) {
-            if let Some(local) = hole {
-                if !ivars.shade_hole.replace(true) {
-                    for layer in &ivars.shade[1..] {
-                        layer.setHidden(false);
-                    }
-                }
-                let rects = [
-                    Rect::new(0.0, 0.0, vw, local.y),
-                    Rect::new(0.0, local.bottom(), vw, (vh - local.bottom()).max(0.0)),
-                    Rect::new(0.0, local.y, local.x, local.h),
-                    Rect::new(
-                        local.right(),
-                        local.y,
-                        (vw - local.right()).max(0.0),
-                        local.h,
-                    ),
-                ];
-                for (layer, rect) in ivars.shade.iter().zip(rects) {
-                    layer.setFrame(flip(rect, vh));
-                }
+        // Dimming: four rectangles around a square hole; one even-odd path
+        // when the selection has rounded corners. The path is rebuilt only
+        // when the hole or the radius changed, never per pointer move.
+        let corner_radius = state
+            .corner_radius
+            .max(0.0)
+            .min(sel_local.map(max_corner_radius).unwrap_or(0.0));
+        let use_rounded = sel_local.is_some() && corner_radius > 0.0;
+        let shade_key = (
+            hole,
+            if use_rounded {
+                corner_radius.to_bits()
             } else {
-                if ivars.shade_hole.replace(false) {
-                    for layer in &ivars.shade[1..] {
-                        layer.setHidden(true);
-                    }
+                0
+            },
+            vw.to_bits(),
+            vh.to_bits(),
+        );
+        if ivars.shade_key.get() != Some(shade_key) {
+            if let (true, Some(local)) = (use_rounded, sel_local) {
+                if !ivars.shade_rounded_visible.replace(true) {
+                    ivars.shade_rounded.setHidden(false);
                 }
-                ivars.shade[0].setFrame(full);
+                for layer in &ivars.shade {
+                    layer.setHidden(true);
+                }
+                ivars.shade_hole.set(false);
+                let path = rounded_even_odd_path(full, flip(local, vh), corner_radius);
+                ivars.shade_rounded.setFrame(full);
+                ivars.shade_rounded.setPath(Some(&path));
+            } else {
+                if ivars.shade_rounded_visible.replace(false) {
+                    ivars.shade_rounded.setHidden(true);
+                }
+                ivars.shade[0].setHidden(false);
+                if let Some(local) = hole {
+                    if !ivars.shade_hole.replace(true) {
+                        for layer in &ivars.shade[1..] {
+                            layer.setHidden(false);
+                        }
+                    }
+                    let rects = [
+                        Rect::new(0.0, 0.0, vw, local.y),
+                        Rect::new(0.0, local.bottom(), vw, (vh - local.bottom()).max(0.0)),
+                        Rect::new(0.0, local.y, local.x, local.h),
+                        Rect::new(
+                            local.right(),
+                            local.y,
+                            (vw - local.right()).max(0.0),
+                            local.h,
+                        ),
+                    ];
+                    for (layer, rect) in ivars.shade.iter().zip(rects) {
+                        layer.setFrame(flip(rect, vh));
+                    }
+                } else {
+                    if ivars.shade_hole.replace(false) {
+                        for layer in &ivars.shade[1..] {
+                            layer.setHidden(true);
+                        }
+                    }
+                    ivars.shade[0].setFrame(full);
+                }
             }
-            ivars.shade_key.set(Some(hole));
+            ivars.shade_key.set(Some(shade_key));
         }
 
         // Window hover outline over the hole: an unchanged hover window is
@@ -731,17 +787,34 @@ impl CaptureView {
             ivars.hover_key.set(Some(hover_key));
         }
 
-        // Selection border and handles: rebuilt only when the rectangle
-        // changed, or when the drag that made it ended — the handles are
+        // Selection border and handles: rebuilt only when the rectangle,
+        // radius, tool or corner announcement changed. The handles are
         // hidden while a fresh selection is still being dragged, so the
         // release has to run this block even though the rect is identical.
         let dragging = matches!(state.drag, Drag::New { .. });
-        if ivars.border_key.get() != Some((selection, dragging)) {
+        let corner_mode = matches!(state.drag, Drag::CornerRadius)
+            || state
+                .corner_feedback
+                .is_some_and(|when| when.elapsed() < Duration::from_millis(CORNER_FEEDBACK_MS));
+        let tool_none = state.tool.is_none();
+        let border_key = (
+            selection,
+            dragging,
+            corner_radius.to_bits(),
+            tool_none,
+            corner_mode,
+        );
+        if ivars.border_key.get() != Some(border_key) {
             if let Some(local) = sel_local {
                 if !ivars.border_visible.replace(true) {
                     ivars.border.setHidden(false);
                 }
-                ivars.border.setFrame(flip(local, vh));
+                // One exact outline for square and rounded selections: a
+                // path over the full layer, so no full-frame CAShapeLayer
+                // border can leak onto the screen edge.
+                ivars.border.setFrame(full);
+                let path = rounded_path(flip(local, vh), corner_radius);
+                ivars.border.setPath(Some(&path));
                 let owns = selection
                     .map(|s| ivars.display.contains(s.center()))
                     .unwrap_or(false);
@@ -771,12 +844,50 @@ impl CaptureView {
                         h.setHidden(true);
                     }
                 }
+                // The corner control exists only for a fixed selection with
+                // no drawing tool: with a brush active the whole interior
+                // is a canvas, so a resize dot there would be a lie.
+                let show_corner = owns && tool_none && !dragging && corner_handle_enabled(local);
+                if show_corner {
+                    if !ivars.corner_visible.replace(true) {
+                        ivars.corner_dot.setHidden(false);
+                    }
+                    let c = corner_handle_center(local, corner_radius);
+                    let top_left = Rect::new(
+                        c.x - CORNER_HANDLE_DIAMETER / 2.0,
+                        c.y - CORNER_HANDLE_DIAMETER / 2.0,
+                        CORNER_HANDLE_DIAMETER,
+                        CORNER_HANDLE_DIAMETER,
+                    );
+                    ivars.corner_dot.setFrame(flip(top_left, vh));
+                } else if ivars.corner_visible.replace(false) {
+                    ivars.corner_dot.setHidden(true);
+                }
+                // Clip the annotation roots to the same rounded rectangle,
+                // so text, mosaic and vector strokes near a corner vanish
+                // exactly where the exported PNG clips them.
+                if corner_radius > 0.0 {
+                    ivars.anno_mask.setFrame(flip(local, vh));
+                    ivars.anno_mask.setCornerRadius(corner_radius);
+                    if !ivars.anno_masked.replace(true) {
+                        // SAFETY: a plain white layer sized to the selection;
+                        // AppKit retains it for the life of the mask.
+                        unsafe { ivars.anno_root.setMask(Some(&ivars.anno_mask)) };
+                    }
+                } else if ivars.anno_masked.replace(false) {
+                    // SAFETY: removing the mask koma itself installed.
+                    unsafe { ivars.anno_root.setMask(None) };
+                }
                 if owns {
                     if !ivars.sel_label_visible.replace(true) {
                         ivars.sel_bg.setHidden(false);
                         ivars.sel_text.setHidden(false);
                     }
-                    let label = size_label(local, scale);
+                    let label = if corner_mode {
+                        corner_label(corner_radius)
+                    } else {
+                        size_label(local, scale)
+                    };
                     // Same 30 Hz throttle as the magnifier readout: the
                     // pill follows the pointer every frame, the CoreText
                     // string only when its window elapsed.
@@ -816,12 +927,19 @@ impl CaptureView {
                         h.setHidden(true);
                     }
                 }
+                if ivars.corner_visible.replace(false) {
+                    ivars.corner_dot.setHidden(true);
+                }
+                if ivars.anno_masked.replace(false) {
+                    // SAFETY: removing the mask koma itself installed.
+                    unsafe { ivars.anno_root.setMask(None) };
+                }
                 if ivars.sel_label_visible.replace(false) {
                     ivars.sel_bg.setHidden(true);
                     ivars.sel_text.setHidden(true);
                 }
             }
-            ivars.border_key.set(Some((selection, dragging)));
+            ivars.border_key.set(Some(border_key));
         }
 
         // No crosshair: the frozen frame stays completely clean. The
@@ -1165,6 +1283,131 @@ impl CaptureView {
     }
 }
 
+/// What the pointer should look like, independent of AppKit so the rule is
+/// unit tested without a window server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorStyle {
+    Crosshair,
+    OpenHand,
+    ClosedHand,
+    IBeam,
+    PointingHand,
+    Resize(CursorKind),
+}
+
+/// The cursor for the gesture in flight, or else the pixel under the
+/// pointer. A drawing tool owns the whole selection interior: text is an
+/// I-beam, every other tool a crosshair. With no tool the square
+/// selection behaves as before (hand inside, resize on the handles).
+fn cursor_style(
+    drag: Drag,
+    tool: Option<Tool>,
+    selection: Option<Rect>,
+    point: Point,
+    corner_radius: f64,
+) -> CursorStyle {
+    match drag {
+        Drag::None => {}
+        Drag::New { .. } | Drag::Draw { .. } => return CursorStyle::Crosshair,
+        Drag::Move { .. } => return CursorStyle::ClosedHand,
+        Drag::Resize { handle, .. } => return CursorStyle::Resize(handle.cursor_kind()),
+        Drag::CornerRadius => return CursorStyle::PointingHand,
+    }
+    let Some(rect) = selection else {
+        return CursorStyle::Crosshair;
+    };
+    if tool.is_none() && corner_handle_at(rect, corner_radius, point, CORNER_HIT_RADIUS) {
+        return CursorStyle::PointingHand;
+    }
+    let hit = hit_test(Some(rect), point, 7.0);
+    if let Some(tool) = tool {
+        return if hit == Hit::Outside {
+            CursorStyle::Crosshair
+        } else if tool == Tool::Text {
+            CursorStyle::IBeam
+        } else {
+            CursorStyle::Crosshair
+        };
+    }
+    match hit {
+        Hit::Handle(handle) => CursorStyle::Resize(handle.cursor_kind()),
+        Hit::Inside => CursorStyle::OpenHand,
+        Hit::Outside => CursorStyle::Crosshair,
+    }
+}
+
+/// The corner control: a crisp 8 pt white circle with a blue rim, a tiny
+/// blue centre and a soft shadow — visually unlike the hollow resize
+/// handles on the selection's edges.
+fn corner_handle_layer(blue: &CGColor, scale: f64) -> Retained<CALayer> {
+    let dot = CALayer::new();
+    dot.setBackgroundColor(Some(&CGColor::new_generic_rgb(1.0, 1.0, 1.0, 1.0)));
+    dot.setBorderColor(Some(blue));
+    dot.setBorderWidth(1.5);
+    dot.setCornerRadius(CORNER_HANDLE_DIAMETER / 2.0);
+    dot.setShadowColor(Some(&CGColor::new_generic_rgb(0.0, 0.0, 0.0, 0.22)));
+    dot.setShadowOpacity(1.0);
+    dot.setShadowRadius(2.5);
+    dot.setShadowOffset(CGSize::new(0.0, -1.0));
+    // SAFETY: one small immutable rounded-rect path; null is the identity
+    // transform, exactly as for the resize handles.
+    let circle = unsafe {
+        CGPath::with_rounded_rect(
+            CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(CORNER_HANDLE_DIAMETER, CORNER_HANDLE_DIAMETER),
+            ),
+            CORNER_HANDLE_DIAMETER / 2.0,
+            CORNER_HANDLE_DIAMETER / 2.0,
+            std::ptr::null(),
+        )
+    };
+    dot.setShadowPath(Some(&circle));
+    dot.setMasksToBounds(false);
+    dot.setContentsScale(scale);
+    dot.setHidden(true);
+
+    let centre = CALayer::new();
+    centre.setBackgroundColor(Some(blue));
+    centre.setCornerRadius(1.25);
+    centre.setFrame(CGRect::new(
+        CGPoint::new(
+            (CORNER_HANDLE_DIAMETER - 2.5) / 2.0,
+            (CORNER_HANDLE_DIAMETER - 2.5) / 2.0,
+        ),
+        CGSize::new(2.5, 2.5),
+    ));
+    disable_implicit_actions(&centre);
+    dot.addSublayer(&centre);
+    dot
+}
+
+fn corner_label(radius: f64) -> String {
+    format!("圆角 {} pt", radius.round() as i64)
+}
+
+/// One exact rounded rectangle for the selection outline.
+fn rounded_path(rect: CGRect, radius: f64) -> CFRetained<CGPath> {
+    let radius = radius.clamp(0.0, rect.size.width.min(rect.size.height) / 2.0);
+    // SAFETY: finite geometry from the selection; null is the identity
+    // transform.
+    unsafe { CGPath::with_rounded_rect(rect, radius, radius, std::ptr::null()) }
+}
+
+/// Full-screen rectangle plus a rounded hole, filled with the even-odd
+/// rule: the one path the scrim uses while corners are rounded.
+fn rounded_even_odd_path(full: CGRect, hole: CGRect, radius: f64) -> CFRetained<CGPath> {
+    let rounded = rounded_path(hole, radius);
+    let path = CGMutablePath::new();
+    // SAFETY: our own mutable path; both subpaths are finite.
+    unsafe {
+        CGMutablePath::add_rect(Some(&path), std::ptr::null(), full);
+        CGMutablePath::add_path(Some(&path), std::ptr::null(), Some(&*rounded));
+    }
+    // SAFETY: a mutable path is a `CGPath`; the caller only reads it.
+    unsafe { CFRetained::cast_unchecked::<CGPath>(path) }
+}
+
 pub struct CaptureViewComponent {
     view: Retained<CaptureView>,
     _display: Screen,
@@ -1177,6 +1420,19 @@ impl CaptureViewComponent {
         session.add_view(Rc::new(move || {
             if let Some(view) = weak.load() {
                 view.refresh();
+            }
+        }));
+        // Tool switches repaint the cursor immediately from the last
+        // pointer position; only the display under the pointer may do it.
+        let cursor_weak = Weak::new(&*view);
+        let cursor_display = display.clone();
+        session.add_cursor_view(Rc::new(move || {
+            let Some(view) = cursor_weak.load() else {
+                return;
+            };
+            let pointer = view.ivars().session.state.borrow().last_pointer;
+            if cursor_display.contains(pointer) {
+                view.update_cursor(pointer);
             }
         }));
         CaptureViewComponent {
@@ -1806,6 +2062,114 @@ mod tests {
             "1112 × 760"
         );
         assert_eq!(size_label(Rect::new(0.0, 0.0, 12.4, 7.6), 1.0), "12 × 8");
+    }
+
+    #[test]
+    fn a_drawing_tool_owns_the_selection_cursor() {
+        let selection = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let inside = Point::new(80.0, 40.0);
+        // Text is an I-beam; brush/rect/ellipse/arrow/mosaic are crosshairs.
+        for tool in Tool::ALL {
+            let expected = if tool == Tool::Text {
+                CursorStyle::IBeam
+            } else {
+                CursorStyle::Crosshair
+            };
+            assert_eq!(
+                cursor_style(Drag::None, Some(tool), Some(selection), inside, 0.0),
+                expected,
+                "{tool:?} has the wrong cursor inside the selection"
+            );
+        }
+        // With no tool the old hand/handle behaviour survives.
+        assert_eq!(
+            cursor_style(Drag::None, None, Some(selection), inside, 0.0),
+            CursorStyle::OpenHand
+        );
+        // The corner dot reports itself before the hand rule.
+        assert_eq!(
+            cursor_style(
+                Drag::None,
+                None,
+                Some(selection),
+                Point::new(14.0, 14.0),
+                0.0
+            ),
+            CursorStyle::PointingHand
+        );
+        assert_eq!(
+            cursor_style(Drag::None, None, Some(selection), Point::new(0.0, 0.0), 0.0),
+            CursorStyle::Resize(CursorKind::ResizeDiagonalDown)
+        );
+        assert_eq!(
+            cursor_style(
+                Drag::None,
+                None,
+                Some(selection),
+                Point::new(500.0, 500.0),
+                0.0
+            ),
+            CursorStyle::Crosshair
+        );
+    }
+
+    #[test]
+    fn every_gesture_keeps_its_own_cursor() {
+        let selection = Some(Rect::new(0.0, 0.0, 200.0, 100.0));
+        let inside = Point::new(80.0, 40.0);
+        assert_eq!(
+            cursor_style(
+                Drag::New {
+                    anchor: inside,
+                    window: None,
+                },
+                None,
+                selection,
+                inside,
+                0.0
+            ),
+            CursorStyle::Crosshair
+        );
+        assert_eq!(
+            cursor_style(
+                Drag::Draw { anchor: inside },
+                Some(Tool::Pen),
+                selection,
+                inside,
+                0.0
+            ),
+            CursorStyle::Crosshair
+        );
+        assert_eq!(
+            cursor_style(
+                Drag::Move {
+                    start: selection.unwrap(),
+                    anchor: inside,
+                },
+                None,
+                selection,
+                inside,
+                0.0
+            ),
+            CursorStyle::ClosedHand
+        );
+        assert_eq!(
+            cursor_style(
+                Drag::Resize {
+                    start: selection.unwrap(),
+                    handle: Handle::North,
+                },
+                None,
+                selection,
+                inside,
+                0.0
+            ),
+            CursorStyle::Resize(CursorKind::ResizeVertical)
+        );
+        assert_eq!(
+            cursor_style(Drag::CornerRadius, None, selection, inside, 0.0),
+            CursorStyle::PointingHand
+        );
     }
 
     /// A regression guard for the mosaic flicker: consecutive frames of one

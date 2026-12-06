@@ -26,8 +26,8 @@ use crate::{
     capture_view::CaptureViewComponent,
     config::Config,
     geometry::{
-        Handle, Hit, Point, Rect, Screen, ScreenSet, drag_rect, hit_test, resize_rect,
-        toolbar_origin,
+        CORNER_HIT_RADIUS, Handle, Hit, Point, Rect, Screen, ScreenSet, clamp_corner_radius,
+        corner_handle_at, corner_radius_for_drag, drag_rect, hit_test, resize_rect, toolbar_origin,
     },
     ocr_app, output,
     sc::{self, ScEngine},
@@ -300,6 +300,8 @@ pub enum Drag {
     Draw {
         anchor: Point,
     },
+    /// Dragging the Figma-style corner control to round the selection.
+    CornerRadius,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,6 +338,13 @@ pub struct State {
     pub annotations: Annotations,
     /// The active drawing tool, if any.
     pub tool: Option<Tool>,
+    /// The selection's corner radius in points: 0 for a square shot, up to
+    /// half the shorter side and never more than 64 pt. Reset by a new
+    /// selection; copied, saved, pinned and beautified exactly as drawn.
+    pub corner_radius: f64,
+    /// A short-lived `圆角 N pt` announcement in the size pill after a
+    /// keyboard adjustment.
+    pub corner_feedback: Option<Instant>,
     /// Colour + weight used for the next shape.
     pub style: Style,
     /// The shape being dragged right now (not committed yet).
@@ -367,6 +376,9 @@ pub struct Session {
     /// Displays whose capture failed; the pointer tick does not retry them.
     pub failed: RefCell<Vec<u32>>,
     views: RefCell<Vec<Rc<dyn Fn()>>>,
+    /// Cursor-only refreshes: switching a tool must repaint `NSCursor` from
+    /// the last pointer position without waiting for the next mouse move.
+    cursor_views: RefCell<Vec<Rc<dyn Fn()>>>,
     pub started: Instant,
     pub synthetic: bool,
     /// `--selftest`: select a region and copy it without a human.
@@ -444,6 +456,8 @@ impl Session {
                 saving: false,
                 annotations: Annotations::new(),
                 tool: None,
+                corner_radius: 0.0,
+                corner_feedback: None,
                 style,
                 draft: None,
                 draft_version: 0,
@@ -455,6 +469,7 @@ impl Session {
             window_rects: RefCell::new(Vec::new()),
             failed: RefCell::new(Vec::new()),
             views: RefCell::new(Vec::new()),
+            cursor_views: RefCell::new(Vec::new()),
             started,
             synthetic,
             auto,
@@ -469,6 +484,21 @@ impl Session {
 
     pub fn add_view(&self, refresh: Rc<dyn Fn()>) {
         self.views.borrow_mut().push(refresh);
+    }
+
+    /// Registers a cursor-only refresh (see [`Session::refresh_cursor`]).
+    pub fn add_cursor_view(&self, refresh: Rc<dyn Fn()>) {
+        self.cursor_views.borrow_mut().push(refresh);
+    }
+
+    /// Re-applies `NSCursor` from the last pointer position. Tool changes
+    /// call this so a brush, rectangle, arrow, mosaic or text tool takes
+    /// effect immediately instead of after the next mouse move.
+    pub fn refresh_cursor(&self) {
+        let views: Vec<Rc<dyn Fn()>> = self.cursor_views.borrow().iter().cloned().collect();
+        for view in views {
+            view();
+        }
     }
 
     /// Schedules one refresh after `ms`: the magnifier's text is throttled
@@ -762,6 +792,11 @@ impl Session {
             (rect.h * screen.scale).round()
         );
         self.state.borrow_mut().selection = Some(rect);
+        {
+            let mut state = self.state.borrow_mut();
+            state.corner_radius = 0.0;
+            state.corner_feedback = None;
+        }
         self.show_toolbar();
         if self.demo {
             self.add_demo_annotations(rect);
@@ -840,6 +875,8 @@ impl Session {
             state.revision += 1;
             state.magnifier = false;
             state.toolbar_open = false;
+            state.corner_radius = 0.0;
+            state.corner_feedback = None;
             state.phase = Phase::Selecting;
         }
         self.refresh();
@@ -1210,6 +1247,14 @@ impl Session {
             return true;
         }
         match chars {
+            "]" | "}" if has_selection => {
+                self.adjust_corner_radius(4.0);
+                true
+            }
+            "[" | "{" if has_selection => {
+                self.adjust_corner_radius(-4.0);
+                true
+            }
             // WeChat-ish tool letters (P is the pin, so the brush is B).
             "r" | "e" | "a" | "b" | "m" | "t" if has_selection => {
                 let index = match chars {
@@ -1353,6 +1398,21 @@ impl Session {
             let _ = self.copy_now();
             return;
         }
+        // The Figma-style corner control lives inside the top-left corner
+        // and only exists on a fixed selection with no drawing tool active.
+        // It must be tested before the move branch: the dot is inside the
+        // selection, but it is not a hand drag.
+        if let Some(selection) = state.selection
+            && state.tool.is_none()
+            && corner_handle_at(selection, state.corner_radius, global, CORNER_HIT_RADIUS)
+        {
+            self.hide_toolbar_locked(&mut state);
+            state.corner_feedback = None;
+            state.drag = Drag::CornerRadius;
+            drop(state);
+            self.refresh();
+            return;
+        }
         // With a drawing tool active the selection is frozen: a press inside
         // it draws instead of moving/resizing the frame (WeChat behaves the
         // same way, and it keeps one coordinate space for the annotations).
@@ -1415,6 +1475,8 @@ impl Session {
                 state.annotations.clear();
                 state.revision += 1;
                 state.tool = None;
+                state.corner_radius = 0.0;
+                state.corner_feedback = None;
                 state.draft = None;
                 state.draft_version += 1;
                 crate::ui::set_tool(None);
@@ -1485,6 +1547,20 @@ impl Session {
                 );
                 let rect = self.set.clamp_to_virtual(rect.quantized(scale));
                 state.selection = Some(rect);
+                // A selection shrunk below the old radius keeps a legal,
+                // visible corner instead of clamping only in the view.
+                state.corner_radius = clamp_corner_radius(state.corner_radius, rect);
+            }
+            Drag::CornerRadius => {
+                let Some(selection) = state.selection else {
+                    return;
+                };
+                let next = corner_radius_for_drag(selection, global);
+                if (next - state.corner_radius).abs() > f64::EPSILON {
+                    state.corner_radius = next;
+                } else {
+                    dirty = false;
+                }
             }
             Drag::Draw { anchor } => {
                 let Some(selection) = state.selection else {
@@ -1574,6 +1650,10 @@ impl Session {
                 let _ = (shift, option);
             }
             Drag::Draw { .. } | Drag::Move { .. } | Drag::Resize { .. } | Drag::None => {}
+            Drag::CornerRadius => {
+                // The radius already followed the pointer; the release only
+                // restores the toolbar and the pixel-size pill.
+            }
         }
         if state.selection.is_some() {
             state.phase = Phase::Ready;
@@ -1630,6 +1710,8 @@ impl Session {
         state.hover = None;
         state.phase = Phase::Selecting;
         state.tool = None;
+        state.corner_radius = 0.0;
+        state.corner_feedback = None;
         state.draft = None;
         state.draft_version += 1;
         state.annotations.clear();
@@ -1643,6 +1725,7 @@ impl Session {
         crate::ui::set_tool(None);
         crate::ui::set_history(false, false);
         self.refresh();
+        self.refresh_cursor();
     }
 
     pub fn select_all(self: &Rc<Self>) {
@@ -1663,6 +1746,8 @@ impl Session {
         state.selection = Some(screen.frame);
         state.magnifier = false;
         state.phase = Phase::Ready;
+        state.corner_radius = 0.0;
+        state.corner_feedback = None;
         state.annotations.clear();
         state.revision += 1;
         drop(state);
@@ -1685,6 +1770,23 @@ impl Session {
             self.position_toolbar();
         }
         self.refresh();
+    }
+
+    /// `]` / `[` while a selection is fixed: grow or shrink the corner
+    /// radius by 4 pt, clamped to what the selection allows. The size pill
+    /// briefly reads `圆角 N pt` instead of the pixel size.
+    pub fn adjust_corner_radius(self: &Rc<Self>, delta: f64) {
+        let mut state = self.state.borrow_mut();
+        let Some(rect) = state.selection else { return };
+        let next = clamp_corner_radius(state.corner_radius + delta, rect);
+        state.corner_radius = next;
+        state.corner_feedback = Some(Instant::now());
+        drop(state);
+        log::info!("capture: corner radius {:.0} pt", next);
+        self.refresh();
+        // One refresh after the announcement window puts the pixel size
+        // back in the pill even if the pointer never moves again.
+        self.refresh_later(950);
     }
 
     pub fn option_changed(self: &Rc<Self>, down: bool) {
@@ -1753,6 +1855,10 @@ impl Session {
         crate::ui::set_tool(tool.map(|t| t as u8));
         self.refresh_styles();
         self.refresh();
+        // The pointer may already be inside the selection: repaint the
+        // cursor now so a brush/rect/arrow/mosaic shows a crosshair and the
+        // text tool an I-beam without waiting for the next mouse move.
+        self.refresh_cursor();
     }
 
     /// The style bar follows the toolbar: open it when a tool is active,
@@ -1993,7 +2099,12 @@ impl Session {
                 Some(output::FrozenDisplay { screen, image })
             })
             .collect();
-        output::compose(selection, &displays, state.annotations.shapes())
+        output::compose(
+            selection,
+            &displays,
+            state.annotations.shapes(),
+            state.corner_radius,
+        )
     }
 
     pub fn copy_now(self: &Rc<Self>) -> Result<(), String> {
