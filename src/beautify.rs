@@ -8,22 +8,26 @@
 //!
 //! ## The preview is layers, not pixels
 //!
-//! Clicking a swatch or a segment must feel instantaneous on a 6K capture.
-//! Re-compositing a Retina bitmap on every click would not. The left stage
-//! is therefore one native layer tree — a checkerboard, a `CAGradientLayer`
-//! backdrop, two soft shadow layers, the picture layer and its hairline —
-//! and a change only sets frames/colours inside a `CATransaction` with
-//! actions disabled. The one CPU render, [`crate::beautify_render::render`],
-//! happens only when the user exports (copy, save, temp path or pin).
+//! Dragging a native slider must feel instantaneous on a 6K capture.
+//! Re-compositing a Retina bitmap on every frame would not. The left stage
+//! is therefore one native layer tree — a checkerboard, a backplate whose
+//! `contents` is one cached ~640 px backdrop, two soft shadow layers, the
+//! picture layer and its hairline — and a change only sets frames/colours
+//! inside a `CATransaction` with actions disabled. The backplate bitmap is
+//! only regenerated when the background or the canvas aspect changes,
+//! never while padding/radius/shadow are dragged. The one full-resolution
+//! CPU render, [`crate::beautify_render::render`], happens only when the
+//! user exports (copy, save, temp path or pin).
 //!
 //! ## The window
 //!
-//! 840 × 540 pt, light, a pale stage on the left and a 244 pt white control
-//! column on the right: eight background swatches, four segmented controls,
-//! then copy/save/temp-path/pin. `Esc`, `⌘C`, `↩`, `⌘S` and `⇧⌘C` are the
-//! same actions without the pointer. `--selftest` renders all eight
-//! backdrops from an in-memory image and opens/closes the real window;
-//! `--preview` opens it for two seconds for the QA screenshot.
+//! 840 × 540 pt, light, a pale stage on the left and a 252 pt white control
+//! column on the right: a 2 × 5 grid of real backdrop thumbnails, three
+//! continuous native `NSSlider`s (padding, radius, shadow), a four-segment
+//! aspect control, then copy/save/temp-path/pin. `Esc`, `⌘C`, `↩`, `⌘S`
+//! and `⇧⌘C` are the same actions without the pointer. `--selftest` renders
+//! all ten backdrops from an in-memory image and opens/closes the real
+//! window; `--preview` opens it for two seconds for the QA screenshot.
 
 use std::{
     cell::{Cell, RefCell},
@@ -48,11 +52,16 @@ use nsh_core::{
 use nsh_platform_macos::{
     ActivationPolicy, AppOptions, AppSource, Components, NativeComponent, Root,
     objc2::{
-        DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+        DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+        rc::{Retained, Weak},
         runtime::AnyObject,
+        sel,
     },
-    objc2_app_kit::{NSEvent, NSEventMask, NSView},
-    objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize},
+    objc2_app_kit::{
+        NSColor, NSControlSize, NSEvent, NSEventMask, NSFont, NSFontWeightMedium,
+        NSFontWeightSemibold, NSSlider, NSTextAlignment, NSTextField, NSView,
+    },
+    objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString},
 };
 use objc2_core_foundation::{CFRetained, CFURL, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -61,13 +70,12 @@ use objc2_core_graphics::{
     kCGColorSpaceSRGB,
 };
 use objc2_image_io::CGImageSource;
-use objc2_quartz_core::{
-    CAGradientLayer, CALayer, kCAFilterLinear, kCAGravityResize, kCAGravityTopLeft,
-};
+use objc2_quartz_core::{CALayer, kCAFilterLinear, kCAGravityResize, kCAGravityTopLeft};
 
 use crate::{
     beautify_render::{
-        Aspect, Background, Layout, Padding, Params, Radius, Shadow, layout, render,
+        Aspect, Background, DEFAULT_PADDING, Layout, PADDING_RANGE, Params, RADIUS_RANGE,
+        SHADOW_RANGE, layout, render, render_backdrop, shadow_layers,
     },
     ca::{NoAnimations, disable_implicit_actions, set_layer_image},
     geometry::Rect,
@@ -76,12 +84,16 @@ use crate::{
 
 /// The preview's native view.
 const PREVIEW_COMPONENT: &str = "koma-beautify-preview";
+/// The 2 × 5 backdrop grid's native view.
+const BACKDROP_COMPONENT: &str = "koma-beautify-backdrops";
+/// The three native sliders' view.
+const SLIDER_COMPONENT: &str = "koma-beautify-sliders";
 /// The window id.
 const PANEL: &str = "koma-beautify";
 /// The window's content size in points.
 const WINDOW_SIZE: (f32, f32) = (840.0, 540.0);
 /// The right control column: fixed, white, hairline on its left.
-const SIDEBAR_W: f32 = 244.0;
+const SIDEBAR_W: f32 = 252.0;
 
 // The macOS light palette the panel is drawn with.
 /// The page behind both columns: `#F5F5F7`.
@@ -107,12 +119,23 @@ const CONTROL_BG: u32 = 0xF2F2F7FF;
 /// A control's pressed fill.
 const CONTROL_PRESSED: u32 = 0xE5E5EAFF;
 
-/// The eight backdrop buttons' geometry: a 46 × 32 swatch inside a 50 × 36
-/// ringed target; four of them plus 4 pt gaps are exactly 212 pt.
-const SWATCH_W: f32 = 46.0;
-const SWATCH_H: f32 = 32.0;
-const TARGET_W: f32 = 50.0;
-const TARGET_H: f32 = 36.0;
+/// The backdrop grid: five 40 × 30 cards with 5 pt gaps are exactly the
+/// column's 220 pt content width, two rows with an 8 pt gutter.
+const GRID_W: f32 = 220.0;
+const GRID_H: f32 = 68.0;
+const CELL_W: f32 = 40.0;
+const CELL_H: f32 = 30.0;
+const CELL_GAP_X: f32 = 5.0;
+const CELL_GAP_Y: f32 = 8.0;
+/// One 46 pt row (26 pt label line + 20 pt slider) per control, with a
+/// 14 pt gutter: 3 × 46 + 2 × 14 = 166 pt.
+const SLIDER_STACK_H: f32 = 166.0;
+const SLIDER_ROW_H: f32 = 46.0;
+const SLIDER_ROW_GAP: f32 = 14.0;
+/// The transparent card's checker tile and every swatch thumbnail: 2× the
+/// 40 × 30 pt card, so Retina displays never upscale a swatch.
+const SWATCH_PX_W: u32 = 80;
+const SWATCH_PX_H: u32 = 60;
 
 const CLOSE_EVENT: &str = "koma-beautify-close";
 
@@ -148,27 +171,53 @@ fn chosen() -> Params {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn choose(control: Control, index: u8) {
-    let mut params = CHOSEN
-        .get_or_init(|| Mutex::new(Params::default()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match control {
-        Control::Background => params.background = Background::from_index(index),
-        Control::Padding => params.padding = Padding::from_index(index),
-        Control::Radius => params.radius = Radius::from_index(index),
-        Control::Shadow => params.shadow = Shadow::from_index(index),
-        Control::Aspect => params.aspect = Aspect::from_index(index),
+/// Applies one control change and repaints every live preview synchronously.
+/// The slider's action runs on the main thread at the pointer's event rate;
+/// the preview repaint is a batch of frame/border/contents assignments with
+/// implicit animations off, so a drag never queues a Core Animation
+/// animation behind the pointer.
+fn update_params(change: impl FnOnce(&mut Params)) {
+    {
+        let mut params = CHOSEN
+            .get_or_init(|| Mutex::new(Params::default()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        change(&mut params);
+    }
+    refresh_previews();
+}
+
+thread_local! {
+    /// The live preview views. A weak list keeps a closed helper from
+    /// pinning its decoded picture through the registry; stale entries are
+    /// pruned on the next repaint.
+    static PREVIEWS: RefCell<Vec<Weak<PreviewView>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Repaints the stage in place. No bitmap is recomputed unless the backdrop
+/// itself changed (see `PreviewView::refresh`).
+///
+/// The AppKit controls call this on the main thread while the pointer moves
+/// (immediate). NSH's own DOM controls (the aspect segments) run their
+/// handlers on the engine thread, so a repaint there is handed to the main
+/// queue; touching a view off the main thread would be undefined.
+fn refresh_previews() {
+    if MainThreadMarker::new().is_some() {
+        repaint_previews();
+    } else {
+        DispatchQueue::main().exec_async(repaint_previews);
     }
 }
 
-#[derive(Clone, Copy)]
-enum Control {
-    Background,
-    Padding,
-    Radius,
-    Shadow,
-    Aspect,
+fn repaint_previews() {
+    let views = PREVIEWS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.retain(|weak| weak.load().is_some());
+        slot.iter().filter_map(Weak::load).collect::<Vec<_>>()
+    });
+    for view in views {
+        view.refresh();
+    }
 }
 
 fn host_event(name: &str) {
@@ -403,10 +452,6 @@ fn preview() -> bool {
 
 /// The page: a preview stage and the control column.
 fn content() -> impl IntoElement {
-    let background = signal(Background::Ocean.index());
-    let padding = signal(Padding::Medium.index());
-    let radius = signal(Radius::Medium.index());
-    let shadow = signal(Shadow::Medium.index());
     let aspect = signal(Aspect::Auto.index());
 
     // A host close from the key monitor or an export lands on the engine
@@ -422,17 +467,11 @@ fn content() -> impl IntoElement {
         .w_full()
         .h_full()
         .bg(rgba(PAGE))
-        .child(preview_stage(background, padding, radius, shadow, aspect))
-        .child(control_column(background, padding, radius, shadow, aspect))
+        .child(preview_stage())
+        .child(control_column(aspect))
 }
 
-fn preview_stage(
-    background: Signal<u8>,
-    padding: Signal<u8>,
-    radius: Signal<u8>,
-    shadow: Signal<u8>,
-    aspect: Signal<u8>,
-) -> AnyElement {
+fn preview_stage() -> AnyElement {
     view()
         .flex_1()
         .h_full()
@@ -445,58 +484,15 @@ fn preview_stage(
                 .rounded(px(12.0))
                 .bg(rgba(STAGE))
                 .p(px(24.0))
-                .child(
-                    native(PREVIEW_COMPONENT)
-                        .w_full()
-                        .h_full()
-                        .prop("background", move || {
-                            JsonValue::from(background.get() as u64)
-                        })
-                        .prop("padding", move || JsonValue::from(padding.get() as u64))
-                        .prop("radius", move || JsonValue::from(radius.get() as u64))
-                        .prop("shadow", move || JsonValue::from(shadow.get() as u64))
-                        .prop("aspect", move || JsonValue::from(aspect.get() as u64)),
-                ),
+                .child(native(PREVIEW_COMPONENT).w_full().h_full()),
         )
         .into_element()
 }
 
-fn control_column(
-    background: Signal<u8>,
-    padding: Signal<u8>,
-    radius: Signal<u8>,
-    shadow: Signal<u8>,
-    aspect: Signal<u8>,
-) -> AnyElement {
-    let swatches = swatch_grid(background, {
-        move |index| {
-            background.set(index);
-            choose(Control::Background, index);
-        }
-    });
-    let paddings = segmented(&["无", "小", "中", "大"], padding, {
-        move |index| {
-            padding.set(index);
-            choose(Control::Padding, index);
-        }
-    });
-    let radii = segmented(&["0", "8", "14", "20"], radius, {
-        move |index| {
-            radius.set(index);
-            choose(Control::Radius, index);
-        }
-    });
-    let shadows = segmented(&["无", "轻", "中", "强"], shadow, {
-        move |index| {
-            shadow.set(index);
-            choose(Control::Shadow, index);
-        }
-    });
-    let aspects = segmented(&["自动", "16:9", "4:3", "1:1"], aspect, {
-        move |index| {
-            aspect.set(index);
-            choose(Control::Aspect, index);
-        }
+fn control_column(aspect: Signal<u8>) -> AnyElement {
+    let aspects = segmented(&["自动", "16:9", "4:3", "1:1"], aspect, move |index| {
+        aspect.set(index);
+        update_params(|params| params.aspect = Aspect::from_index(index));
     });
 
     view()
@@ -508,14 +504,17 @@ fn control_column(
         .border_l_color(rgba(HAIRLINE))
         .p(px(16.0))
         .gap(px(14.0))
-        .child(section("背景", swatches))
-        .child(section("边距", paddings))
-        .child(section("圆角", radii))
-        .child(section("阴影", shadows))
+        .child(section(
+            "背景",
+            native(BACKDROP_COMPONENT)
+                .w(px(GRID_W))
+                .h(px(GRID_H))
+                .into_element(),
+        ))
+        .child(native(SLIDER_COMPONENT).w_full().h(px(SLIDER_STACK_H)))
         .child(section("画幅", aspects))
         .child(view().flex_1())
-        .child(primary_button())
-        .child(secondary_buttons())
+        .child(actions())
         .into_element()
 }
 
@@ -531,6 +530,16 @@ fn section(label: &'static str, control: AnyElement) -> AnyElement {
                 .text_color(rgba(SECONDARY)),
         )
         .child(control)
+        .into_element()
+}
+
+fn actions() -> AnyElement {
+    view()
+        .flex_col()
+        .w_full()
+        .gap(px(6.0))
+        .child(primary_button())
+        .child(secondary_buttons())
         .into_element()
 }
 
@@ -585,97 +594,403 @@ fn secondary_button(label: &'static str, action: Action) -> AnyElement {
         .into_element()
 }
 
-/// The 2 × 4 swatch grid. The transparent card carries a pale checkerboard
-/// so it reads as "no background", not as a white one.
-fn swatch_grid(selected: Signal<u8>, on_select: impl Fn(u8) + 'static) -> AnyElement {
-    let on_select: Rc<dyn Fn(u8)> = Rc::new(on_select);
-    let mut grid = view().flex_col().gap(px(6.0));
-    for row in 0..2u8 {
-        let mut line = view().flex_row().gap(px(4.0));
-        for column in 0..4u8 {
-            let index = row * 4 + column;
-            let background = Background::from_index(index);
-            let on_select = on_select.clone();
-            line = line.child(
-                button()
-                    .w(px(TARGET_W))
-                    .h(px(TARGET_H))
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(9.0))
-                    .border_2()
-                    .border_color(move || {
-                        if selected.get() == index {
-                            AdaptiveColor::from(rgba(ACCENT))
-                        } else {
-                            AdaptiveColor::from(rgba(0x00000000))
-                        }
-                    })
-                    .on_press(move || on_select(index))
-                    .child(swatch(background)),
+// ---------------------------------------------------------------------------
+// The native controls: a real 2 × 5 backdrop grid and three NSSliders
+// ---------------------------------------------------------------------------
+
+/// The three continuous controls. Titles and value formatting live here so
+/// the AppKit row and the renderer cannot disagree about a range.
+#[derive(Clone, Copy, Debug)]
+enum SliderKind {
+    Padding,
+    Radius,
+    Shadow,
+}
+
+impl SliderKind {
+    const ALL: [SliderKind; 3] = [SliderKind::Padding, SliderKind::Radius, SliderKind::Shadow];
+
+    fn title(self) -> &'static str {
+        match self {
+            SliderKind::Padding => "内边距",
+            SliderKind::Radius => "圆角",
+            SliderKind::Shadow => "阴影",
+        }
+    }
+
+    fn range(self) -> (f64, f64) {
+        match self {
+            SliderKind::Padding => PADDING_RANGE,
+            SliderKind::Radius => RADIUS_RANGE,
+            SliderKind::Shadow => SHADOW_RANGE,
+        }
+    }
+
+    fn value(self, params: &Params) -> f64 {
+        match self {
+            SliderKind::Padding => params.padding,
+            SliderKind::Radius => params.radius,
+            SliderKind::Shadow => params.shadow,
+        }
+    }
+
+    fn format(self, value: f64) -> String {
+        match self {
+            SliderKind::Padding | SliderKind::Radius => format!("{:.0} pt", value.max(0.0)),
+            SliderKind::Shadow => format!("{:.0}%", value.max(0.0)),
+        }
+    }
+
+    fn apply(self, params: &mut Params, value: f64) {
+        let (min, max) = self.range();
+        let value = value.clamp(min, max);
+        match self {
+            SliderKind::Padding => params.padding = value,
+            SliderKind::Radius => params.radius = value,
+            SliderKind::Shadow => params.shadow = value,
+        }
+    }
+}
+
+/// One slider's target: updates the live number, the shared composition and
+/// the preview in the same main-thread turn. No engine round trip is in the
+/// drag path.
+struct SliderTargetIvars {
+    kind: SliderKind,
+    value_label: Retained<NSTextField>,
+}
+
+define_class!(
+    #[unsafe(super(nsh_platform_macos::objc2::runtime::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SliderTargetIvars]
+    #[name = "KomaBeautifySliderTarget"]
+    struct SliderTarget;
+
+    unsafe impl NSObjectProtocol for SliderTarget {}
+
+    impl SliderTarget {
+        #[unsafe(method(sliderChanged:))]
+        fn slider_changed(&self, sender: &NSSlider) {
+            let kind = self.ivars().kind;
+            let (min, max) = kind.range();
+            let value = sender.doubleValue().clamp(min, max);
+            self.ivars()
+                .value_label
+                .setStringValue(&NSString::from_str(&kind.format(value)));
+            update_params(|params| kind.apply(params, value));
+        }
+    }
+);
+
+impl SliderTarget {
+    fn new(
+        mtm: MainThreadMarker,
+        kind: SliderKind,
+        value_label: Retained<NSTextField>,
+    ) -> Retained<SliderTarget> {
+        let ivars = SliderTargetIvars { kind, value_label };
+        // SAFETY: NSObject's initializer on the main thread.
+        unsafe { msg_send![super(SliderTarget::alloc(mtm).set_ivars(ivars)), init] }
+    }
+}
+
+struct SliderStackIvars {
+    titles: [Retained<NSTextField>; 3],
+    values: [Retained<NSTextField>; 3],
+    sliders: [Retained<NSSlider>; 3],
+    #[allow(dead_code)] // Retained for the controls' weak targets.
+    targets: [Retained<SliderTarget>; 3],
+}
+
+define_class!(
+    /// The three full-width native sliders plus their title/value line. The
+    /// whole column is one view, so AppKit owns the drag tracking and sends
+    /// a continuous action on every pointer move.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SliderStackIvars]
+    #[name = "KomaBeautifySliders"]
+    struct SliderStackView;
+
+    unsafe impl NSObjectProtocol for SliderStackView {}
+
+    impl SliderStackView {
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            // SAFETY: NSView's own implementation, on the main thread.
+            let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+            self.layout_rows();
+        }
+    }
+);
+
+impl SliderStackView {
+    fn new() -> Retained<SliderStackView> {
+        let mtm = MainThreadMarker::new().expect("a native slider is made on the main thread");
+        let params = chosen();
+        let kinds = SliderKind::ALL;
+        let titles = std::array::from_fn(|index| title_label(kinds[index].title(), mtm));
+        let values = std::array::from_fn(|index| {
+            value_label(&kinds[index].format(kinds[index].value(&params)), mtm)
+        });
+
+        let mut slider_list = Vec::with_capacity(3);
+        let mut target_list = Vec::with_capacity(3);
+        for index in 0..3 {
+            let kind = kinds[index];
+            let (min, max) = kind.range();
+            let target = SliderTarget::new(mtm, kind, values[index].clone());
+            // SAFETY: AppKit's convenience initializer; the target answers
+            // `sliderChanged:` and outlives the slider in `targets`.
+            let slider = unsafe {
+                NSSlider::sliderWithValue_minValue_maxValue_target_action(
+                    kind.value(&params),
+                    min,
+                    max,
+                    Some(&*target as &AnyObject),
+                    Some(sel!(sliderChanged:)),
+                    mtm,
+                )
+            };
+            slider.setContinuous(true);
+            slider.setControlSize(NSControlSize::Small);
+            slider.setAllowsTickMarkValuesOnly(false);
+            // The filled portion of the track is the system blue, matching
+            // the primary action and the selected swatch ring.
+            slider.setTrackFillColor(Some(&NSColor::controlAccentColor()));
+            slider_list.push(slider);
+            target_list.push(target);
+        }
+        let sliders: [Retained<NSSlider>; 3] =
+            slider_list.try_into().unwrap_or_else(|_| unreachable!());
+        let targets: [Retained<SliderTarget>; 3] =
+            target_list.try_into().unwrap_or_else(|_| unreachable!());
+
+        let ivars = SliderStackIvars {
+            titles,
+            values,
+            sliders,
+            targets,
+        };
+        let view = SliderStackView::alloc(mtm).set_ivars(ivars);
+        // SAFETY: NSView's designated initializer on the main thread.
+        let view: Retained<SliderStackView> = unsafe {
+            msg_send![super(view), initWithFrame: NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(GRID_W as f64, SLIDER_STACK_H as f64),
+            )]
+        };
+        for index in 0..3 {
+            view.addSubview(&view.ivars().titles[index]);
+            view.addSubview(&view.ivars().values[index]);
+            view.addSubview(&view.ivars().sliders[index]);
+        }
+        view.layout_rows();
+        view
+    }
+
+    fn layout_rows(&self) {
+        let bounds = self.bounds().size;
+        let ivars = self.ivars();
+        for index in 0..3 {
+            let y = bounds.height
+                - (index as f64 + 1.0) * SLIDER_ROW_H as f64
+                - index as f64 * SLIDER_ROW_GAP as f64;
+            let value_w = 64.0;
+            ivars.titles[index].setFrame(NSRect::new(
+                NSPoint::new(0.0, y + 26.0),
+                NSSize::new(bounds.width - value_w, 16.0),
+            ));
+            ivars.values[index].setFrame(NSRect::new(
+                NSPoint::new(bounds.width - value_w, y + 26.0),
+                NSSize::new(value_w, 16.0),
+            ));
+            ivars.sliders[index].setFrame(NSRect::new(
+                NSPoint::new(0.0, y),
+                NSSize::new(bounds.width, 22.0),
+            ));
+        }
+    }
+}
+
+fn title_label(title: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&NSString::from_str(title), mtm);
+    // SAFETY: these are AppKit's exported weight constants.
+    label.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe {
+        NSFontWeightMedium
+    })));
+    label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    label
+}
+
+fn value_label(value: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&NSString::from_str(value), mtm);
+    // SAFETY: these are AppKit's exported weight constants.
+    label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+        11.5,
+        unsafe { NSFontWeightSemibold },
+    )));
+    label.setTextColor(Some(&NSColor::labelColor()));
+    label.setAlignment(NSTextAlignment::Right);
+    label
+}
+
+struct BackdropGridIvars {
+    root: Retained<CALayer>,
+    swatches: Vec<Retained<CALayer>>,
+    rings: Vec<Retained<CALayer>>,
+    selected: Cell<u8>,
+}
+
+define_class!(
+    /// The 2 × 5 backdrop cards: ten real `render_backdrop` thumbnails, each
+    /// a layer whose contents is the same bitmap the canvas would paint.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = BackdropGridIvars]
+    #[name = "KomaBeautifyBackdrops"]
+    struct BackdropGridView;
+
+    unsafe impl NSObjectProtocol for BackdropGridView {}
+
+    impl BackdropGridView {
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            // SAFETY: NSView's own implementation, on the main thread.
+            let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+            self.layout_grid();
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let height = self.bounds().size.height;
+            let x = point.x;
+            let y = height - point.y;
+            if x < 0.0 || y < 0.0 {
+                return;
+            }
+            let step_x = (CELL_W + CELL_GAP_X) as f64;
+            let step_y = (CELL_H + CELL_GAP_Y) as f64;
+            let column = (x / step_x).floor() as usize;
+            let row = (y / step_y).floor() as usize;
+            if row >= 2 || column >= 5 {
+                return;
+            }
+            let local_x = x - column as f64 * step_x;
+            let local_y = y - row as f64 * step_y;
+            if local_x > CELL_W as f64 || local_y > CELL_H as f64 {
+                return;
+            }
+            self.select((row * 5 + column) as u8);
+        }
+    }
+);
+
+impl BackdropGridView {
+    fn new() -> Retained<BackdropGridView> {
+        let mtm = MainThreadMarker::new().expect("a native grid is made on the main thread");
+        let root = CALayer::new();
+        root.setMasksToBounds(false);
+        let checker = checker_image(SWATCH_PX_W, SWATCH_PX_H, 2.0);
+        let mut swatches = Vec::with_capacity(Background::ALL.len());
+        let mut rings = Vec::with_capacity(Background::ALL.len());
+        for background in Background::ALL {
+            let swatch = CALayer::new();
+            swatch.setCornerRadius(6.0);
+            swatch.setMasksToBounds(true);
+            swatch.setContentsGravity(unsafe { kCAGravityResize });
+            swatch.setBorderWidth(0.5);
+            swatch.setBorderColor(Some(&CGColor::new_srgb(0.0, 0.0, 0.0, 0.08)));
+            if background.is_transparent() {
+                if let Some(tile) = &checker {
+                    set_layer_image(&swatch, tile);
+                }
+            } else if let Some(thumb) = render_backdrop(background, SWATCH_PX_W, SWATCH_PX_H) {
+                set_layer_image(&swatch, &thumb);
+            }
+            disable_implicit_actions(&swatch);
+            root.addSublayer(&swatch);
+
+            let ring = CALayer::new();
+            ring.setCornerRadius(8.0);
+            ring.setBorderWidth(2.0);
+            ring.setBorderColor(Some(&CGColor::new_srgb(0.0, 0x7A as f64 / 255.0, 1.0, 1.0)));
+            ring.setShadowColor(Some(&CGColor::new_srgb(0.0, 0.0, 0.0, 0.22)));
+            ring.setShadowOpacity(1.0);
+            ring.setShadowRadius(4.0);
+            ring.setShadowOffset(CGSize::new(0.0, -1.0));
+            ring.setHidden(true);
+            disable_implicit_actions(&ring);
+            root.addSublayer(&ring);
+
+            swatches.push(swatch);
+            rings.push(ring);
+        }
+        disable_implicit_actions(&root);
+        let selected = chosen().background.index();
+        let ivars = BackdropGridIvars {
+            root,
+            swatches,
+            rings,
+            selected: Cell::new(selected),
+        };
+        let view = BackdropGridView::alloc(mtm).set_ivars(ivars);
+        // SAFETY: NSView's designated initializer on the main thread.
+        let view: Retained<BackdropGridView> = unsafe {
+            msg_send![super(view), initWithFrame: NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(GRID_W as f64, GRID_H as f64),
+            )]
+        };
+        view.setLayer(Some(&view.ivars().root));
+        view.setWantsLayer(true);
+        view.layout_grid();
+        view.apply_selection();
+        view
+    }
+
+    fn layout_grid(&self) {
+        let bounds = self.bounds().size;
+        let ivars = self.ivars();
+        ivars.root.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(bounds.width, bounds.height),
+        ));
+        for index in 0..Background::ALL.len() {
+            let row = index / 5;
+            let column = index % 5;
+            let x = column as f64 * (CELL_W + CELL_GAP_X) as f64;
+            let y = bounds.height - CELL_H as f64 - row as f64 * (CELL_H + CELL_GAP_Y) as f64;
+            let cell = CGRect::new(
+                CGPoint::new(x, y),
+                CGSize::new(CELL_W as f64, CELL_H as f64),
             );
-        }
-        grid = grid.child(line);
-    }
-    grid.into_element()
-}
-
-fn swatch(background: Background) -> AnyElement {
-    let mut card = view()
-        .w(px(SWATCH_W))
-        .h(px(SWATCH_H))
-        .rounded(px(7.0))
-        .overflow_hidden()
-        .border_1()
-        .border_color(rgba(0x00000014));
-    match background {
-        Background::Transparent => {
-            card = card.child(checker_swatch());
-        }
-        _ if background.is_gradient() => {
-            card = card
-                .bg_linear_to_br()
-                .gradient_from(rgba(swatch_color(background.start())))
-                .gradient_to(rgba(swatch_color(background.end())));
-        }
-        _ => {
-            card = card.bg(rgba(swatch_color(background.start())));
+            ivars.swatches[index].setFrame(cell);
+            ivars.rings[index].setFrame(CGRect::new(
+                CGPoint::new(x - 2.0, y - 2.0),
+                CGSize::new(CELL_W as f64 + 4.0, CELL_H as f64 + 4.0),
+            ));
         }
     }
-    card.into_element()
-}
 
-fn swatch_color(rgb: (f64, f64, f64)) -> u32 {
-    let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
-    channel(rgb.0) << 24 | channel(rgb.1) << 16 | channel(rgb.2) << 8 | 0xFF
-}
+    fn select(&self, index: u8) {
+        if index as usize >= Background::ALL.len() {
+            return;
+        }
+        self.ivars().selected.set(index);
+        self.apply_selection();
+        update_params(|params| params.background = Background::from_index(index));
+    }
 
-/// A 46 × 32 checkerboard, built from four DOM cells (no bitmap needed).
-fn checker_swatch() -> AnyElement {
-    let light = rgba(0xFFFFFFFF);
-    let dark = rgba(0xE9EAEDFF);
-    view()
-        .flex_col()
-        .w(px(SWATCH_W))
-        .h(px(SWATCH_H))
-        .child(
-            view()
-                .flex_row()
-                .w_full()
-                .h(px(16.0))
-                .child(view().w(px(SWATCH_W / 2.0)).h_full().bg(light))
-                .child(view().w(px(SWATCH_W / 2.0)).h_full().bg(dark)),
-        )
-        .child(
-            view()
-                .flex_row()
-                .w_full()
-                .h(px(16.0))
-                .child(view().w(px(SWATCH_W / 2.0)).h_full().bg(dark))
-                .child(view().w(px(SWATCH_W / 2.0)).h_full().bg(light)),
-        )
-        .into_element()
+    fn apply_selection(&self) {
+        let ivars = self.ivars();
+        let selected = ivars.selected.get() as usize;
+        for (index, ring) in ivars.rings.iter().enumerate() {
+            ring.setHidden(index != selected);
+        }
+    }
 }
 
 /// A macOS segmented control: a tinted trough with a white, hairline-edged
@@ -742,11 +1057,19 @@ fn segmented(
 // The layer-backed preview
 // ---------------------------------------------------------------------------
 
-/// Registry hook for the native stage.
+/// Registry hook for the native stage and controls.
 pub fn register(components: &Components) {
     components.register(
         PREVIEW_COMPONENT,
         Rc::new(|_context| Box::new(PreviewComponent::new()) as Box<dyn NativeComponent>),
+    );
+    components.register(
+        BACKDROP_COMPONENT,
+        Rc::new(|_context| Box::new(BackdropGridComponent::new()) as Box<dyn NativeComponent>),
+    );
+    components.register(
+        SLIDER_COMPONENT,
+        Rc::new(|_context| Box::new(SliderComponent::new()) as Box<dyn NativeComponent>),
     );
 }
 
@@ -767,22 +1090,58 @@ impl NativeComponent for PreviewComponent {
         Retained::into_super(self.view.clone())
     }
 
-    fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
-        let Some(value) = value.and_then(JsonValue::as_u64) else {
-            return;
-        };
-        let mut params = self.view.ivars().params.get();
-        match name {
-            "background" => params.background = Background::from_index(value as u8),
-            "padding" => params.padding = Padding::from_index(value as u8),
-            "radius" => params.radius = Radius::from_index(value as u8),
-            "shadow" => params.shadow = Shadow::from_index(value as u8),
-            "aspect" => params.aspect = Aspect::from_index(value as u8),
-            _ => return,
-        }
-        self.view.ivars().params.set(params);
-        self.view.refresh();
+    fn set_prop(&mut self, _name: &str, _value: Option<&JsonValue>) {
+        // The native controls update the shared composition directly; the
+        // preview reads it on every repaint, so it needs no props.
     }
+}
+
+struct BackdropGridComponent {
+    view: Retained<BackdropGridView>,
+}
+
+impl BackdropGridComponent {
+    fn new() -> BackdropGridComponent {
+        BackdropGridComponent {
+            view: BackdropGridView::new(),
+        }
+    }
+}
+
+impl NativeComponent for BackdropGridComponent {
+    fn view(&self) -> Retained<NSView> {
+        Retained::into_super(self.view.clone())
+    }
+
+    fn set_prop(&mut self, _name: &str, _value: Option<&JsonValue>) {}
+}
+
+struct SliderComponent {
+    view: Retained<SliderStackView>,
+}
+
+impl SliderComponent {
+    fn new() -> SliderComponent {
+        SliderComponent {
+            view: SliderStackView::new(),
+        }
+    }
+}
+
+impl NativeComponent for SliderComponent {
+    fn view(&self) -> Retained<NSView> {
+        Retained::into_super(self.view.clone())
+    }
+
+    fn set_prop(&mut self, _name: &str, _value: Option<&JsonValue>) {}
+}
+
+/// One cached preview backplate: its background recipe, the aspect mode it
+/// was painted for, and the bitmap itself.
+struct BackdropCache {
+    background: Option<Background>,
+    aspect: Option<Aspect>,
+    image: Option<CFRetained<CGImage>>,
 }
 
 struct PreviewIvars {
@@ -791,15 +1150,15 @@ struct PreviewIvars {
     /// shadow the export would cut at the canvas edge is cut here too.
     clip: Retained<CALayer>,
     checker: Retained<CALayer>,
-    backdrop: Retained<CAGradientLayer>,
+    backdrop: Retained<CALayer>,
     ambient: Retained<CALayer>,
     contact: Retained<CALayer>,
     picture: Retained<CALayer>,
     rim: Retained<CALayer>,
     image: CFRetained<CGImage>,
     source_scale: f64,
-    params: Cell<Params>,
     checker_size: Cell<(u32, u32)>,
+    backdrop_cache: RefCell<BackdropCache>,
 }
 
 define_class!(
@@ -842,9 +1201,9 @@ impl PreviewView {
         checker.setMasksToBounds(true);
         checker.setHidden(true);
 
-        let backdrop = CAGradientLayer::new();
-        backdrop.setStartPoint(CGPoint::new(0.0, 1.0));
-        backdrop.setEndPoint(CGPoint::new(1.0, 0.0));
+        let backdrop = CALayer::new();
+        backdrop.setContentsGravity(unsafe { kCAGravityResize });
+        backdrop.setMasksToBounds(true);
 
         let ambient = shadow_layer();
         let contact = shadow_layer();
@@ -860,7 +1219,7 @@ impl PreviewView {
 
         for layer in [
             &checker as &CALayer,
-            &*backdrop as &CALayer,
+            &backdrop,
             &ambient,
             &contact,
             &picture,
@@ -887,8 +1246,12 @@ impl PreviewView {
             } else {
                 2.0
             },
-            params: Cell::new(chosen()),
             checker_size: Cell::new((0, 0)),
+            backdrop_cache: RefCell::new(BackdropCache {
+                background: None,
+                aspect: None,
+                image: None,
+            }),
         };
         let view = PreviewView::alloc(mtm).set_ivars(ivars);
         // SAFETY: NSView's designated initializer, on the main thread.
@@ -900,6 +1263,9 @@ impl PreviewView {
         };
         view.setLayer(Some(&view.ivars().root));
         view.setWantsLayer(true);
+        // The controls repaint this one stage in place; keep it weak so the
+        // registry cannot outlive the window's decoded picture.
+        PREVIEWS.with(|slot| slot.borrow_mut().push(Weak::from_retained(&view)));
         view.refresh();
         view
     }
@@ -915,7 +1281,7 @@ impl PreviewView {
             .map(|window| window.backingScaleFactor())
             .unwrap_or(2.0)
             .max(1.0);
-        let params = ivars.params.get();
+        let params = chosen();
         let image_w = CGImage::width(Some(&ivars.image));
         let image_h = CGImage::height(Some(&ivars.image));
         let canvas = layout(image_w as u32, image_h as u32, ivars.source_scale, params);
@@ -931,7 +1297,7 @@ impl PreviewView {
         let picture_y = canvas.image_y * fit;
         let picture_w = canvas.image_w * fit;
         let picture_h = canvas.image_h * fit;
-        let radius = params.radius.points() * fit;
+        let radius = params.radius.clamp(RADIUS_RANGE.0, RADIUS_RANGE.1) * fit;
 
         let _no_animations = NoAnimations::new();
         ivars.root.setFrame(CGRect::new(
@@ -961,14 +1327,36 @@ impl PreviewView {
             }
         }
 
-        // The backdrop: a gradient for the six curated cards, a flat fill
-        // for Mist/Paper. A transparent card hides it entirely.
+        // The backplate: one cached, softly lit ~640 px bitmap. It is
+        // repainted only when the background recipe or the chosen aspect
+        // mode changes; dragging padding/radius/shadow merely stretches
+        // this layer, so a continuous drag never runs CoreGraphics.
         ivars.backdrop.setFrame(CGRect::new(
             CGPoint::new(0.0, 0.0),
             CGSize::new(canvas_w, canvas_h),
         ));
         ivars.backdrop.setHidden(params.background.is_transparent());
-        set_gradient(&ivars.backdrop, params.background);
+        if !params.background.is_transparent() {
+            let needs_render = {
+                let cache = ivars.backdrop_cache.borrow();
+                cache.background != Some(params.background)
+                    || cache.aspect != Some(params.aspect)
+                    || cache.image.is_none()
+            };
+            if needs_render {
+                let ratio = preview_backdrop_ratio(params, canvas.image_w, canvas.image_h);
+                let (backdrop_w, backdrop_h) = preview_backdrop_size(ratio);
+                if let Some(image) = render_backdrop(params.background, backdrop_w, backdrop_h) {
+                    set_layer_image(&ivars.backdrop, &image);
+                    ivars.backdrop.setContentsScale(display_scale);
+                    *ivars.backdrop_cache.borrow_mut() = BackdropCache {
+                        background: Some(params.background),
+                        aspect: Some(params.aspect),
+                        image: Some(image),
+                    };
+                }
+            }
+        }
 
         // The picture's rounded shape carries both the clipping and the
         // shadow silhouette. The shadow layers are opaque fills under the
@@ -977,28 +1365,31 @@ impl PreviewView {
             CGPoint::new(picture_x, picture_y),
             CGSize::new(picture_w.max(0.0), picture_h.max(0.0)),
         );
+        let has_shadow = params.shadow.clamp(SHADOW_RANGE.0, SHADOW_RANGE.1) > 0.0;
         for layer in [&ivars.ambient, &ivars.contact] {
             layer.setFrame(picture_frame);
             layer.setCornerRadius(radius);
-            layer.setHidden(params.shadow == Shadow::None);
+            layer.setHidden(!has_shadow);
         }
-        let profile = params.shadow.layers();
-        apply_shadow(
-            &ivars.ambient,
-            profile.first(),
-            fit,
-            radius,
-            picture_w,
-            picture_h,
-        );
-        apply_shadow(
-            &ivars.contact,
-            profile.get(1),
-            fit,
-            radius,
-            picture_w,
-            picture_h,
-        );
+        if has_shadow {
+            let profile = shadow_layers(params.shadow);
+            apply_shadow(
+                &ivars.ambient,
+                Some(&profile[0]),
+                fit,
+                radius,
+                picture_w,
+                picture_h,
+            );
+            apply_shadow(
+                &ivars.contact,
+                Some(&profile[1]),
+                fit,
+                radius,
+                picture_w,
+                picture_h,
+            );
+        }
 
         ivars.picture.setFrame(picture_frame);
         ivars.picture.setCornerRadius(radius);
@@ -1062,17 +1453,44 @@ fn apply_shadow(
     layer.setShadowPath(Some(&path));
 }
 
-fn set_gradient(layer: &CAGradientLayer, background: Background) {
-    let start = background.start();
-    let end = background.end();
-    let first = Retained::from(CGColor::new_srgb(start.0, start.1, start.2, 1.0));
-    let second = Retained::from(CGColor::new_srgb(end.0, end.1, end.2, 1.0));
-    // SAFETY: CAGradientLayer copies the CGColors and only reads the array
-    // during the call; both are CF/Objective-C objects.
-    let first = unsafe { Retained::cast_unchecked::<AnyObject>(first) };
-    let second = unsafe { Retained::cast_unchecked::<AnyObject>(second) };
-    let colors = NSArray::from_retained_slice(&[first, second]);
-    unsafe { layer.setColors(Some(&colors)) };
+/// The preview backplate's maximum edge. ~640 px is about 1 MiB at RGBA8:
+/// enough for a Retina stage, far below a full composition, and never
+/// repainted while a slider moves.
+const PREVIEW_BACKDROP_MAX: f64 = 640.0;
+
+/// The backplate's design ratio. A fixed aspect uses its exact ratio; Auto
+/// uses the picture plus the *default* padding, not the live padding, so a
+/// padding drag can never invalidate the cached preview bitmap. The layer
+/// stretches a few percent around the real canvas ratio, which is invisible
+/// for a soft glow.
+fn preview_backdrop_ratio(params: Params, image_w: f64, image_h: f64) -> f64 {
+    match params.aspect.ratio() {
+        Some(ratio) => ratio,
+        None => ((image_w + 2.0 * DEFAULT_PADDING) / (image_h + 2.0 * DEFAULT_PADDING))
+            .clamp(0.05, 20.0),
+    }
+}
+
+/// The backplate's pixel size for a canvas ratio: keep the longer edge at
+/// 640 and round the shorter one, so the glow positions stay where the
+/// export would put them.
+fn preview_backdrop_size(ratio: f64) -> (u32, u32) {
+    let ratio = ratio.clamp(0.05, 20.0);
+    if ratio >= 1.0 {
+        (
+            PREVIEW_BACKDROP_MAX as u32,
+            (PREVIEW_BACKDROP_MAX / ratio)
+                .round()
+                .clamp(1.0, PREVIEW_BACKDROP_MAX) as u32,
+        )
+    } else {
+        (
+            (PREVIEW_BACKDROP_MAX * ratio)
+                .round()
+                .clamp(1.0, PREVIEW_BACKDROP_MAX) as u32,
+            PREVIEW_BACKDROP_MAX as u32,
+        )
+    }
 }
 
 /// A pale 8 pt checkerboard at the backing scale, used only behind a
@@ -1233,7 +1651,7 @@ pub fn run_beautify(argv: &[String]) -> std::process::ExitCode {
         let ok = selftest_render(&image, scale);
         SELFTEST_RENDER_OK.store(ok, Ordering::Relaxed);
         log::info!(
-            "beautify selftest: eight backdrops rendered: {}",
+            "beautify selftest: ten backdrops rendered: {}",
             if ok { "PASS" } else { "FAIL" }
         );
     }
@@ -1576,17 +1994,69 @@ mod tests {
     #[test]
     fn the_window_is_the_designed_size() {
         assert_eq!(WINDOW_SIZE, (840.0, 540.0));
-        assert_eq!(SIDEBAR_W, 244.0);
+        assert_eq!(SIDEBAR_W, 252.0);
     }
 
     #[test]
     fn the_swatch_grid_fits_the_control_column() {
-        // Four 50 pt targets and three 4 pt gaps are exactly the column's
-        // 212 pt content width.
-        assert_eq!(4.0 * TARGET_W + 3.0 * 4.0, SIDEBAR_W - 32.0);
-        // The segmented controls use the same width.
+        // Five 40 pt cards and four 5 pt gaps are exactly the column's
+        // 220 pt content width.
+        assert_eq!(
+            5.0 * CELL_W + 4.0 * CELL_GAP_X,
+            SIDEBAR_W - 32.0,
+            "the 2 × 5 grid does not reach the column edges"
+        );
+        assert_eq!(2.0 * CELL_H + CELL_GAP_Y, GRID_H);
+        // Three 46 pt slider rows and two 14 pt gutters are the native
+        // stack's designed height.
+        assert_eq!(3.0 * SLIDER_ROW_H + 2.0 * SLIDER_ROW_GAP, SLIDER_STACK_H);
+        // The segmented control uses the same content width.
         assert_eq!(4.0 * 50.0 + 4.0, 204.0);
         assert!(204.0 <= SIDEBAR_W - 32.0);
+    }
+
+    #[test]
+    fn the_slider_ranges_are_the_designed_ranges() {
+        assert_eq!(PADDING_RANGE, (0.0, 120.0));
+        assert_eq!(RADIUS_RANGE, (0.0, 40.0));
+        assert_eq!(SHADOW_RANGE, (0.0, 100.0));
+        let defaults = Params::default();
+        assert_eq!(defaults.padding, 48.0);
+        assert_eq!(defaults.radius, 14.0);
+        assert_eq!(defaults.shadow, 55.0);
+        assert_eq!(SliderKind::Padding.format(defaults.padding), "48 pt");
+        assert_eq!(SliderKind::Radius.format(defaults.radius), "14 pt");
+        assert_eq!(SliderKind::Shadow.format(defaults.shadow), "55%");
+    }
+
+    #[test]
+    fn dragging_padding_never_invalidates_the_preview_backdrop() {
+        // The cached backplate's ratio must be independent of the live
+        // padding, or every slider tick would run CoreGraphics.
+        let auto = Params::default();
+        let tight = Params {
+            padding: 0.0,
+            ..auto
+        };
+        let wide = Params {
+            padding: 120.0,
+            ..auto
+        };
+        let a = preview_backdrop_ratio(auto, 600.0, 400.0);
+        assert_eq!(a, preview_backdrop_ratio(tight, 600.0, 400.0));
+        assert_eq!(a, preview_backdrop_ratio(wide, 600.0, 400.0));
+        assert!((a - 696.0 / 496.0).abs() < 1e-9, "auto ratio {a}");
+        assert_eq!(
+            preview_backdrop_ratio(
+                Params {
+                    aspect: Aspect::Wide,
+                    ..auto
+                },
+                600.0,
+                400.0
+            ),
+            16.0 / 9.0
+        );
     }
 
     #[test]
