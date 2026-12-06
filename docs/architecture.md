@@ -1116,7 +1116,7 @@ Carbon 的当前组合先映射成 `NSMenuItem.keyEquivalent` + `keyEquivalentMo
 ### 10.6 最终门禁（全部实跑）
 
 1. `cargo fmt --check` ✅
-2. `cargo test` ✅ **146**（122 library + 24 launcher/config，含 Vision 与
+2. `cargo test` ✅ **172**（148 library + 24 launcher/config，含 Vision 与
    滚动拼接；首次 Vision 先预热）
 3. `cargo build --release --bins` ✅
 4. `./scripts/perf-probe.sh` ✅ 六个阶段全 PASS

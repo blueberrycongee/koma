@@ -30,6 +30,10 @@ jobs:
         with:
           path: koma
 
+      - name: Check version consistency
+        working-directory: koma
+        run: ./scripts/version.sh check
+
       # public repository, no token needed. Pinned to the NSH revision this
       # tree was developed against: v0.8.0-397-g440b2d2c5. Update this SHA
       # and Cargo.lock together when moving to a newer NSH.

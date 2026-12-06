@@ -281,8 +281,11 @@ agent 不启动 NSH、不创建窗口、不持有帧。辅助进程短命，删�
 第一次截图时，按系统提示允许**屏幕录制**。Koma 的全局快捷键不需要
 辅助功能权限。
 
-> 预览版使用 ad-hoc 签名，尚未公证（Developer ID 签名与公证排在后续版本）。
-> 如果 Gatekeeper 拒绝首次启动，右键点击 App 选择「打开」，或清除下载隔离：
+> GitHub Actions 构建的发布产物默认是 ad-hoc 签名。需要 Developer ID 签名、
+> Apple 公证与装订（staple）时，请在本地运行
+> [`scripts/notarize.sh`](scripts/notarize.sh)（流程见
+> [CONTRIBUTING.md 的 Versioning & Releases](CONTRIBUTING.md#versioning--releases)）。
+> 如果 Gatekeeper 拒绝 ad-hoc 版本，右键点击 App 选择「打开」，或清除下载隔离：
 >
 > ```sh
 > xattr -dr com.apple.quarantine /Applications/Koma.app
@@ -305,7 +308,8 @@ git clone https://github.com/longbridge/nsh.git
 cd koma
 
 cargo build --release --bins              # koma（launcher）+ koma-helper
-cargo test                                # 146 个测试，含 Vision 与滚动拼接
+cargo test                                # 172 个测试，含 Vision 与滚动拼接
+./scripts/version.sh check                 # Cargo.toml = Cargo.lock = cask；CHANGELOG 有 [Unreleased]
 ./scripts/perf-probe.sh                   # 120 Hz 热路径，每阶段 200 帧
 ./scripts/measure-memory.sh               # 延迟 + 内存 + 截图/贴图/OCR/滚动/设置门槛
 ./scripts/bundle-app.sh                   # build/Koma.app（双二进制、图标、ad-hoc）
@@ -331,12 +335,18 @@ NSH 更新了，请同时更新 path crates 和 `Cargo.lock`。
 `Info.plist`（图标、版本、版权、`LSMinimumSystemVersion = 14.0`、
 `LSUIElement = true`、屏幕录制用途说明），把符号保留在
 `build/Koma.app.dSYM`，对两个发布二进制执行 strip 并分别验证签名，默认
-ad-hoc 签名，也支持真实签名身份：
+ad-hoc 签名，也支持真实签名身份。完整的正式发布链路是
+`scripts/notarize.sh`：
 
 ```sh
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
-  ./scripts/bundle-app.sh
+NOTARY_PROFILE="your-notarytool-profile" \
+  ./scripts/notarize.sh
 ```
+
+它会以 Hardened Runtime + 时间戳签名 App，提交公证并装订 App（可选
+`INSTALL_APP=1` 安装到 `/Applications`），然后对 DMG 签名、公证、装订并刷新
+SHA256。两个凭据都只从环境变量读取，不写入仓库。
 
 `build-dmg.sh` 准备 `Koma.app` 与 `/Applications` 符号链接，用 `hdiutil`
 生成压缩 UDZO 镜像，以只读方式挂载，逐项校验 App、图标、符号链接、版本和
@@ -361,17 +371,20 @@ Pillow。
 ## CI 与发布
 
 - **CI**（`.github/workflows/ci.yml`）把 Koma 与 `longbridge/nsh` 并排
-  checkout，安装 stable Rust，运行 `cargo fmt -p koma --check`、
-  预热 Vision 的一次性模型缓存、`cargo test --locked`、
-  `cargo build --release --bins`，打包 `Koma.app`，再校验 plist、图标、
-  `LSUIElement`、两个二进制和两份签名。
-- **发布**（`.github/workflows/release.yml`）在 `v*` tag 上运行测试、构建
+  checkout，先校验 `Cargo.toml`、`Cargo.lock`、Homebrew cask 与
+  `CHANGELOG.md` 的版本一致，安装 stable Rust，运行
+  `cargo fmt -p koma --check`、预热 Vision 的一次性模型缓存、
+  `cargo test --locked`、`cargo build --release --bins`，打包 `Koma.app`，
+  再校验 plist、图标、`LSUIElement`、两个二进制和两份签名。
+- **发布**（`.github/workflows/release.yml`）在 `v*` tag 上运行：先拒绝与
+  `Cargo.toml` 不一致或缺少 `CHANGELOG.md` 发版记录的 tag，然后测试、构建
   `Koma.app`、封装 `Koma-<version>-arm64.dmg`、生成 SHA256，并把两者附加到
   GitHub Release。发布任务运行在 GitHub 的 `macos-15` Apple silicon 镜像上，
   因此产物是 arm64。
 
-工作流刻意不依赖签名凭据：预览版不需要证书或公证 secret。稳定的
-Developer ID 构建是后续交付项。
+发布工作流默认不配置签名凭据，所以 CI 产物是 ad-hoc 签名。Developer ID
+签名、Apple 公证与装订由本地 `scripts/notarize.sh` 完成；证书身份和
+notarytool profile 都从环境变量注入。
 
 ## 状态
 
@@ -380,9 +393,9 @@ M0–M4 已全部完成并合入 `main`：微信风格完整标注、样式栏�
 拆分（0.37 MiB launcher + 5.44 MiB helper）、配置热重载与设置面板、开机
 自启、低内存滚动长截图、菜单栏模板图标、图标集、App 打包、DMG 分发和 CI。
 
-门禁共 146 个测试（122 个库测试 + 24 个 launcher/config 测试），外加
+门禁共 172 个测试（148 个库测试 + 24 个 launcher/config 测试），外加
 `perf-probe.sh`、`measure-memory.sh`、`bundle-app.sh` 和 `build-dmg.sh`。
-下一步：首次启动/TCC 引导、Developer ID 签名与公证、正式发布通道。
+下一步：首次启动/TCC 引导，以及正式签名、公证的发布通道。
 
 ## 许可证
 

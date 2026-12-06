@@ -9,7 +9,16 @@
 //! executable path and Screen Recording preflight as seen from inside the
 //! app bundle.
 
+#[path = "../version.rs"]
+mod version;
+
 fn main() -> std::process::ExitCode {
+    // Answer `--version` before the logger, NSApplication or any framework.
+    if version::requested() {
+        version::print("koma-helper");
+        return std::process::ExitCode::SUCCESS;
+    }
+
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,koma=info,nsh_platform_macos=warn"),
     )

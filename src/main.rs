@@ -25,7 +25,16 @@ mod config;
 #[path = "agent.rs"]
 mod agent;
 
+#[path = "version.rs"]
+mod version;
+
 fn main() -> std::process::ExitCode {
+    // Answer `--version` before AppKit, the logger or anything else starts.
+    if version::requested() {
+        version::print("koma");
+        return std::process::ExitCode::SUCCESS;
+    }
+
     #[cfg(target_os = "macos")]
     {
         agent::init_logging();

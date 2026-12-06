@@ -29,6 +29,13 @@ jobs:
         with:
           path: koma
 
+      # The tag is the release identity: it must match Cargo.toml exactly and
+      # CHANGELOG.md must already contain the corresponding release section.
+      # This runs before the expensive build so a bad tag never publishes.
+      - name: Check version gate (tag, Cargo.toml, CHANGELOG)
+        working-directory: koma
+        run: ./scripts/version.sh check --tag "${GITHUB_REF_NAME}"
+
       - name: Checkout NSH (sibling path dependency)
         uses: actions/checkout@v4
         with:
@@ -76,8 +83,13 @@ jobs:
             cat build/*.sha256
             echo '```'
             echo
-            echo "Signed ad-hoc for this preview; Developer ID signing and"
-            echo "notarisation are tracked for a future release."
+            if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+              echo "Signed with the Developer ID identity configured in \`CODESIGN_IDENTITY\`."
+            else
+              echo "Ad-hoc signed: no \`CODESIGN_IDENTITY\` is configured in this workflow."
+            fi
+            echo "This workflow does not notarise. A Developer ID-signed, notarised and"
+            echo "stapled build is produced locally with \`scripts/notarize.sh\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish GitHub Release

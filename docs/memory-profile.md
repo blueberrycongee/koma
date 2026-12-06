@@ -68,7 +68,7 @@ RSS 没有下降，甚至个别轮次更高。这不是拆分“变胖了”，�
 | 设置面板峰值 | **25.1–25.4 MiB**（配置往返 PASS） | ≤ 192 MiB ✅ |
 | 所有 helper 退出后的 agent | **10.81–10.88 MiB**（−0.09 MiB） | 增量 ≤ 0.5 MiB ✅ |
 | 120 Hz 热路径 | 悬停 0.286 ms / 选区 0.625 ms / 画笔 0.322 ms / 马赛克 0.327 ms；pin 拖拽 0.090 ms / 缩放 0.125 ms | 中位 < 1 ms、P99 < 8.3 ms ✅ |
-| 测试 | **146**（122 library + 24 launcher/config） | 全绿 ✅ |
+| 测试 | **172**（148 library + 24 launcher/config） | 全绿 ✅ |
 
 启动仍是 AppKit `NSStatusItem` 的物理地板（60 ms 左右），`< 30 ms` 目标
 保持“实测否决”。`Koma.app` 比 M3 大 0.7 MiB，来自 599 KiB 的
@@ -514,7 +514,7 @@ AUTHREQ_SUBJECT: subject=com.blueberrycongee.koma
 # 1. 构建两个 bins
 cargo build --release --bins
 
-# 2. 单元/集成测试（146 个，含 Vision 与滚动拼接）
+# 2. 单元/集成测试（172 个，含 Vision 与滚动拼接）
 cargo test
 
 # 3. 打包（strip + 双签名 + 校验）

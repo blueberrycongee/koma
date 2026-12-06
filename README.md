@@ -380,9 +380,12 @@ Download `Koma-<version>-arm64.dmg` from
 On first capture, allow **Screen Recording** when macOS asks. Koma does not
 need Accessibility permission for its global hot key.
 
-> Preview builds are ad-hoc signed, not notarised (Developer ID signing and
-> notarisation are tracked for M3). If Gatekeeper refuses the first launch,
-> Control-click the app and choose **Open**, or clear the download quarantine:
+> Release artefacts built by GitHub Actions are ad-hoc signed unless the
+> workflow is given a Developer ID identity. For a Developer ID-signed,
+> notarised and stapled build, run [`scripts/notarize.sh`](scripts/notarize.sh)
+> locally (see [Versioning & Releases](CONTRIBUTING.md#versioning--releases)).
+> If Gatekeeper refuses an ad-hoc build, Control-click the app and choose
+> **Open**, or clear the download quarantine:
 >
 > ```sh
 > xattr -dr com.apple.quarantine /Applications/Koma.app
@@ -409,6 +412,7 @@ cd koma
 cargo build --release
 cargo build --release --bins               # koma (launcher) + koma-helper
 cargo test                                # unit/integration tests, incl. Vision & stitching
+./scripts/version.sh check                 # Cargo.toml = Cargo.lock = cask; CHANGELOG has [Unreleased]
 ./scripts/perf-probe.sh                   # 120 Hz hot path: 200 paced frames/phase
 ./scripts/measure-memory.sh               # latency + footprint + capture/pin/ocr/scroll/settings gates
 ./scripts/bundle-app.sh                   # build/Koma.app (LSUIElement, icon, ad-hoc)
@@ -435,12 +439,19 @@ and `Cargo.lock` together.
 full `Info.plist` (icon, version, copyright, `LSMinimumSystemVersion = 14.0`,
 `LSUIElement = true`, screen-capture usage description), keeps symbols in
 `build/Koma.app.dSYM`, strips both shipped binaries, verifies both nested
-signatures, signs ad-hoc by default, and accepts a real identity:
+signatures, signs ad-hoc by default, and accepts a real identity. The full
+signed-release path is `scripts/notarize.sh`:
 
 ```sh
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
-  ./scripts/bundle-app.sh
+NOTARY_PROFILE="your-notarytool-profile" \
+  ./scripts/notarize.sh
 ```
+
+It signs the app with the Hardened Runtime and a timestamp, notarises and
+staples the app, optionally installs it (`INSTALL_APP=1`), then signs,
+notarises, staples and hashes the DMG. Both credentials are environment-only;
+none is stored in the repository.
 
 `build-dmg.sh` stages `Koma.app` and an `/Applications` symlink, creates a
 compressed UDZO image with `hdiutil`, mounts it read-only, verifies the app,
@@ -467,19 +478,21 @@ gates and the pieces of the process split.
 ## CI and releases
 
 - **CI** (`.github/workflows/ci.yml`) checks out Koma and
-  `longbridge/nsh` side by side, installs stable Rust, runs
-  `cargo fmt -p koma --check`,
-  warms Vision's one-time model cache, runs `cargo test --locked` and
-  `cargo build --release`, packages `Koma.app`, then validates the plist, icon, LSUIElement and
-  signature.
-- **Release** (`.github/workflows/release.yml`) runs on a `v*` tag: tests,
-  builds `Koma.app`, wraps it in `Koma-<version>-arm64.dmg`, writes the
-  SHA256, and attaches both to the GitHub Release. The release job is arm64
-  because it runs on GitHub's `macos-15` Apple-silicon image.
+  `longbridge/nsh` side by side, verifies that the version in `Cargo.toml`,
+  `Cargo.lock`, the Homebrew cask and `CHANGELOG.md` agree, installs stable
+  Rust, runs `cargo fmt -p koma --check`, warms Vision's one-time model cache,
+  runs `cargo test --locked` and `cargo build --release`, packages `Koma.app`,
+  then validates the plist, icon, LSUIElement and signature.
+- **Release** (`.github/workflows/release.yml`) runs on a `v*` tag: it rejects
+  a tag that does not exactly match `Cargo.toml` or lacks a `CHANGELOG.md`
+  entry, tests, builds `Koma.app`, wraps it in `Koma-<version>-arm64.dmg`,
+  writes the SHA256, and attaches both to the GitHub Release. The release job
+  is arm64 because it runs on GitHub's `macos-15` Apple-silicon image.
 
-The workflows are intentionally credential-free: no signing certificate or
-notarisation secrets are required for the preview. A stable Developer ID build
-is a future deliverable.
+The release workflow is credential-free by default, so its artefacts are
+ad-hoc signed. Developer ID signing, notarisation and stapling are performed
+locally by `scripts/notarize.sh`, which reads the identity and notarytool
+profile from environment variables.
 
 ## Status
 
@@ -491,10 +504,9 @@ reload, the native settings panel and launch-at-login, low-memory scrolling
 long screenshots, the menu-bar template icon, the icon set, app bundling,
 DMG packaging and CI.
 
-The gate suite runs 146 tests (122 library + 24 launcher/config), plus
+The gate suite runs 172 tests (148 library + 24 launcher/config), plus
 `perf-probe.sh`, `measure-memory.sh`, `bundle-app.sh` and `build-dmg.sh`.
-Next: first-run/TCC onboarding, Developer ID signing with notarisation, and a
-notarised release channel.
+Next: first-run/TCC onboarding and a signed, notarised release channel.
 
 ## License
 
