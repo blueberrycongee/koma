@@ -5,8 +5,8 @@
 //! overlay are gone before the user reads a single recognised word. This
 //! process decodes the crop, runs Vision on a background thread, deletes
 //! the temp file and shows a compact NSH panel with the text in a native
-//! `NSTextView` (selectable, scrollable, copyable) plus the character count
-//! and the recognition time. Closing the panel exits the process.
+//! `NSTextView` (selectable, scrollable, copyable) and the character count.
+//! Closing the panel exits the process.
 
 use std::{
     path::PathBuf,
@@ -46,6 +46,21 @@ const PANEL_SIZE: (f32, f32) = (520.0, 400.0);
 static RESULT: OnceLock<ocr::Ocr> = OnceLock::new();
 /// The recognised text, for the pasteboard actions.
 static TEXT: Mutex<String> = Mutex::new(String::new());
+/// The host-channel events that reach the panel from AppKit's main thread:
+/// a copy landed (the keyboard monitor has no engine thread of its own),
+/// and Escape asked to dismiss the panel. The host channel is the
+/// documented bridge that any thread may post to.
+const COPIED_EVENT: &str = "koma-ocr-copied";
+const CLOSE_EVENT: &str = "koma-ocr-close";
+const COPIED_SECONDS: u64 = 650;
+/// Set once the app's host channel exists, posts an event from any thread.
+static HOST_SEND: OnceLock<Box<dyn Fn(&str) + Send + Sync>> = OnceLock::new();
+
+fn host_event(name: &str) {
+    if let Some(send) = HOST_SEND.get() {
+        send(name);
+    }
+}
 
 /// Starts `koma --ocr <path>` for an already-written PNG.
 pub fn spawn(path: &std::path::Path) -> std::io::Result<std::process::Child> {
@@ -154,7 +169,7 @@ pub fn run_ocr(path: Option<PathBuf>) -> std::process::ExitCode {
     );
     let options = AppOptions {
         app_id: "com.blueberrycongee.koma".to_owned(),
-        title: "koma OCR".to_owned(),
+        title: "识别文字".to_owned(),
         size: (1, 1),
         activation_policy: ActivationPolicy::Accessory,
         // The result panel is a pale frosted card, like the capture toolbar.
@@ -162,6 +177,14 @@ pub fn run_ocr(path: Option<PathBuf>) -> std::process::ExitCode {
         components,
         ..AppOptions::default()
     };
+    // Any thread may post to the host channel; the panel listens on the
+    // engine thread and flips its copy button to "已复制".
+    let host = options.host.clone();
+    let _ = HOST_SEND.set(Box::new(move |name| {
+        if let Err(e) = host.send(name.to_owned(), Default::default()) {
+            log::debug!("ocr: {name} unavailable: {e}");
+        }
+    }));
     nsh_platform_macos::run_app(AppSource::Rust(Root::of::<OcrApp>()), options)
 }
 
@@ -174,18 +197,14 @@ fn OcrApp() -> impl IntoElement {
 fn open_panel() {
     let result = RESULT.get();
     let empty = result.map(|r| r.text.trim().is_empty()).unwrap_or(true);
-    let summary = result
-        .map(|r| {
-            format!(
-                "{} 字 · {:.0} ms · 离线 Vision",
-                r.char_count(),
-                r.elapsed_ms
-            )
-        })
-        .unwrap_or_else(|| "识别失败".to_owned());
+    // The count is the only subtitle worth showing: recognition time and
+    // the engine's name are implementation details to the reader.
+    let summary = result.map(|r| format!("共 {} 字", r.char_count()));
     let mut attributes = WindowAttributes::default();
     attributes.frame = Some(nsh_core::desktop::WindowFrameStyle::None);
-    attributes.movable = Some(false);
+    // A result panel is something the user may want to move aside to
+    // compare against the picture it came from.
+    attributes.movable = Some(true);
     attributes.resizable = Some(false);
     attributes.close_on_escape = Some(true);
     attributes.shadow = Some(true);
@@ -197,7 +216,7 @@ fn open_panel() {
         window()
             .id(PANEL)
             .kind(WindowKind::Panel)
-            .title("koma · OCR")
+            .title("识别文字")
             .default_size(Size::new(Points(PANEL_SIZE.0), Points(PANEL_SIZE.1)))
             .attributes(attributes)
             .on_open_change(|change| {
@@ -208,6 +227,25 @@ fn open_panel() {
                 }
             })
             .content(move || {
+                // "已复制" is the panel's own state; the host event also
+                // reaches it from the ⌘C monitor on AppKit's main thread.
+                let copied = signal(false);
+                // The monitor sees Escape before AppKit's responder chain:
+                // the read-only text view otherwise swallows it.
+                on_host_event(CLOSE_EVENT, move |_| quit());
+                if !empty {
+                    let token = signal(0u32);
+                    on_host_event(COPIED_EVENT, move |_| {
+                        copied.set(true);
+                        let now = token.get().wrapping_add(1);
+                        token.set(now);
+                        set_timeout(Duration::from_millis(COPIED_SECONDS), move || {
+                            if token.get() == now {
+                                copied.set(false);
+                            }
+                        });
+                    });
+                }
                 let mut body = view()
                     .flex_1()
                     .w_full()
@@ -225,6 +263,26 @@ fn open_panel() {
                 } else {
                     body = body.child(native(TEXT_NAME).w_full().h_full());
                 }
+                let mut header = view().flex_row().items_center().gap_3().child(
+                    text("识别文字")
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba(0x1D1D1FFF)),
+                );
+                if !empty && let Some(summary) = summary.clone() {
+                    header = header.child(
+                        text(summary)
+                            .text_size(px(11.0))
+                            .text_color(rgba(0x6E6E73FF)),
+                    );
+                }
+                // An empty result has one way out only: two "close"
+                // buttons side by side read as a bug, not a choice.
+                let mut actions = view().flex_row().items_center().justify_end().gap_2();
+                if !empty {
+                    actions = actions.child(copy_button(copied));
+                }
+                actions = actions.child(quiet_button("关闭", || quit()));
                 view()
                     .flex_col()
                     .flex_1()
@@ -235,46 +293,13 @@ fn open_panel() {
                     .border_color(rgba(0x00000018))
                     .bg(rgba(0xF8F9FBF2))
                     .macos_backdrop(capsule_backdrop())
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                text("识别文字")
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgba(0x1D1D1FFF)),
-                            )
-                            .child(
-                                text(summary.clone())
-                                    .text_size(px(11.0))
-                                    .text_color(rgba(0x6E6E73FF)),
-                            ),
-                    )
+                    // A borderless card has no title bar to grab; the card
+                    // itself is the drag handle (buttons and the native
+                    // text view keep their own presses).
+                    .window_drag(true)
+                    .child(header)
                     .child(body)
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
-                            .child(tool_button(
-                                if empty {
-                                    "关闭"
-                                } else {
-                                    "复制全部  ⌘C"
-                                },
-                                true,
-                                move || {
-                                    copy_all();
-                                    if empty {
-                                        quit();
-                                    }
-                                },
-                            ))
-                            .child(tool_button("关闭  Esc", false, || quit())),
-                    )
+                    .child(actions)
             }),
     );
     if opened.is_none() {
@@ -290,7 +315,10 @@ fn copy_all() {
     }
     // The pasteboard is AppKit: hop to the main thread.
     dispatch2::DispatchQueue::main().exec_async(move || match crate::output::copy_text(&text) {
-        Ok(()) => log::info!("ocr: copied {} chars", text.chars().count()),
+        Ok(()) => {
+            log::info!("ocr: copied {} chars", text.chars().count());
+            host_event(COPIED_EVENT);
+        }
         Err(e) => log::warn!("ocr: copy failed: {e}"),
     });
 }
@@ -305,34 +333,65 @@ fn capsule_backdrop() -> MacOsBackdrop {
     backdrop
 }
 
-/// A compact pill: `accent` marks the panel's primary action (copy), the
-/// plain one is the quiet dismissal.
-fn tool_button(label: &'static str, accent: bool, action: impl Fn() + 'static) -> impl IntoElement {
+/// The primary action: a solid system-blue capsule that turns green for
+/// a moment once the text is on the clipboard.
+fn copy_button(copied: Signal<bool>) -> impl IntoElement {
     button()
         .px_3()
         .py_1()
-        .rounded(px(6.0))
-        .bg(if accent {
-            rgba(0x007AFF14)
-        } else {
-            rgba(0xF2F2F7FF)
+        .rounded(px(13.0))
+        .bg(move || {
+            if copied.get() {
+                rgba(0x07C1601A)
+            } else {
+                rgba(0x007AFFFF)
+            }
         })
-        .active(|s| s.bg(rgba(0x0000001A)))
+        .hover(|style| style.brightness(0.98))
+        .active(|style| style.brightness(0.92))
+        .on_press(copy_all)
+        .child(
+            text(move || {
+                if copied.get() {
+                    "已复制".to_owned()
+                } else {
+                    "复制全部".to_owned()
+                }
+            })
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || {
+                if copied.get() {
+                    rgba(0x07C160FF)
+                } else {
+                    rgba(0xFFFFFFFF)
+                }
+            }),
+        )
+}
+
+/// The quiet dismissal: a pale grey capsule, never competing with the
+/// primary action.
+fn quiet_button(label: &'static str, action: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .px_3()
+        .py_1()
+        .rounded(px(13.0))
+        .bg(rgba(0xF2F2F7FF))
+        .hover(|style| style.brightness(0.97))
+        .active(|style| style.brightness(0.92))
         .on_press(action)
         .child(
             text(label)
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if accent {
-                    rgba(0x007AFFFF)
-                } else {
-                    rgba(0x1D1D1FFF)
-                }),
+                .text_color(rgba(0x1D1D1FFF)),
         )
 }
 
-/// ⌘C copies the whole text; Esc closes through NSH's `close_on_escape`.
-/// The panel is koma's only window, so a local monitor is enough.
+/// ⌘C copies the whole text; Esc asks the panel to close through the host
+/// channel (the read-only text view would otherwise swallow the key). The
+/// panel is koma's only window, so a local monitor is enough.
 fn install_keys() {
     use block2::RcBlock;
     use std::{cell::RefCell, ptr::NonNull};
@@ -345,12 +404,16 @@ fn install_keys() {
         let event = unsafe { event.as_ref() };
         let flags = event.modifierFlags();
         let cmd = flags.contains(nsh_platform_macos::objc2_app_kit::NSEventModifierFlags::Command);
+        // Esc closes the panel from anywhere, including while the native
+        // text view is the first responder (it is read-only, so the key has
+        // no other job here).
+        if event.keyCode() == 53 {
+            host_event(CLOSE_EVENT);
+            return std::ptr::null_mut();
+        }
         if cmd && event.keyCode() == 8 {
-            let text = TEXT.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            if !text.is_empty() {
-                let _ = crate::output::copy_text(&text);
-                log::info!("ocr: copied from the keyboard");
-            }
+            // The same path as the button, so ⌘C lights the same feedback.
+            copy_all();
             return std::ptr::null_mut();
         }
         event as *const NSEvent as *mut NSEvent

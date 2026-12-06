@@ -34,7 +34,7 @@ pub fn guide_and_exit() -> ! {
     alert.setInformativeText(&NSString::from_str(
         "在「系统设置 › 隐私与安全性 › 屏幕录制」中勾选 koma，\n\
          然后重新按一次截图快捷键。\n\n\
-         截图只在本机的短命 helper 进程内处理，不会上传。",
+         所有截图均在本地处理，不会上传任何画面。",
     ));
     alert.addButtonWithTitle(&NSString::from_str("打开系统设置"));
     alert.addButtonWithTitle(&NSString::from_str("退出"));
