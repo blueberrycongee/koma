@@ -22,6 +22,8 @@ mod annotations;
 #[cfg(target_os = "macos")]
 mod app;
 #[cfg(target_os = "macos")]
+mod autoselect;
+#[cfg(target_os = "macos")]
 mod beautify;
 #[cfg(target_os = "macos")]
 mod beautify_render;

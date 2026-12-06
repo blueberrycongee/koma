@@ -322,8 +322,19 @@ define_class!(
                 global,
                 flags.contains(NSEventModifierFlags::Shift),
                 flags.contains(NSEventModifierFlags::Option),
+                flags.contains(NSEventModifierFlags::Command),
             );
             self.update_cursor(global);
+        }
+
+        /// Trackpad two-finger scroll and mouse wheels step the automatic
+        /// selection outward (up) or inward (down) while no selection is
+        /// fixed. The session accumulates precise deltas itself.
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            self.ivars()
+                .session
+                .scroll_wheel(event.scrollingDeltaY(), event.hasPreciseScrollingDeltas());
         }
 
         #[unsafe(method(mouseUp:))]
@@ -397,11 +408,18 @@ impl CaptureView {
         shade_rounded.setFillRule(unsafe { kCAFillRuleEvenOdd });
         shade_rounded.setHidden(true);
         // The hovered window is lifted out of the scrim by the hole, so its
-        // outline is just the crisp system-blue hairline.
+        // outline is a crisp, slightly glowing system-blue frame: the
+        // automatic target must read differently at a glance from the
+        // 1.5 pt confirmed-selection outline.
         let hover = CALayer::new();
         hover.setBackgroundColor(None);
-        hover.setBorderColor(Some(&blue));
-        hover.setBorderWidth(1.5);
+        let hover_blue = CGColor::new_generic_rgb(0.0, 122.0 / 255.0, 1.0, 0.96);
+        hover.setBorderColor(Some(&hover_blue));
+        hover.setBorderWidth(2.5);
+        hover.setShadowColor(Some(&hover_blue));
+        hover.setShadowOpacity(0.35);
+        hover.setShadowRadius(4.0);
+        hover.setShadowOffset(CGSize::new(0.0, 0.0));
         hover.setHidden(true);
         // A shape layer: the outline is always one exact path, square or
         // rounded, so a full-frame CAShapeLayer border can never leak onto

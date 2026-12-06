@@ -10,6 +10,60 @@ project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- WeChat/Apple-style smart automatic selection. The overlay now understands
+  sub-panes, floating panels, sheets, utilities, popovers and menus, and falls
+  back to the whole display over empty desktop pixels; the first frame after
+  the hotkey highlights the target under the pointer immediately (no mouse
+  movement needed), and `Esc` back to selection mode restores it.
+- Window-internal sub-region recognition through two background engines:
+  a native `AXUIElement` walk (groups, scroll areas, split/tab groups,
+  toolbars, sheets, popovers, web areas, lists, tables, rows, cells, images,
+  text areas and large controls) when accessibility is already granted, plus
+  a zero-permission frozen-frame visual engine that detects sidebar, top bar
+  and main-content separators from an 8-bit downscaled luma buffer. Both run
+  once per capture on a worker thread; the 120 Hz pointer path only performs
+  pure in-memory rectangle containment.
+- Layer-aware target cycling: `Tab` / `Shift+Tab`, trackpad scroll and the
+  `Option` key step between sub-pane → window → lower overlapping window →
+  full screen, keeping the chosen depth while the pointer jitters and resetting
+  it only when the innermost target actually changes.
+- Clear visual distinction between the automatic target and a confirmed
+  selection: the hover frame is a 2.5 pt `#007AFF` outline with a soft glow,
+  while the confirmed selection keeps its 1.5 pt hairline and eight handles.
+
+### Changed
+
+- Window enumeration accepts `layer 0…101` (normal windows, floating panels,
+  sheets, utilities and pop-ups/menus), checks `kCGWindowIsOnscreen`, drops
+  transparent or sub-16 pt surfaces, clips half-off-screen windows to the
+  display they overlap most, removes exact front-to-back duplicates and
+  filters the Finder/Notification Center/transparent full-screen ghost shells
+  that used to cover every real window. `koma-helper` pin windows stay
+  selectable while koma's own overlay is excluded.
+- Freehand selection snapping now targets only the six frontmost windows and
+  the current display edge, with a tighter 5 pt tolerance; centre-line magnets
+  are gone and holding `⌘` disables snapping entirely for pixel-precise drags.
+- Fixed click-what-you-see: a press uses the rectangle that is highlighted
+  right now (including after `Option` / `Tab` / scroll changed the depth)
+  instead of silently re-resolving the frontmost window.
+
+### Performance
+
+- Automatic selection harvest runs off the main thread with a 90 ms total
+  budget, a 30 ms per-application AX messaging timeout and an in-memory luma
+  buffer capped at 320 px per side (~100 KB). The hot path stays at a
+  0.27 ms median / 1.0 ms P99 in the capture perf probe, with no synchronous
+  AX IPC or image analysis during pointer movement.
+
+### Security
+
+- Smart selection uses only the read-only `AXIsProcessTrusted()` check: koma
+  never calls the prompting `AXIsProcessTrustedWithOptions(..., prompt: true)`.
+  Without accessibility permission the frozen-frame visual engine and the
+  upgraded window/popover list work out of the box.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

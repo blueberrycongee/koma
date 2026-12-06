@@ -103,8 +103,12 @@ impl Rect {
         )
     }
 
-    /// Snaps every edge of `self` to the nearest edge in `targets` when it
-    /// is within `tolerance` points.
+    /// Snaps every outer edge of `self` to the nearest outer edge in
+    /// `targets` when it is within `tolerance` points.
+    ///
+    /// Only the real borders participate: the old centre-line snapping put
+    /// an invisible magnet on every window's midline, so a free drag with
+    /// several windows open was constantly pulled off target.
     pub fn snap_edges(&self, targets: &[Rect], tolerance: f64) -> Rect {
         let mut out = *self;
         let mut left = self.x;
@@ -116,7 +120,7 @@ impl Rect {
         let mut top_d = tolerance;
         let mut bottom_d = tolerance;
         for t in targets {
-            for edge in [t.x, t.right(), t.center().x] {
+            for edge in [t.x, t.right()] {
                 let d = (edge - self.x).abs();
                 if d < left_d {
                     left_d = d;
@@ -128,7 +132,7 @@ impl Rect {
                     right = edge;
                 }
             }
-            for edge in [t.y, t.bottom(), t.center().y] {
+            for edge in [t.y, t.bottom()] {
                 let d = (edge - self.y).abs();
                 if d < top_d {
                     top_d = d;
@@ -1133,6 +1137,19 @@ mod tests {
         approx(snapped.bottom(), 150.0);
         let far = Rect::new(0.0, 0.0, 10.0, 10.0);
         assert_eq!(r.snap_edges(&[far], 8.0), r);
+    }
+
+    #[test]
+    fn centre_lines_are_not_snap_targets() {
+        // A target whose midline sits 4 pt from the dragged left edge. The
+        // outer edges are far away, so nothing may move.
+        let r = Rect::new(100.0, 100.0, 50.0, 50.0);
+        let target = Rect::new(89.0, 0.0, 30.0, 300.0);
+        let snapped = r.snap_edges(&[target], 5.0);
+        approx(snapped.x, 100.0);
+        approx(snapped.right(), 150.0);
+        approx(snapped.y, 100.0);
+        approx(snapped.bottom(), 150.0);
     }
 
     #[test]

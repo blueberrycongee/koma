@@ -23,6 +23,7 @@ use objc2_core_graphics::CGImage;
 
 use crate::{
     annotations::{self, Annotations, MosaicMode, Shape, Style, Tool, Weight},
+    autoselect::{self, AutoSelectIndex, Candidate},
     capture_view::CaptureViewComponent,
     config::Config,
     geometry::{
@@ -91,7 +92,7 @@ pub fn save_probe_passed() -> bool {
 }
 
 /// What the engine thread asks the main thread to do.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum MainAction {
     Begin,
     Tick,
@@ -126,6 +127,8 @@ pub enum MainAction {
     PerfProbe,
     /// `--save-selftest`: inspect the live save panel, then cancel it.
     SaveProbe,
+    /// The background selector finished: install its sub-regions.
+    SubRegionsReady(HashMap<u32, Vec<Rect>>),
 }
 
 /// Installs the session on the main thread (before NSH starts).
@@ -221,6 +224,7 @@ fn run_main(action: MainAction) {
         }
         MainAction::PerfProbe => session.perf_probe(),
         MainAction::SaveProbe => session.save_probe(),
+        MainAction::SubRegionsReady(regions) => session.sub_regions_ready(regions),
     }
 }
 
@@ -285,8 +289,65 @@ fn after(ms: u64, action: MainAction) {
     let _ = DispatchQueue::main().after(when, move || run_main(action));
 }
 
+/// A press starts from the rectangle that is visibly highlighted right now
+/// (sub-pane, window, lower window or display), never from a fresh window
+/// lookup. `mouse_up` then turns a click into exactly that rectangle.
+fn drag_from_hover(anchor: Point, hover: Option<Rect>) -> Drag {
+    Drag::New {
+        anchor,
+        window: hover,
+    }
+}
+
+/// The hover state after one index lookup. Kept as a pure function so the
+/// first-frame and depth-preservation rules are unit tested without a
+/// window server.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HoverTarget {
+    rect: Option<Rect>,
+    window_id: Option<u32>,
+    depth: usize,
+    anchor: Option<Rect>,
+}
+
+fn hover_target(
+    index: &AutoSelectIndex,
+    global: Point,
+    previous_anchor: Option<Rect>,
+    depth: usize,
+) -> HoverTarget {
+    let candidates: Vec<Candidate> = index.candidates_at(global);
+    let anchor = candidates.first().map(|candidate| candidate.rect);
+    let Some(anchor) = anchor else {
+        return HoverTarget {
+            rect: None,
+            window_id: None,
+            depth: 0,
+            anchor: None,
+        };
+    };
+    let changed = previous_anchor.is_some_and(|previous| {
+        (previous.x - anchor.x).abs() > 2.0
+            || (previous.y - anchor.y).abs() > 2.0
+            || (previous.right() - anchor.right()).abs() > 2.0
+            || (previous.bottom() - anchor.bottom()).abs() > 2.0
+    });
+    let depth = if changed {
+        0
+    } else {
+        depth.min(candidates.len() - 1)
+    };
+    let candidate = candidates[depth];
+    HoverTarget {
+        rect: Some(candidate.rect),
+        window_id: candidate.window_id,
+        depth,
+        anchor: Some(anchor),
+    }
+}
+
 /// What a left press started.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Drag {
     #[default]
     None,
@@ -326,6 +387,15 @@ pub struct State {
     /// made).
     pub hover: Option<Rect>,
     pub hover_window: Option<u32>,
+    /// Which layer of [`AutoSelectIndex::candidates_at`] the visual highlight
+    /// is on: 0 = sub-element, then window, lower windows, screen.
+    pub hover_depth: usize,
+    /// The innermost candidate the depth belongs to. Moving to another one
+    /// resets the depth, so scroll/Tab expansion survives pixel jitter but
+    /// not crossing into another pane.
+    pub hover_anchor_rect: Option<Rect>,
+    /// Accumulated precise-scroll distance for the trackpad depth switch.
+    pub scroll_accum: f64,
     pub drag: Drag,
     pub last_pointer: Point,
     pub magnifier: bool,
@@ -380,9 +450,10 @@ pub struct Session {
     /// Displays whose overlay was requested (the engine owns the windows).
     pub windows: RefCell<Vec<u32>>,
     pub windows_list: RefCell<Vec<WindowInfo>>,
-    /// The same windows as plain rectangles: snapping a new selection walks
-    /// this slice instead of allocating a `Vec` per mouse event.
-    pub window_rects: RefCell<Vec<Rect>>,
+    /// The pure-memory automatic-selection snapshot: windows front to back,
+    /// harvested sub-regions, and the displays. The 120 Hz pointer path
+    /// reads only this; no AX IPC and no image analysis happens here.
+    pub auto_index: RefCell<AutoSelectIndex>,
     /// Displays whose capture failed; the pointer tick does not retry them.
     pub failed: RefCell<Vec<u32>>,
     views: RefCell<Vec<Rc<dyn Fn()>>>,
@@ -443,6 +514,7 @@ impl Session {
         let style = initial_style(&config);
         // The toolbar's buttons draw AppKit's own SF Symbols.
         crate::sf_icon::register(&components);
+        let screen_frames: Vec<Rect> = set.screens.iter().map(|screen| screen.frame).collect();
         Rc::new(Session {
             set,
             engine: RefCell::new(engine),
@@ -453,6 +525,9 @@ impl Session {
                 selection: None,
                 hover: None,
                 hover_window: None,
+                hover_depth: 0,
+                hover_anchor_rect: None,
+                scroll_accum: 0.0,
                 drag: Drag::None,
                 last_pointer: Point::default(),
                 magnifier: false,
@@ -477,7 +552,7 @@ impl Session {
             }),
             windows: RefCell::new(Vec::new()),
             windows_list: RefCell::new(Vec::new()),
-            window_rects: RefCell::new(Vec::new()),
+            auto_index: RefCell::new(AutoSelectIndex::new(Vec::new(), screen_frames)),
             failed: RefCell::new(Vec::new()),
             views: RefCell::new(Vec::new()),
             cursor_views: RefCell::new(Vec::new()),
@@ -682,7 +757,9 @@ impl Session {
     }
 
     pub fn refresh_window_list(&self) {
-        let list = windows::selectable(windows::window_list(self.own_pid));
+        let screen_frames: Vec<Rect> = self.set.screens.iter().map(|s| s.frame).collect();
+        let list =
+            windows::selectable_for_screens(windows::window_list(self.own_pid), &screen_frames);
         log::info!("capture: {} selectable window(s)", list.len());
         for w in &list {
             log::debug!(
@@ -697,7 +774,9 @@ impl Session {
                 w.bounds.h
             );
         }
-        *self.window_rects.borrow_mut() = list.iter().map(|w| w.bounds).collect();
+        self.auto_index
+            .borrow_mut()
+            .reset(list.clone(), screen_frames);
         *self.windows_list.borrow_mut() = list;
     }
 
@@ -745,6 +824,15 @@ impl Session {
             crate::ui::push(crate::ui::UiCommand::Quit);
             return;
         };
+        // The first frame is already the target frame: compute the hover
+        // from the pointer before the overlay opens, so the user sees the
+        // automatic selection and the magnifier without moving the mouse.
+        {
+            let mut state = self.state.borrow_mut();
+            state.last_pointer = pointer;
+            state.magnifier = self.config.show_magnifier;
+            self.update_hover_locked(&mut state, pointer);
+        }
         log::info!(
             "capture: display {} at {}x{} pt, scale {}",
             screen.id,
@@ -753,6 +841,12 @@ impl Session {
             screen.scale
         );
         self.open_display(&screen);
+        // Only real captures harvest AX/visual panes: the synthetic frames
+        // used by the selftests have no app windows to inspect and must keep
+        // the deterministic perf probe path.
+        if !self.synthetic {
+            self.spawn_harvest(&screen);
+        }
         if self.save_probe {
             // The no-soft-freeze gate: select, press save, let the panel
             // appear, then inspect and cancel it. The deadline stays as a
@@ -779,6 +873,55 @@ impl Session {
             // and an overlay alive forever. The save panel blocks the main
             // thread, so this only fires when the overlay is idle.
             after(60_000, MainAction::Deadline);
+        }
+    }
+
+    /// Starts the one-shot background harvest for `screen` after its frame
+    /// is frozen: the frontmost four windows on that display, the retained
+    /// frame for Engine B, and a main-queue callback when both engines are
+    /// done. Nothing here blocks the overlay's first paint.
+    fn spawn_harvest(self: &Rc<Self>, screen: &Screen) {
+        let Some(image) = self.state.borrow().images.get(&screen.id).cloned() else {
+            return;
+        };
+        let windows: Vec<WindowInfo> = {
+            let list = self.windows_list.borrow();
+            list.iter()
+                .filter(|window| window.bounds.intersects(&screen.frame))
+                .take(4)
+                .cloned()
+                .collect()
+        };
+        if windows.is_empty() {
+            return;
+        }
+        autoselect::spawn_harvest(screen.clone(), windows, image, |regions| {
+            dispatch(MainAction::SubRegionsReady(regions));
+        });
+    }
+
+    /// Installs the background selector's rectangles and re-evaluates the
+    /// hover at the last pointer. The whole call is a handful of map/vector
+    /// operations on the main thread; the expensive work already finished.
+    pub fn sub_regions_ready(self: &Rc<Self>, regions: HashMap<u32, Vec<Rect>>) {
+        {
+            let mut auto = self.auto_index.borrow_mut();
+            auto.merge_sub_regions(regions);
+            log::info!(
+                "capture: {} auto-select sub-region(s) ready",
+                auto.sub_region_count()
+            );
+        }
+        let mut state = self.state.borrow_mut();
+        let refresh = state.selection.is_none() && matches!(state.drag, Drag::None);
+        if refresh {
+            let pointer = state.last_pointer;
+            state.magnifier = self.config.show_magnifier;
+            self.update_hover_locked(&mut state, pointer);
+        }
+        drop(state);
+        if refresh {
+            self.refresh();
         }
     }
 
@@ -863,7 +1006,7 @@ impl Session {
         );
         // A deterministic window under the pointer, so the hover outline
         // and its label are part of the measured path.
-        *self.windows_list.borrow_mut() = vec![WindowInfo {
+        let perf_window = WindowInfo {
             id: 0x4b4f4d41,
             bounds: hover,
             layer: 0,
@@ -871,13 +1014,19 @@ impl Session {
             owner_pid: 0,
             owner: "koma".to_owned(),
             title: "perf".to_owned(),
-        }];
-        *self.window_rects.borrow_mut() = vec![hover];
+        };
+        *self.windows_list.borrow_mut() = vec![perf_window.clone()];
+        self.auto_index
+            .borrow_mut()
+            .reset(vec![perf_window], vec![frame]);
         {
             let mut state = self.state.borrow_mut();
             state.selection = None;
             state.hover = None;
             state.hover_window = None;
+            state.hover_depth = 0;
+            state.hover_anchor_rect = None;
+            state.scroll_accum = 0.0;
             state.drag = Drag::None;
             state.tool = None;
             state.draft = None;
@@ -920,9 +1069,12 @@ impl Session {
             )
         };
         for i in 0..5 {
-            self.mouse_dragged(select_at(i), false, false);
+            self.mouse_dragged(select_at(i), false, false, false);
         }
-        let select_stats = perf_stats(|i| self.mouse_dragged(select_at(i), false, false), 200);
+        let select_stats = perf_stats(
+            |i| self.mouse_dragged(select_at(i), false, false, false),
+            200,
+        );
         let selection = self.state.borrow().selection.unwrap_or(Rect::new(
             frame.x + frame.w * 0.15,
             frame.y + frame.h * 0.15,
@@ -958,9 +1110,9 @@ impl Session {
             )
         };
         for i in 0..10 {
-            self.mouse_dragged(pen_at(i), false, false);
+            self.mouse_dragged(pen_at(i), false, false, false);
         }
-        let pen_stats = perf_stats(|i| self.mouse_dragged(pen_at(i), false, false), 200);
+        let pen_stats = perf_stats(|i| self.mouse_dragged(pen_at(i), false, false, false), 200);
 
         // Mosaic: fresh draft so the block cache starts empty, then the
         // same per-event layer path.
@@ -996,9 +1148,12 @@ impl Session {
             )
         };
         for i in 0..10 {
-            self.mouse_dragged(mosaic_at(i), false, false);
+            self.mouse_dragged(mosaic_at(i), false, false, false);
         }
-        let mosaic_stats = perf_stats(|i| self.mouse_dragged(mosaic_at(i), false, false), 200);
+        let mosaic_stats = perf_stats(
+            |i| self.mouse_dragged(mosaic_at(i), false, false, false),
+            200,
+        );
 
         // Rectangle mosaic: every frame re-averages the cropped region into
         // the reused live layer (plus the 1 pt reference frame), the path
@@ -1036,9 +1191,9 @@ impl Session {
             )
         };
         for i in 0..10 {
-            self.mouse_dragged(rect_at(i), false, false);
+            self.mouse_dragged(rect_at(i), false, false, false);
         }
-        let rect_stats = perf_stats(|i| self.mouse_dragged(rect_at(i), false, false), 200);
+        let rect_stats = perf_stats(|i| self.mouse_dragged(rect_at(i), false, false, false), 200);
 
         for (name, (median, p99)) in [
             ("hover+magnifier", hover_stats),
@@ -1271,6 +1426,12 @@ impl Session {
                 self.nudge(0.0, if shift { -10.0 } else { -1.0 });
                 return true;
             }
+            // Tab / Shift+Tab expands or shrinks the automatic selection
+            // through sub-pane → window → lower window → screen.
+            48 if !has_selection => {
+                self.step_hover_depth(if shift { -1 } else { 1 }, true);
+                return true;
+            }
             _ => {}
         }
         if cmd {
@@ -1374,6 +1535,94 @@ impl Session {
 
     // --- Pointer input ---------------------------------------------------
 
+    /// Recomputes the highlighted target from the pure-memory index.
+    ///
+    /// `hover_depth` is kept while the innermost candidate stays the same
+    /// (jitter of a pixel or two must not undo a scroll/Tab expansion) and
+    /// reset when the pointer crosses into another pane (any edge moves by
+    /// more than 2 pt).
+    fn update_hover_locked(&self, state: &mut State, global: Point) {
+        let result = {
+            let auto = self.auto_index.borrow();
+            hover_target(&auto, global, state.hover_anchor_rect, state.hover_depth)
+        };
+        state.hover = result.rect;
+        state.hover_window = result.window_id;
+        state.hover_depth = result.depth;
+        state.hover_anchor_rect = result.anchor;
+    }
+
+    /// Steps the hover depth through the candidates under the last pointer.
+    /// `wrap` is true for Tab / Option (a loop), false for the trackpad
+    /// (clamped at the outermost layer).
+    fn step_hover_depth(self: &Rc<Self>, direction: i32, wrap: bool) {
+        let pointer = self.state.borrow().last_pointer;
+        let candidates = {
+            let auto = self.auto_index.borrow();
+            auto.candidates_at(pointer)
+        };
+        let total = candidates.len();
+        if total <= 1 {
+            return;
+        }
+        let mut state = self.state.borrow_mut();
+        let current = state.hover_depth.min(total - 1);
+        let next = if wrap {
+            (current as isize + direction as isize).rem_euclid(total as isize) as usize
+        } else {
+            (current as isize + direction as isize).clamp(0, total as isize - 1) as usize
+        };
+        state.hover_depth = next;
+        let candidate = candidates[next];
+        state.hover = Some(candidate.rect);
+        state.hover_window = candidate.window_id;
+        drop(state);
+        log::debug!("capture: auto-select depth {next}/{total}");
+        self.refresh();
+    }
+
+    /// Trackpad and mouse-wheel depth switching. Precise deltas accumulate
+    /// to an 18 pt step; a classic wheel steps once per event.
+    pub fn scroll_wheel(self: &Rc<Self>, delta: f64, precise: bool) {
+        if self.state.borrow().selection.is_some() {
+            return;
+        }
+        if !matches!(self.state.borrow().drag, Drag::None) {
+            return;
+        }
+        let pointer = self.state.borrow().last_pointer;
+        let total = {
+            let auto = self.auto_index.borrow();
+            auto.candidates_at(pointer).len()
+        };
+        if total <= 1 {
+            self.state.borrow_mut().scroll_accum = 0.0;
+            return;
+        }
+        let mut step = 0i32;
+        {
+            let mut state = self.state.borrow_mut();
+            if precise {
+                state.scroll_accum += delta;
+                while state.scroll_accum >= 18.0 {
+                    state.scroll_accum -= 18.0;
+                    step += 1;
+                }
+                while state.scroll_accum <= -18.0 {
+                    state.scroll_accum += 18.0;
+                    step -= 1;
+                }
+            } else if delta > 0.0 {
+                step = 1;
+            } else if delta < 0.0 {
+                step = -1;
+            }
+        }
+        if step != 0 {
+            self.step_hover_depth(step, false);
+        }
+    }
+
     pub fn mouse_moved(self: &Rc<Self>, global: Point, shift: bool, option: bool) {
         let mut state = self.state.borrow_mut();
         state.last_pointer = global;
@@ -1391,28 +1640,9 @@ impl Session {
             return;
         }
         state.magnifier = self.config.show_magnifier;
-        // One window lookup per pointer move, and the highlight is only
-        // rewritten when the hovered window actually changed.
-        let target = {
-            let list = self.windows_list.borrow();
-            let cycle = option.then_some(state.option_cycle);
-            windows::window_at(&list, global, cycle).map(|w| (w.id, w.bounds))
-        };
-        let same = state.hover_window == target.as_ref().map(|t| t.0)
-            && state.hover == target.as_ref().map(|t| t.1);
-        if !same {
-            match target {
-                Some((id, bounds)) => {
-                    state.hover = Some(bounds);
-                    state.hover_window = Some(id);
-                }
-                None => {
-                    state.hover = None;
-                    state.hover_window = None;
-                }
-            }
-        }
-        let _ = shift;
+        // The whole hot path: rectangle containment in the prebuilt index.
+        self.update_hover_locked(&mut state, global);
+        let _ = (shift, option);
         drop(state);
         self.refresh();
     }
@@ -1548,20 +1778,18 @@ impl Session {
                 crate::ui::set_tool(None);
                 crate::ui::set_history(false, false);
                 self.hide_toolbar_locked(&mut state);
-                let window =
-                    windows::window_at(&self.windows_list.borrow(), global, None).map(|w| w.bounds);
-                state.drag = Drag::New {
-                    anchor: global,
-                    window,
-                };
-                state.hover = window;
+                // What you see is what you get: the window/sub-region under
+                // the highlight is exactly what a click selects, including
+                // after Option/Tab/scroll moved the depth. Never re-resolve
+                // the frontmost window here.
+                state.drag = drag_from_hover(global, state.hover);
             }
         }
         drop(state);
         self.refresh();
     }
 
-    pub fn mouse_dragged(self: &Rc<Self>, global: Point, shift: bool, option: bool) {
+    pub fn mouse_dragged(self: &Rc<Self>, global: Point, shift: bool, option: bool, cmd: bool) {
         let mut state = self.state.borrow_mut();
         state.last_pointer = global;
         state.magnifier = self.config.show_magnifier;
@@ -1573,9 +1801,21 @@ impl Session {
         match drag {
             Drag::New { anchor, .. } => {
                 let mut rect = drag_rect(anchor, global, shift, option);
-                // The rectangles were built with the window list: snapping
-                // does not allocate on every mouse event.
-                rect = rect.snap_edges(&self.window_rects.borrow(), 8.0);
+                // Snap only to the six frontmost visible windows and the
+                // display border, within a tight 5 pt tolerance. `⌘` turns
+                // snapping off entirely for pixel-precise freehand drags.
+                if !cmd {
+                    let targets = {
+                        let list = self.windows_list.borrow();
+                        let mut targets: Vec<Rect> =
+                            list.iter().take(6).map(|w| w.bounds).collect();
+                        if let Some(screen) = self.set.screen_at(global) {
+                            targets.push(screen.frame);
+                        }
+                        targets
+                    };
+                    rect = rect.snap_edges(&targets, 5.0);
+                }
                 let rect = self.set.clamp_to_virtual(rect.quantized(scale));
                 state.selection = (!rect.is_empty()).then_some(rect);
                 state.hover = None;
@@ -1781,9 +2021,9 @@ impl Session {
 
     pub fn clear_selection(self: &Rc<Self>) {
         let mut state = self.state.borrow_mut();
+        let pointer = state.last_pointer;
         state.selection = None;
         state.drag = Drag::None;
-        state.hover = None;
         state.phase = Phase::Selecting;
         state.tool = None;
         state.corner_radius = 0.0;
@@ -1796,6 +2036,13 @@ impl Session {
             editor.close();
         }
         self.hide_toolbar_locked(&mut state);
+        // Back in selection mode: immediately restore the automatic
+        // highlight and the magnifier where the pointer already is.
+        state.magnifier = self.config.show_magnifier;
+        state.hover_depth = 0;
+        state.hover_anchor_rect = None;
+        state.scroll_accum = 0.0;
+        self.update_hover_locked(&mut state, pointer);
         drop(state);
         crate::ui::push(crate::ui::UiCommand::CloseStyles);
         crate::ui::set_tool(None);
@@ -1867,22 +2114,23 @@ impl Session {
 
     pub fn option_changed(self: &Rc<Self>, down: bool) {
         let mut state = self.state.borrow_mut();
-        if down && !state.option_down && state.selection.is_none() {
+        let step = down && !state.option_down && state.selection.is_none();
+        if down && !state.option_down {
             state.option_cycle = state.option_cycle.wrapping_add(1);
-            let pointer = state.last_pointer;
-            let list = self.windows_list.borrow();
-            if let Some(w) = windows::window_at(&list, pointer, Some(state.option_cycle)) {
-                state.hover = Some(w.bounds);
-                state.hover_window = Some(w.id);
-                log::info!("capture: option cycled to window {}", w.id);
-            }
         }
         state.option_down = down;
         if !down {
             state.option_cycle = 0;
         }
         drop(state);
-        self.refresh();
+        if step {
+            // Option keeps the old muscle memory (tap to widen the target:
+            // pane → window → lower window → screen) and, crucially, the
+            // press now really selects the widened target.
+            self.step_hover_depth(1, true);
+        } else {
+            self.refresh();
+        }
     }
 
     pub fn copy_hex(self: &Rc<Self>, hex: String) {
@@ -3177,5 +3425,81 @@ mod tests {
             assert_eq!(preset_index(*preset), index as u8);
         }
         assert_eq!(preset_index(annotations::Color::rgb(1, 2, 3)), 0);
+    }
+
+    #[test]
+    fn a_click_starts_from_the_highlighted_target() {
+        let anchor = Point::new(420.0, 260.0);
+        let pane = Rect::new(300.0, 150.0, 200.0, 100.0);
+        // A press starts exactly from the hovered sub-pane, not from a new
+        // frontmost-window lookup (the old click-what-you-see bug).
+        assert_eq!(
+            drag_from_hover(anchor, Some(pane)),
+            Drag::New {
+                anchor,
+                window: Some(pane)
+            }
+        );
+        // With nothing highlighted a fresh freehand drag starts cleanly.
+        assert_eq!(
+            drag_from_hover(anchor, None),
+            Drag::New {
+                anchor,
+                window: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_widened_hover_depth_is_used_for_the_click() {
+        // Option/Tab widened the highlight to the window after the pointer
+        // was already inside a pane; `mouse_up` must keep the widened rect.
+        let expected = Rect::new(100.0, 100.0, 600.0, 400.0);
+        let drag = drag_from_hover(Point::new(320.0, 180.0), Some(expected));
+        match drag {
+            Drag::New { window, .. } => assert_eq!(window, Some(expected)),
+            other => panic!("unexpected drag {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_first_frame_hover_is_the_innermost_candidate() {
+        let window = WindowInfo {
+            id: 7,
+            bounds: Rect::new(100.0, 100.0, 600.0, 400.0),
+            layer: 0,
+            alpha: 1.0,
+            owner_pid: 100,
+            owner: "App".into(),
+            title: String::new(),
+        };
+        let pane = Rect::new(300.0, 150.0, 200.0, 100.0);
+        let mut index = AutoSelectIndex::new(
+            vec![window.clone()],
+            vec![Rect::new(0.0, 0.0, 1000.0, 800.0)],
+        );
+        let mut regions = HashMap::new();
+        regions.insert(window.id, vec![pane]);
+        index.merge_sub_regions(regions);
+        let pointer = Point::new(320.0, 180.0);
+        // The very first frame (no previous anchor, depth 0) already lands
+        // on the sub-pane: no mouse movement is needed for the target.
+        let first = hover_target(&index, pointer, None, 0);
+        assert_eq!(first.rect, Some(pane));
+        assert_eq!(first.window_id, Some(window.id));
+        assert_eq!(first.depth, 0);
+        // A widened depth survives a sub-pixel move inside the same pane...
+        let widened = hover_target(&index, pointer, first.anchor, 1);
+        assert_eq!(widened.rect, Some(window.bounds));
+        assert_eq!(widened.depth, 1);
+        // ...and resets as soon as the pointer enters another pane.
+        let moved = hover_target(
+            &index,
+            Point::new(500.0, 180.0),
+            widened.anchor,
+            widened.depth,
+        );
+        assert_eq!(moved.depth, 0);
+        assert_eq!(moved.rect, Some(window.bounds));
     }
 }
