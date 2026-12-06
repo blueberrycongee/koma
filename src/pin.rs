@@ -13,10 +13,11 @@
 //! - the temp PNG is deleted as soon as the bitmap is decoded, and closing
 //!   the panel terminates the process: zero residue.
 //!
-//! Interaction is WeChat's: drag anywhere, scroll/pinch to zoom around the
-//! cursor (20 %–400 %), a short-lived percentage badge, `⌘C`/`⌘S`/`⌘0`/`Esc`
-//! and a native context menu with copy, save, temp-path, local OCR,
-//! opacity and close.
+//! Interaction is WeChat's: drag anywhere, resize from the rim (all eight
+//! edges and corners, aspect locked, like a native window), scroll/pinch to
+//! zoom around the cursor (20 %–400 %), `⌘+`/`⌘-` zoom in 10 % steps, a
+//! short-lived percentage badge, `⌘C`/`⌘S`/`⌘0`/`Esc` and a native context
+//! menu with copy, save, temp-path, local OCR, opacity and close.
 
 use std::{
     cell::{Cell, RefCell},
@@ -25,21 +26,25 @@ use std::{
 };
 
 use nsh_platform_macos::objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, ProtocolObject, Sel},
     sel,
 };
 use nsh_platform_macos::objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSCursor, NSEvent,
-    NSEventModifierFlags, NSMenu, NSMenuItem, NSPanel, NSStatusWindowLevel, NSView,
-    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSPanel, NSStatusWindowLevel,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowCollectionBehavior, NSWindowDelegate,
+    NSWindowStyleMask,
 };
 use nsh_platform_macos::objc2_foundation::{
     NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
 use objc2_core_foundation::{CFRetained, CFURL, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGImage};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColor, CGColorSpace, CGContext, CGImage,
+    CGImageAlphaInfo, CGImageByteOrderInfo, CGLineCap,
+};
 use objc2_image_io::CGImageSource;
 use objc2_quartz_core::{
     CALayer, CATextLayer, kCAAlignmentCenter, kCAFilterLinear, kCAFilterNearest, kCAGravityResize,
@@ -47,7 +52,8 @@ use objc2_quartz_core::{
 
 use crate::ca::{NoAnimations, disable_implicit_actions, set_layer_image};
 use crate::geometry::{
-    PIN_MAX_SCALE, PIN_MIN_SCALE, Point, Rect, keep_visible, pin_scroll_scale, pin_zoom,
+    CursorKind, Handle, PIN_MAX_SCALE, PIN_MIN_SCALE, PIN_RESIZE_EDGE, Point, Rect, keep_visible,
+    pin_edge_hit, pin_resize_from_handle, pin_scroll_scale, pin_zoom,
 };
 use crate::{ocr_app, output, screens};
 
@@ -62,6 +68,23 @@ const BADGE_MIN_WIDTH: f64 = 62.0;
 const BORDER_ALPHA: f64 = 0.14;
 /// 50 % is translucent enough to see through, still readable.
 const TRANSLUCENT_ALPHA: f64 = 0.55;
+/// `⌘+`/`⌘-` zoom one notch of 10 % per press.
+const KEY_ZOOM_STEP: f64 = 1.1;
+
+/// What a press on the pin started: moving the whole image, or resizing it
+/// from one of its eight edges/corners.
+#[derive(Clone, Copy, Debug)]
+enum Drag {
+    Move {
+        start: Rect,
+        anchor: Point,
+    },
+    Resize {
+        natural: Rect,
+        start: Rect,
+        handle: Handle,
+    },
+}
 
 thread_local! {
     /// The one pin of this process.
@@ -142,6 +165,17 @@ impl Pin {
         self.apply_frame(frame);
         self.view.show_badge(&format!("{:.0}%", scale * 100.0));
         log::debug!("pin: zoom {:.0}%", scale * 100.0);
+    }
+
+    /// Zooms by `factor` around the pin's centre (`⌘+`/`⌘-`): the shortcut
+    /// counterpart of `⌘0`, so the frame stays where it is.
+    fn zoom_by(&self, factor: f64) {
+        let target = (self.scale.get() * factor).clamp(PIN_MIN_SCALE, PIN_MAX_SCALE);
+        if (target - self.scale.get()).abs() < 1e-9 {
+            self.view.show_badge(&format!("{:.0}%", target * 100.0));
+            return;
+        }
+        self.zoom_to(target, self.frame.get().center());
     }
 
     fn reset_zoom(&self) {
@@ -233,7 +267,16 @@ struct PinViewIvars {
     badge_text: RefCell<String>,
     /// The badge's current width; grows for longer confirmations.
     badge_width: Cell<f64>,
-    drag: Cell<Option<(Rect, Point)>>,
+    /// What the current press is doing; `None` between gestures.
+    drag: Cell<Option<Drag>>,
+    /// One tracking area over the whole image: it is what delivers
+    /// `mouseMoved:` (and so the resize cursors) while the pin is not the
+    /// key window.
+    tracking: RefCell<Option<Retained<NSTrackingArea>>>,
+    /// The two diagonal resize arrows, drawn once (AppKit has no public
+    /// diagonal resize cursor before macOS 15).
+    diagonal_down: Retained<NSCursor>,
+    diagonal_up: Retained<NSCursor>,
     primary_height: Cell<f64>,
     /// The image pointed at by `root.contents` and the last laid-out size:
     /// dragging the panel must not re-submit the bitmap or the badge frames.
@@ -270,43 +313,129 @@ define_class!(
             self.refresh();
         }
 
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            // SAFETY: NSView's own implementation, on the main thread.
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            if let Some(old) = self.ivars().tracking.borrow_mut().take() {
+                self.removeTrackingArea(&old);
+            }
+            // `ActiveAlways` is what makes the cursors change over this
+            // non-activating panel; `InVisibleRect` follows every resize.
+            let options = NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect;
+            // SAFETY: the view is the area's owner and outlives it.
+            let area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(
+                    NSTrackingArea::alloc(),
+                    self.bounds(),
+                    options,
+                    Some(AsRef::<AnyObject>::as_ref(self)),
+                    None,
+                )
+            };
+            self.addTrackingArea(&area);
+            *self.ivars().tracking.borrow_mut() = Some(area);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, _event: &NSEvent) {
+            self.update_cursor();
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.update_cursor();
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            // A drag that leaves the image keeps its cursor until the
+            // button is released; otherwise the pointer is back to normal.
+            if self.ivars().drag.get().is_none() {
+                NSCursor::arrowCursor().set();
+            }
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
             let pin = self.pin();
             // A gesture starts here: refresh the cached screen so a pin
             // dragged to another display is kept visible on the right one.
             pin.refresh_bounds();
-            self.ivars()
-                .drag
-                .set(Some((pin.frame.get(), self.screen_point())));
+            let start = pin.frame.get();
+            let drag = match self.resize_handle() {
+                Some(handle) => Drag::Resize {
+                    natural: pin.natural,
+                    start,
+                    handle,
+                },
+                None => Drag::Move {
+                    start,
+                    anchor: self.screen_point(),
+                },
+            };
+            self.ivars().drag.set(Some(drag));
+            log::debug!("pin: press {drag:?}");
             // A non-activating panel becomes key on click without stealing
             // the user's frontmost app; then ⌘C/⌘S/⌘0/Esc work here.
             if let Some(window) = self.window() {
                 window.makeKeyWindow();
                 window.makeFirstResponder(Some(self));
             }
-            NSCursor::closedHandCursor().set();
+            self.update_cursor();
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, _event: &NSEvent) {
-            let Some((start, anchor)) = self.ivars().drag.get() else {
+            let Some(drag) = self.ivars().drag.get() else {
                 return;
             };
             let now = self.screen_point();
-            let frame = Rect::new(
-                start.x + (now.x - anchor.x),
-                start.y + (now.y - anchor.y),
-                start.w,
-                start.h,
-            );
-            self.pin().apply_frame(frame);
+            match drag {
+                Drag::Move { start, anchor } => {
+                    let frame = Rect::new(
+                        start.x + (now.x - anchor.x),
+                        start.y + (now.y - anchor.y),
+                        start.w,
+                        start.h,
+                    );
+                    self.pin().apply_frame(frame);
+                }
+                Drag::Resize {
+                    natural,
+                    start,
+                    handle,
+                } => {
+                    let pin = self.pin();
+                    let (frame, scale) = pin_resize_from_handle(natural, start, handle, now);
+                    pin.scale.set(scale);
+                    pin.apply_frame(frame);
+                    // The readout follows the corner; its timer is started
+                    // on mouse-up so it fades after the drag, not during it.
+                    self.set_badge(&format!("{:.0}%", scale * 100.0));
+                }
+            }
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, _event: &NSEvent) {
+            if let Some(Drag::Resize { handle, .. }) = self.ivars().drag.get() {
+                // The percentage stays for a beat after the drag, exactly
+                // like a scroll or pinch gesture's does.
+                self.restart_badge_timer();
+                let pin = self.pin();
+                log::info!(
+                    "pin: resize {handle:?} to {:.0}% ({}x{} pt)",
+                    pin.scale.get() * 100.0,
+                    pin.frame.get().w.round(),
+                    pin.frame.get().h.round()
+                );
+            }
             self.ivars().drag.set(None);
-            NSCursor::openHandCursor().set();
+            self.update_cursor();
         }
 
         #[unsafe(method(scrollWheel:))]
@@ -342,6 +471,21 @@ define_class!(
                 .modifierFlags()
                 .contains(NSEventModifierFlags::Command);
             let pin = self.pin();
+            if cmd {
+                // Zoom in 10 % steps: `+`/`=` and the keypad plus grow,
+                // `-`/`_` and the keypad minus shrink. The characters are
+                // read ignoring modifiers so every keyboard layout and the
+                // keypad work without a table of key codes.
+                let characters = event
+                    .charactersIgnoringModifiers()
+                    .map(|text| text.to_string())
+                    .unwrap_or_default();
+                match characters.as_str() {
+                    "+" | "=" => return pin.zoom_by(KEY_ZOOM_STEP),
+                    "-" | "_" => return pin.zoom_by(1.0 / KEY_ZOOM_STEP),
+                    _ => {}
+                }
+            }
             // Esc anywhere; the rest with Command held (`keyCode` 53 is Esc,
             // 8 = C, 1 = S, 29 = 0, 13 = W).
             match event.keyCode() {
@@ -420,6 +564,9 @@ impl PinView {
             badge_text: RefCell::new(String::new()),
             badge_width: Cell::new(0.0),
             drag: Cell::new(None),
+            tracking: RefCell::new(None),
+            diagonal_down: diagonal_cursor(true),
+            diagonal_up: diagonal_cursor(false),
             primary_height: Cell::new(primary_height),
             image: Cell::new(0),
             root_size: Cell::new((0.0, 0.0)),
@@ -456,6 +603,58 @@ impl PinView {
     fn screen_point(&self) -> Point {
         let p = NSEvent::mouseLocation();
         Point::new(p.x, self.ivars().primary_height.get() - p.y)
+    }
+
+    /// The pointer in the pin's own top-left points, with the frame those
+    /// points are measured against.
+    fn pointer_in_pin(&self) -> (Point, Rect) {
+        let frame = self.pin().frame.get();
+        let pointer = self.screen_point();
+        (Point::new(pointer.x - frame.x, pointer.y - frame.y), frame)
+    }
+
+    /// The resize handle under the pointer, in the pin's own top-left
+    /// points; `None` means a press moves the pin.
+    fn resize_handle(&self) -> Option<Handle> {
+        let (local, frame) = self.pointer_in_pin();
+        pin_edge_hit((frame.w, frame.h), local, PIN_RESIZE_EDGE)
+    }
+
+    /// The cursor an edge or corner shows: the system's for the four
+    /// edges, the drawn diagonal arrows for the four corners.
+    #[allow(deprecated)] // The newer diagonal cursors need macOS 15.
+    fn resize_cursor(&self, handle: Handle) -> Retained<NSCursor> {
+        match handle.cursor_kind() {
+            CursorKind::ResizeHorizontal => NSCursor::resizeLeftRightCursor(),
+            CursorKind::ResizeVertical => NSCursor::resizeUpDownCursor(),
+            CursorKind::ResizeDiagonalDown => self.ivars().diagonal_down.clone(),
+            CursorKind::ResizeDiagonalUp => self.ivars().diagonal_up.clone(),
+        }
+    }
+
+    /// Points the cursor at what the pointer would do here: resize from a
+    /// rim (or keep resizing during a drag), grab and move from the image.
+    fn update_cursor(&self) {
+        match self.ivars().drag.get() {
+            Some(Drag::Move { .. }) => NSCursor::closedHandCursor().set(),
+            Some(Drag::Resize { handle, .. }) => self.resize_cursor(handle).set(),
+            None => {
+                let (local, frame) = self.pointer_in_pin();
+                let outside =
+                    local.x < 0.0 || local.x > frame.w || local.y < 0.0 || local.y > frame.h;
+                if outside {
+                    // The button came up outside the pin: do not leave a
+                    // hand or resize arrow behind on the desktop.
+                    NSCursor::arrowCursor().set();
+                } else if let Some(handle) =
+                    pin_edge_hit((frame.w, frame.h), local, PIN_RESIZE_EDGE)
+                {
+                    self.resize_cursor(handle).set();
+                } else {
+                    NSCursor::openHandCursor().set();
+                }
+            }
+        }
     }
 
     /// Points the layer tree at the pin's bitmap and lays the badge out.
@@ -529,13 +728,24 @@ impl PinView {
 
     /// Shows "125%" (or "已复制") for a moment, then hides it.
     fn show_badge(&self, text: &str) {
+        self.set_badge(text);
+        self.restart_badge_timer();
+    }
+
+    /// Puts `text` in the badge and makes it visible, without touching the
+    /// auto-hide timer: a resize drag updates the percentage every frame
+    /// and only starts the fade when the button is released. Setting the
+    /// same text again is a no-op, so a slow drag does not re-lay out
+    /// CoreText sixty times a second.
+    fn set_badge(&self, text: &str) {
         let ivars = self.ivars();
+        if !ivars.badge.isHidden() && *ivars.badge_text.borrow() == text {
+            return;
+        }
         let _no_animations = NoAnimations::new();
         self.layout_badge(badge_width(text));
         ivars.badge_bg.setHidden(false);
         ivars.badge.setHidden(false);
-        // Re-setting the same percentage restarts CoreText for nothing;
-        // trackpad zoom sends dozens of events per gesture.
         if *ivars.badge_text.borrow() != text {
             let string = NSString::from_str(text);
             // SAFETY: CATextLayer accepts an NSString and retains it.
@@ -546,6 +756,11 @@ impl PinView {
             };
             *ivars.badge_text.borrow_mut() = text.to_owned();
         }
+    }
+
+    /// Starts the 0.9 s countdown that hides the badge.
+    fn restart_badge_timer(&self) {
+        let ivars = self.ivars();
         if let Some(timer) = ivars.badge_timer.borrow_mut().take() {
             timer.invalidate();
         }
@@ -772,6 +987,92 @@ fn badge_width(text: &str) -> f64 {
     (content + 18.0).max(BADGE_MIN_WIDTH)
 }
 
+/// The segments of a double-headed arrow pointing from `a` to `b`: the
+/// shaft plus two short barbs at each tip. Coordinates are bitmap pixels.
+fn diagonal_arrow_segments(
+    a: (f64, f64),
+    b: (f64, f64),
+    head: f64,
+    spread: f64,
+) -> Vec<((f64, f64), (f64, f64))> {
+    let mut segments = vec![(a, b)];
+    for (tip, other) in [(a, b), (b, a)] {
+        let dx = other.0 - tip.0;
+        let dy = other.1 - tip.1;
+        let len = (dx * dx + dy * dy).sqrt().max(1e-9);
+        let (ux, uy) = (dx / len, dy / len);
+        for sign in [-1.0_f64, 1.0] {
+            let (sin, cos) = (spread.sin() * sign, spread.cos());
+            let (rx, ry) = (ux * cos - uy * sin, ux * sin + uy * cos);
+            segments.push((tip, (tip.0 + rx * head, tip.1 + ry * head)));
+        }
+    }
+    segments
+}
+
+/// A 16 × 16 diagonal resize cursor drawn at 2×.
+///
+/// AppKit's own diagonal resize cursor only arrived in macOS 15 and the
+/// older `_windowResize…Cursor` selectors are private, so the two corner
+/// handles get a small double-headed arrow of our own: a black shaft with
+/// a white halo, the recipe the system cursors use, so it reads on light
+/// and dark screenshots alike. `descending` draws the north-west ↔
+/// south-east diagonal (screen top-left to bottom-right).
+#[allow(deprecated)] // The newer diagonal cursors need macOS 15.
+fn diagonal_cursor(descending: bool) -> Retained<NSCursor> {
+    const PT: f64 = 16.0;
+    const PX: usize = 32;
+    let margin = 4.0;
+    let far = PX as f64 - margin;
+    let (a, b) = if descending {
+        // CoreGraphics is y-up, so the screen's top-left is (margin, far).
+        ((margin, far), (far, margin))
+    } else {
+        ((far, far), (margin, margin))
+    };
+    let segments = diagonal_arrow_segments(a, b, 6.5, std::f64::consts::FRAC_PI_4);
+    let space = CGColorSpace::new_device_rgb();
+    // SAFETY: a fresh RGBA bitmap CoreGraphics allocates for us (null data
+    // pointer) and plain line drawing into it.
+    let context = unsafe {
+        space.as_ref().and_then(|space| {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                PX,
+                PX,
+                8,
+                PX * 4,
+                Some(space),
+                CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+            )
+        })
+    };
+    let Some(context) = context else {
+        // No bitmap: a safe horizontal arrow still says "resize".
+        return NSCursor::resizeLeftRightCursor();
+    };
+    // The white halo first, the black shaft over it.
+    for (width, color) in [
+        (5.0, CGColor::new_generic_rgb(1.0, 1.0, 1.0, 1.0)),
+        (2.5, CGColor::new_generic_rgb(0.0, 0.0, 0.0, 1.0)),
+    ] {
+        CGContext::set_stroke_color_with_color(Some(&context), Some(&color));
+        CGContext::set_line_width(Some(&context), width);
+        CGContext::set_line_cap(Some(&context), CGLineCap::Round);
+        for (start, end) in &segments {
+            CGContext::move_to_point(Some(&context), start.0, start.1);
+            CGContext::add_line_to_point(Some(&context), end.0, end.1);
+            CGContext::stroke_path(Some(&context));
+        }
+    }
+    let Some(image) = CGBitmapContextCreateImage(Some(&context)) else {
+        return NSCursor::resizeLeftRightCursor();
+    };
+    let image = NSImage::initWithCGImage_size(NSImage::alloc(), &image, NSSize::new(PT, PT));
+    // The arrow's middle is the hot spot, so the grip is where it points.
+    NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, NSPoint::new(PT / 2.0, PT / 2.0))
+}
+
 fn screen_bounds_at(point: Point) -> Rect {
     let set = screens::screen_set();
     set.screen_at(point)
@@ -811,18 +1112,42 @@ fn run_pin_perf(pin: &Pin) {
     }
     pin.scale.set(original);
     pin.apply_frame(base);
+    // The rim drag runs the same per-frame recipe a corner drag does:
+    // aspect-locked geometry, the panel frame and the percentage badge.
+    let mut resize = Vec::with_capacity(200);
+    for i in 0..200 {
+        let pointer = Point::new(
+            base.right() + i as f64 * 0.6,
+            base.bottom() + i as f64 * 0.45,
+        );
+        let started = std::time::Instant::now();
+        let (frame, scale) = pin_resize_from_handle(pin.natural, base, Handle::SouthEast, pointer);
+        pin.scale.set(scale);
+        pin.apply_frame(frame);
+        pin.view.set_badge(&format!("{:.0}%", scale * 100.0));
+        resize.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    pin.scale.set(original);
+    pin.apply_frame(base);
     let (drag_median, drag_p99) = stats_ms(&mut drag);
     let (zoom_median, zoom_p99) = stats_ms(&mut zoom);
+    let (resize_median, resize_p99) = stats_ms(&mut resize);
     log::info!("pin perf: drag median {drag_median:.3} ms   p99 {drag_p99:.3} ms");
     log::info!("pin perf: zoom median {zoom_median:.3} ms   p99 {zoom_p99:.3} ms");
-    let ok = drag_median < 1.0 && zoom_median < 1.0 && drag_p99 < 8.3 && zoom_p99 < 8.3;
+    log::info!("pin perf: resize median {resize_median:.3} ms   p99 {resize_p99:.3} ms");
+    let ok = drag_median < 1.0
+        && zoom_median < 1.0
+        && resize_median < 1.0
+        && drag_p99 < 8.3
+        && zoom_p99 < 8.3
+        && resize_p99 < 8.3;
     if ok {
         log::info!(
-            "pin perf: PASS (drag {drag_median:.3}/{drag_p99:.3} ms, zoom {zoom_median:.3}/{zoom_p99:.3} ms)"
+            "pin perf: PASS (drag {drag_median:.3}/{drag_p99:.3} ms, zoom {zoom_median:.3}/{zoom_p99:.3} ms, resize {resize_median:.3}/{resize_p99:.3} ms)"
         );
     } else {
         log::error!(
-            "pin perf: FAIL (drag {drag_median:.3}/{drag_p99:.3} ms, zoom {zoom_median:.3}/{zoom_p99:.3} ms; budget 1.0 / 8.3 ms)"
+            "pin perf: FAIL (drag {drag_median:.3}/{drag_p99:.3} ms, zoom {zoom_median:.3}/{zoom_p99:.3} ms, resize {resize_median:.3}/{resize_p99:.3} ms; budget 1.0 / 8.3 ms)"
         );
     }
     if !ok {
@@ -916,6 +1241,9 @@ pub fn run_pin(argv: &[String]) -> std::process::ExitCode {
     );
     panel.setBecomesKeyOnlyIfNeeded(false);
     panel.setHidesOnDeactivate(false);
+    // Tracking-area mouse moves only reach a view whose window accepts
+    // them; the resize cursors depend on that while the pin is inactive.
+    panel.setAcceptsMouseMovedEvents(true);
     // SAFETY: koma keeps the panel alive for the process' lifetime.
     unsafe { panel.setReleasedWhenClosed(false) };
     panel.setMovable(false);
@@ -1072,6 +1400,29 @@ mod tests {
         assert_eq!(badge_width("已复制"), BADGE_MIN_WIDTH);
         // "已复制路径" is longer: the capsule grows instead of clipping.
         assert!(badge_width("已复制路径") > BADGE_MIN_WIDTH);
+    }
+
+    #[test]
+    fn the_diagonal_cursor_arrow_stays_inside_its_bitmap() {
+        // Both diagonals: a 32 px bitmap, tips 4 px from the corners.
+        for (a, b) in [((4.0, 28.0), (28.0, 4.0)), ((28.0, 28.0), (4.0, 4.0))] {
+            let segments = diagonal_arrow_segments(a, b, 6.5, std::f64::consts::FRAC_PI_4);
+            assert_eq!(segments.len(), 5, "a shaft and two barbs per tip");
+            assert_eq!(segments[0], (a, b));
+            for (start, end) in segments.iter().copied() {
+                let len = ((end.0 - start.0).powi(2) + (end.1 - start.1).powi(2)).sqrt();
+                assert!(len > 0.5, "a zero-length stroke would not draw");
+                for (x, y) in [start, end] {
+                    assert!((0.0..=32.0).contains(&x), "x {x} escaped the bitmap");
+                    assert!((0.0..=32.0).contains(&y), "y {y} escaped the bitmap");
+                }
+            }
+            // The four barbs are all as long as the head asked for.
+            for (start, end) in &segments[1..] {
+                let len = ((end.0 - start.0).powi(2) + (end.1 - start.1).powi(2)).sqrt();
+                assert!((len - 6.5).abs() < 1e-6, "barb {len}");
+            }
+        }
     }
 
     #[test]

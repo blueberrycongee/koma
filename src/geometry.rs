@@ -697,6 +697,120 @@ pub fn pin_scale(natural: Rect, frame: Rect) -> f64 {
     (frame.w / natural.w).clamp(PIN_MIN_SCALE, PIN_MAX_SCALE)
 }
 
+/// The thickness of a pin's resize rim: the outermost points of the image
+/// start a window-style resize, the middle drags the pin.
+pub const PIN_RESIZE_EDGE: f64 = 8.0;
+/// A pin never shrinks below this many points on either side; smaller and
+/// the resize rim would swallow the whole image.
+pub const PIN_MIN_SIZE: f64 = 24.0;
+
+/// The handle a pointer at `local_top_left` (points from the pin's
+/// top-left corner) grabs.
+///
+/// The rim is `edge` thick, capped at a quarter of the pin's shorter side
+/// so even a small pin keeps a middle to drag. Corners win over edges;
+/// `None` means the pointer is over the image and a press moves the pin.
+/// Points outside the image belong to whatever is under the pin.
+pub fn pin_edge_hit(size: (f64, f64), local_top_left: Point, edge: f64) -> Option<Handle> {
+    let (w, h) = size;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let p = local_top_left;
+    if p.x < 0.0 || p.x > w || p.y < 0.0 || p.y > h {
+        return None;
+    }
+    let e = edge.max(0.0).min(w.min(h) * 0.25);
+    let left = p.x <= e;
+    let right = p.x >= w - e;
+    let top = p.y <= e;
+    let bottom = p.y >= h - e;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(Handle::NorthWest),
+        (_, true, true, _) => Some(Handle::NorthEast),
+        (_, true, _, true) => Some(Handle::SouthEast),
+        (true, _, _, true) => Some(Handle::SouthWest),
+        (true, _, _, _) => Some(Handle::West),
+        (_, true, _, _) => Some(Handle::East),
+        (_, _, true, _) => Some(Handle::North),
+        (_, _, _, true) => Some(Handle::South),
+        _ => None,
+    }
+}
+
+/// Resizes a pin by dragging `handle` to `pointer_global` (top-left global
+/// points), the way dragging a window's edge or corner behaves.
+///
+/// The bitmap's aspect ratio is preserved (a screenshot is never squashed)
+/// and the opposite edge or corner is the anchor: it does not move, so the
+/// pin grows away from it. Of a corner's two axes the one the hand pulled
+/// harder wins, which keeps the grabbed corner under the pointer. The
+/// scale is clamped to [`PIN_MIN_SCALE`] ..= [`PIN_MAX_SCALE`] and never
+/// makes the frame smaller than [`PIN_MIN_SIZE`] on either side.
+pub fn pin_resize_from_handle(
+    natural: Rect,
+    start_frame: Rect,
+    handle: Handle,
+    pointer_global: Point,
+) -> (Rect, f64) {
+    let start_scale = if natural.w > 0.0 {
+        start_frame.w / natural.w
+    } else {
+        1.0
+    };
+    // The pointer's pull along each axis, in scale units: moving the east
+    // edge 60 pt on a 400 pt image is +15 %.
+    let dx_scale = if natural.w > 0.0 && (handle.moves_left() || handle.moves_right()) {
+        let dx = if handle.moves_right() {
+            pointer_global.x - start_frame.right()
+        } else {
+            start_frame.x - pointer_global.x
+        };
+        dx / natural.w
+    } else {
+        0.0
+    };
+    let dy_scale = if natural.h > 0.0 && (handle.moves_top() || handle.moves_bottom()) {
+        let dy = if handle.moves_bottom() {
+            pointer_global.y - start_frame.bottom()
+        } else {
+            start_frame.y - pointer_global.y
+        };
+        dy / natural.h
+    } else {
+        0.0
+    };
+    let delta = if dx_scale.abs() >= dy_scale.abs() {
+        dx_scale
+    } else {
+        dy_scale
+    };
+    // 20 % is the floor, but a very thin bitmap needs more scale to keep
+    // 24 pt on its short side.
+    let mut min_scale = PIN_MIN_SCALE;
+    if natural.w > 0.0 {
+        min_scale = min_scale.max(PIN_MIN_SIZE / natural.w);
+    }
+    if natural.h > 0.0 {
+        min_scale = min_scale.max(PIN_MIN_SIZE / natural.h);
+    }
+    let scale = (start_scale + delta).clamp(min_scale.min(PIN_MAX_SCALE), PIN_MAX_SCALE);
+    let w = natural.w * scale;
+    let h = natural.h * scale;
+    // The edge or corner opposite the handle is the anchor.
+    let (x, y) = match handle {
+        Handle::SouthEast => (start_frame.x, start_frame.y),
+        Handle::NorthWest => (start_frame.right() - w, start_frame.bottom() - h),
+        Handle::NorthEast => (start_frame.x, start_frame.bottom() - h),
+        Handle::SouthWest => (start_frame.right() - w, start_frame.y),
+        Handle::East => (start_frame.x, start_frame.center().y - h / 2.0),
+        Handle::West => (start_frame.right() - w, start_frame.center().y - h / 2.0),
+        Handle::South => (start_frame.center().x - w / 2.0, start_frame.y),
+        Handle::North => (start_frame.center().x - w / 2.0, start_frame.bottom() - h),
+    };
+    (Rect::new(x, y, w, h), scale)
+}
+
 /// Nudges `frame` so at least `min_visible` points of it stay inside
 /// `bounds` (a pin dragged or zoomed off the screen would otherwise be
 /// unreachable).
@@ -1179,5 +1293,183 @@ mod tests {
         assert!(kept.y <= bounds.bottom() - 40.0);
         let inside = Rect::new(100.0, 100.0, 200.0, 200.0);
         assert_eq!(keep_visible(inside, bounds, 40.0), inside);
+    }
+
+    #[test]
+    fn a_pin_rim_grabs_its_edge_and_its_corners() {
+        let size = (400.0, 300.0);
+        let edge = PIN_RESIZE_EDGE;
+        // Corners win over the two edges they sit on.
+        let corners = [
+            (Point::new(0.0, 0.0), Handle::NorthWest),
+            (Point::new(400.0, 0.0), Handle::NorthEast),
+            (Point::new(400.0, 300.0), Handle::SouthEast),
+            (Point::new(0.0, 300.0), Handle::SouthWest),
+        ];
+        for (point, handle) in corners {
+            assert_eq!(pin_edge_hit(size, point, edge), Some(handle), "{point:?}");
+        }
+        let sides = [
+            (Point::new(200.0, 0.0), Handle::North),
+            (Point::new(200.0, 300.0), Handle::South),
+            (Point::new(0.0, 150.0), Handle::West),
+            (Point::new(400.0, 150.0), Handle::East),
+            (Point::new(200.0, 3.0), Handle::North),
+            (Point::new(396.0, 150.0), Handle::East),
+        ];
+        for (point, handle) in sides {
+            assert_eq!(pin_edge_hit(size, point, edge), Some(handle), "{point:?}");
+        }
+        // The image itself moves the pin.
+        assert_eq!(pin_edge_hit(size, Point::new(200.0, 150.0), edge), None);
+        assert_eq!(pin_edge_hit(size, Point::new(200.0, 9.0), edge), None);
+        assert_eq!(pin_edge_hit(size, Point::new(9.0, 150.0), edge), None);
+        // A point outside the image is not ours.
+        assert_eq!(pin_edge_hit(size, Point::new(430.0, 150.0), edge), None);
+        assert_eq!(pin_edge_hit(size, Point::new(-1.0, 150.0), edge), None);
+        assert_eq!(
+            pin_edge_hit((0.0, 100.0), Point::new(0.0, 50.0), edge),
+            None
+        );
+    }
+
+    #[test]
+    fn a_small_pin_keeps_a_centre_to_drag() {
+        // On a 24 pt pin an 8 pt rim would leave nothing; a quarter of the
+        // short side each keeps the middle half draggable.
+        let size = (24.0, 24.0);
+        assert_eq!(
+            pin_edge_hit(size, Point::new(1.0, 1.0), PIN_RESIZE_EDGE),
+            Some(Handle::NorthWest)
+        );
+        assert_eq!(
+            pin_edge_hit(size, Point::new(23.0, 12.0), PIN_RESIZE_EDGE),
+            Some(Handle::East)
+        );
+        assert_eq!(
+            pin_edge_hit(size, Point::new(12.0, 12.0), PIN_RESIZE_EDGE),
+            None
+        );
+        assert_eq!(
+            pin_edge_hit(size, Point::new(7.0, 12.0), PIN_RESIZE_EDGE),
+            None
+        );
+    }
+
+    #[test]
+    fn every_pin_handle_pins_its_opposite_edge_or_corner() {
+        let natural = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let start = Rect::new(100.0, 100.0, 400.0, 300.0);
+        let opposite = |h: Handle| match h {
+            Handle::NorthWest => Handle::SouthEast,
+            Handle::SouthEast => Handle::NorthWest,
+            Handle::NorthEast => Handle::SouthWest,
+            Handle::SouthWest => Handle::NorthEast,
+            Handle::North => Handle::South,
+            Handle::South => Handle::North,
+            Handle::East => Handle::West,
+            Handle::West => Handle::East,
+        };
+        for handle in Handle::ALL {
+            // Pull the grabbed edge/corner 60 x 45 pt outward.
+            let grabbed = handle.center(start);
+            let pointer = Point::new(
+                grabbed.x
+                    + if handle.moves_left() {
+                        -60.0
+                    } else if handle.moves_right() {
+                        60.0
+                    } else {
+                        0.0
+                    },
+                grabbed.y
+                    + if handle.moves_top() {
+                        -45.0
+                    } else if handle.moves_bottom() {
+                        45.0
+                    } else {
+                        0.0
+                    },
+            );
+            let (frame, scale) = pin_resize_from_handle(natural, start, handle, pointer);
+            assert!(scale > 1.0, "{handle:?} pulled outward must grow");
+            approx(frame.w, natural.w * scale);
+            approx(frame.h, natural.h * scale);
+            // Never squashed: the bitmap's shape survives every handle.
+            approx(frame.w / frame.h, natural.w / natural.h);
+            let before = opposite(handle).center(start);
+            let after = opposite(handle).center(frame);
+            approx(after.x, before.x);
+            approx(after.y, before.y);
+        }
+    }
+
+    #[test]
+    fn pin_resize_follows_the_dragged_axis() {
+        let natural = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let start = Rect::new(100.0, 100.0, 400.0, 300.0);
+        // South-east: the north-west corner is the anchor.
+        let (frame, scale) =
+            pin_resize_from_handle(natural, start, Handle::SouthEast, Point::new(600.0, 450.0));
+        approx(scale, 1.25);
+        approx(frame.x, 100.0);
+        approx(frame.y, 100.0);
+        approx(frame.w, 500.0);
+        approx(frame.h, 375.0);
+        // Edges: the opposite edge stays, the centre line keeps its place.
+        let (frame, scale) =
+            pin_resize_from_handle(natural, start, Handle::East, Point::new(560.0, 999.0));
+        approx(scale, 1.15);
+        approx(frame.x, 100.0);
+        approx(frame.center().y, start.center().y);
+        let (frame, scale) =
+            pin_resize_from_handle(natural, start, Handle::West, Point::new(80.0, -50.0));
+        approx(scale, 1.05);
+        approx(frame.right(), start.right());
+        approx(frame.center().y, start.center().y);
+        let (frame, scale) =
+            pin_resize_from_handle(natural, start, Handle::South, Point::new(-99.0, 430.0));
+        approx(scale, 1.1);
+        approx(frame.y, start.y);
+        approx(frame.center().x, start.center().x);
+        let (frame, scale) =
+            pin_resize_from_handle(natural, start, Handle::North, Point::new(999.0, 40.0));
+        approx(scale, 1.2);
+        approx(frame.bottom(), start.bottom());
+        approx(frame.center().x, start.center().x);
+    }
+
+    #[test]
+    fn pin_resize_clamps_scale_and_size() {
+        let natural = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let start = Rect::new(100.0, 100.0, 400.0, 300.0);
+        // A 400 % pull stops at 400 %.
+        let (frame, scale) = pin_resize_from_handle(
+            natural,
+            start,
+            Handle::SouthEast,
+            Point::new(9000.0, 9000.0),
+        );
+        assert_eq!(scale, PIN_MAX_SCALE);
+        approx(frame.w, 1600.0);
+        approx(frame.h, 1200.0);
+        approx(frame.x, 100.0);
+        approx(frame.y, 100.0);
+        // Shrinking past the anchor stops at 20 % (still 80 x 60 pt).
+        let (frame, scale) =
+            pin_resize_from_handle(natural, start, Handle::SouthEast, Point::new(100.0, 100.0));
+        assert_eq!(scale, PIN_MIN_SCALE);
+        approx(frame.w, 80.0);
+        approx(frame.h, 60.0);
+        approx(frame.x, 100.0);
+        approx(frame.y, 100.0);
+        // A 40 pt tall strip would be 8 pt at 20 %: the 24 pt floor wins.
+        let strip = Rect::new(0.0, 0.0, 400.0, 40.0);
+        let start = Rect::new(100.0, 100.0, 400.0, 40.0);
+        let (frame, scale) =
+            pin_resize_from_handle(strip, start, Handle::South, Point::new(300.0, 100.0));
+        approx(scale, 0.6);
+        approx(frame.h, PIN_MIN_SIZE);
+        approx(frame.y, start.y);
     }
 }
