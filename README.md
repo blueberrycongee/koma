@@ -169,9 +169,10 @@ with it when it exits.
   the selection is made.
 - **Actions** — Copy (PNG + TIFF on the pasteboard), Save (`NSSavePanel`),
   Temp (write `/tmp/koma/koma-YYYYMMDD-HHMMSS.png` and copy its absolute
-  path), Cancel. The bar itself is a pale 40 pt frosted capsule of 15 AppKit
-  SF Symbols: no image assets, sharp at every Retina scale, with the system's
-  own tooltips naming each action and its key.
+  path), Cancel. The bar itself is a pale 40 pt frosted capsule of 15 glyphs
+  drawn as vectors (`src/sf_icon.rs`): one 1.45 pt round-capped stroke, no
+  image assets, sharp at every Retina scale. Resting on a button for 150 ms
+  raises a small capsule naming the action and its key.
 
 ### Annotations
 

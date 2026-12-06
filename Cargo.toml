@@ -135,6 +135,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSLayoutConstraint",
   "NSMenu",
   "NSMenuItem",
+  # The toolbar's hover capsule (`src/tooltip.rs`): a borderless,
+  # non-activating panel four levels above the overlay.
+  "NSPanel",
   "NSParagraphStyle",
   "NSPasteboard",
   "NSPasteboardItem",

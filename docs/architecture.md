@@ -330,12 +330,10 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape>, draft: Option<Shape> 
 非激活），内容用 Rust 组件：
 
 `[矩形] [椭圆] [箭头] [画笔] [文字] [马赛克] | [Pin] [长图] [OCR] [临时] |
-[撤销] [重做] [保存] [取消] [复制]` —— 15 个 AppKit SF Symbols（`rectangle`、
-`circle`、`arrow.up.right`、`pencil.tip`、`character`、`checkerboard.rectangle`、
-`pin`、`rectangle.expand.vertical`、`text.viewfinder`、`link`、`arrow.uturn.backward`、
-`arrow.uturn.forward`、`square.and.arrow.down`、`xmark`、`checkmark`），二级胶囊
-（3 档粗细 + 6 个预设色）在工具激活时展开；悬停出现系统原生 tooltip
-（「矩形 (R)」「滚动长截图 (L)」…）。
+[撤销] [重做] [保存] [取消] [复制]` —— 15 个纯矢量细线图标（`rect`、`ellipse`、
+`arrow`、`pen`、`text`、`mosaic`、`pin`、`scroll`、`ocr`、`temp`、`undo`、
+`redo`、`save`、`cancel`、`copy`；见 8.4），二级胶囊（3 档粗细 + 6 个预设色）
+在工具激活时展开；悬停 150 ms 出现轻量胶囊提示（「矩形  R」「滚动长截图  L」…）。
 
 - **复制**：合成 `CGImage` → `NSImage`/PNG →
   `NSPasteboard.general.clearContents()` + `writeObjects([NSImage])`
@@ -701,10 +699,11 @@ cdhash 每次构建都变，系统会把它当成新 app（重新询问）；正
   10pt 圆角的浅色磨砂胶囊（`rgba(248,249,251,0.95)` + 0.5pt 发丝边），
   `macos_backdrop(Popover, BehindWindow, Active)` 让截图在下面虚化；
   `focusable: false`（不抢 overlay 的键盘、不出现焦点环）。15 个按钮统一
-  30×30pt，图标是 AppKit 的 SF Symbols（`src/sf_icon.rs` 的
-  `koma-sf-icon` 原生组件）：`NSImageSymbolConfiguration` 14.5pt + Medium
-  scale，画进同一块 30×30 canvas，`contentTintColor` 跟随激活/禁用/危险色，
-  `setToolTip:` 给出中文名与快捷键。
+  30×30pt，图标是 `src/sf_icon.rs` 的 `koma-sf-icon` 原生组件：每条
+  `NSBezierPath` 用 1.45 pt 圆头圆角描边（绿勾 1.65 pt），画进同一块
+  30×30 模板 canvas，`contentTintColor` 跟随激活/禁用/危险色。每个图标先按
+  规格画，再在 8× 位图上量出墨迹包围盒、把它的中心平移到 (15,15)，所以
+  15 个图标共用同一条光学中线（2× 实测 |Δ| ≤ 0.5 px）。
   `session` 计算 `toolbar_origin`（下方→上方→选区内部底端），engine 侧
   `ui::pump` 每 8 ms 处理 `OpenToolbar/MoveToolbar/CloseToolbar/
   OpenOverlay/CloseOverlays/Quit`。`WindowRef` 永远只在 engine 线程持有。
@@ -830,7 +829,7 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape> }  // undo/redo
   交给 text view；点击别处也会先确认。`setHorizontallyResizable` + 通知
   观察者让它随输入变宽。
 - 工具栏是浅色磨砂胶囊（516×40pt）：六个标注工具、Pin / 长图 / OCR /
-  临时、撤销 / 重做 / 保存 / 取消 / 复制，图标全部是 SF Symbols（无图片
+  临时、撤销 / 重做 / 保存 / 取消 / 复制，图标全部是手绘矢量细线（无图片
   资产，Retina 矢量）。撤销/重做的可用态由 NSH signal 驱动（主线程写、
   engine 线程读），图标 `contentTintColor` 随之变淡。二级样式条
   （252×36pt，3 档粗细圆点 + 6 个预设色圆点）是第二个 Popup，紧贴工具栏
@@ -838,8 +837,13 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape> }  // undo/redo
 - 图标是 `native("koma-sf-icon")` 子视图：必须同时 `pointer_events: none`
   （NSH 的 picking 用几何，不看 `hitTest:`）和 `hitTest: → nil`（AppKit
   的 dispatch），否则按钮收不到点击；工具按钮的 action 用 `Tool as u8`
-  而不是行内下标（工具栏顺序与 `Tool::ALL` 不同）。native 视图在 tooltip
-  上仍按指针工作，图标逐像素测量后统一落在按钮中线上。
+  而不是行内下标（工具栏顺序与 `Tool::ALL` 不同）。
+- 悬停提示是 `src/tooltip.rs` 的一个共享 `NSPanel`（无边框、非激活、
+  `NSStatusWindowLevel + 4`、`ignoresMouseEvents`、无动画）：图标自己的
+  `NSTrackingArea`（`ActiveAlways`，非激活 popup 里也触发）在 150 ms 后
+  让胶囊上浮，移到相邻按钮时同一轮 runloop 内改字换位（0 ms），离开工具栏
+  立即撤下；`save_now()` / `hide_toolbar()` / 按下 overlay 都会同步
+  `orderOut`。面板在第一次悬停时才创建，之后复用。
 - `Esc` 分层退出：取消文字 → 取消工具 → 清空选区 → 退出 helper。
 - overlay 是**非激活 panel**，但 helper 在创建 overlay 时调用
   `activateIgnoringOtherApps(true)`，并在每次 `mouseDown` 重新激活一次：
@@ -1054,7 +1058,7 @@ JPEG 就刚好填满。
 
 ### 10.3 滚动长截图 → 工具栏闭环
 
-- 选区确认后，工具栏出现滚动长截图图标（tooltip「滚动长截图 (L)」）；`L`
+- 选区确认后，工具栏出现滚动长截图图标（提示「滚动长截图  L」）；`L`
   与点击走同一个 `MainAction::Scroll`。
 - `scroll_now()` 读取选区的全局矩形 `(x, y, w, h)`，spawn 同目录
   `koma-helper --scroll --x … --y … --w … --h …`，随后立刻
@@ -1133,3 +1137,28 @@ Carbon 的当前组合先映射成 `NSMenuItem.keyEquivalent` + `keyEquivalentMo
 | D19 | 滚动截图由 capture helper spawn 后立刻退出 | 冻结帧是最大的一块内存；滚动 helper 只需要选区，不需要整屏 |
 | D20 | 菜单栏图标先 `imageNamed` 再回退路径 | AppKit 的命名查找自动处理 `@2x` 与缓存；开发态仍能显示图标 |
 | D21 | 输出格式在写盘时按扩展名推断，缺省才用配置 | 用户在保存面板里改成 `.png` 时不会被“默认 JPEG”覆盖 |
+
+### 10.8 工具栏细线图标与 150 ms 悬停胶囊（本轮补丁）
+
+工具栏不再用混排的 SF Symbols，改成一套手绘矢量细线（`src/sf_icon.rs`）：
+
+- 15 个 glyph 共用一个 30×30 模板 canvas 和 **1.45 pt** 圆头圆角描边
+  （绿勾 1.65 pt、取景框里的 A 1.3 pt），`NSBezierPath` 纯路径，无图片资产。
+- 每个 glyph 先在 8× 位图上量出墨迹包围盒，把中心平移到 (15,15)；2× 截图
+  实测墨迹包围盒中心与按钮框中心的偏差 15 个全部为 **0.00 px**（门禁
+  ≤ 0.5 px）。`KOMA_ICON_FRAMES=1` 会打印每个图标的屏幕框，
+  `scripts/ink-align.py` 对着截图复测这套几何。
+- 悬停提示换成 `src/tooltip.rs` 的共享 `NSPanel`：无边框、非激活、
+  `NSStatusWindowLevel + 4`、`ignoresMouseEvents`、关闭了窗口动画。图标自己的
+  `NSTrackingArea`（`ActiveAlways`）在指针停留 **150 ms** 后弹出胶囊
+  （`rgba(28,30,34,0.90)`、6 pt 圆角、11.5 pt 白字 + 55% 白快捷键）；
+  实测三次进入为 150.2 / 150.1 / 150.8 ms，相邻按钮切换 0 ms（同一轮
+  runloop 改字换位，120 ms 宽限只用于按钮间 2 pt 缝隙）。离开工具栏、
+  按下 overlay、`hide_toolbar()`、`save_now()` 与 `hide_windows_now()` 都会
+  立即 `orderOut`；面板在第一次悬停时才创建，之后复用（+0.5 MiB 一次，
+  重复悬停不增长，从未悬停时为 0）。
+- 本轮门禁：`cargo fmt --check`、`cargo test`（126 + 24）、
+  `cargo build --release --bins`（koma 自身 0 warning）、
+  `./scripts/perf-probe.sh`（最差中位 0.442 ms / P99 1.934 ms）、
+  `./scripts/measure-memory.sh`（常驻 10.84 MiB / capture 27.70 MiB /
+  pin 19.99 MiB / scroll 4.83 MiB / settings 25.11 MiB，helper 全退出零残留）。

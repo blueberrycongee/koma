@@ -92,9 +92,9 @@ Rust + `objc2` 编写，像素交给 `AppKit`、`CoreGraphics`、`ScreenCaptureK
   靠近屏幕边缘时自动翻转，选区确定后隐藏。
 - **动作** —— 复制（剪贴板同时放 PNG 和 TIFF）、保存（`NSSavePanel`）、
   临时（写入 `/tmp/koma/koma-YYYYMMDD-HHMMSS.png` 并复制绝对路径）、取消。
-  工具栏是一条 40 pt 高的浅色磨砂胶囊，15 个按钮全部用 AppKit 的 SF
-  Symbols：零图片资产、任意 Retina 倍率锐利，悬停时出现系统原生提示，
-  写着中文名和快捷键。
+  工具栏是一条 40 pt 高的浅色磨砂胶囊，15 个图标全部用同一条 1.45 pt
+  圆头矢量细线绘制（`src/sf_icon.rs`）：零图片资产、任意 Retina 倍率锐利；
+  悬停 150 ms 后浮出极轻的胶囊提示，写着中文名和淡灰快捷键。
 
 ### 标注
 

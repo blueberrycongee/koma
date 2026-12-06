@@ -221,6 +221,10 @@ fn hide_windows_now() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    // The hover capsule is one of those windows; drop its bookkeeping too so
+    // a later hover schedules a fresh 150 ms instead of trusting a panel
+    // that is already ordered out.
+    crate::tooltip::hide();
     let app = NSApplication::sharedApplication(mtm);
     let windows = app.windows();
     let mut hidden = 0;
@@ -1308,6 +1312,9 @@ impl Session {
         let mut state = self.state.borrow_mut();
         state.last_pointer = global;
         state.magnifier = false;
+        // A press on the overlay starts a selection, a move, a resize or a
+        // drawing gesture: none of them may leave a hover capsule behind.
+        crate::tooltip::hide();
         let now = Instant::now();
         let double = click_count >= 2
             || state.last_down.is_some_and(|(when, at)| {
@@ -1879,6 +1886,9 @@ impl Session {
     // --- Toolbar ---------------------------------------------------------
 
     fn hide_toolbar_locked(&self, state: &mut State) {
+        // A capsule belongs to a visible toolbar: close it in the same turn
+        // the buttons go away, so it can never float over the overlay.
+        crate::tooltip::hide();
         if state.toolbar_open {
             crate::ui::push(crate::ui::UiCommand::CloseToolbar);
         }
@@ -1994,6 +2004,7 @@ impl Session {
         // `NSStatusWindowLevel` overlay: it would sit over the panel and
         // freeze the screen until the panel closed. Order every koma window
         // out synchronously first, then tell NSH to drop its handles.
+        crate::tooltip::hide();
         hide_windows_now();
         crate::ui::push(crate::ui::UiCommand::CloseOverlays);
         self.hide_toolbar();
@@ -2210,15 +2221,16 @@ fn divider(height: f32, margin: f32) -> impl IntoElement {
         .bg(rgba(HAIRLINE))
 }
 
-/// One 30 × 30 icon button: an AppKit SF Symbol over the button's own
-/// wash. `background` is the state wash (the active tool's blue tint, or
+/// One 30 × 30 icon button: a hairline glyph (`sf_icon`) over the button's
+/// own wash. `background` is the state wash (the active tool's blue tint, or
 /// transparent); hover and press wash it further, exactly like a macOS
-/// toolbar button.
+/// toolbar button. The glyph's title and key drive the 150 ms hover capsule
+/// (`tooltip`), which is taken down the instant a button is pressed.
 fn icon_button(
-    symbol: &'static str,
-    tooltip: &'static str,
+    glyph: &'static str,
+    title: &'static str,
+    key: &'static str,
     tint: impl IntoReactive<u32>,
-    tint_weight: crate::sf_icon::Weight,
     background: impl IntoReactive<AdaptiveColor>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -2231,8 +2243,11 @@ fn icon_button(
         .bg(background)
         .hover(|style| style.brightness(HOVER_DIM))
         .active(|style| style.brightness(PRESS_DIM))
-        .on_press(on_press)
-        .child(crate::sf_icon::icon(symbol, tooltip, tint, tint_weight))
+        .on_press(move || {
+            crate::tooltip::hide();
+            on_press();
+        })
+        .child(crate::sf_icon::icon(glyph, title, key, tint))
 }
 
 /// The wash under an icon button: the active tool's blue, or nothing.
@@ -2351,27 +2366,23 @@ fn style_color(preset: annotations::Color) -> AdaptiveColor {
 }
 
 /// The toolbar's six tool buttons, in the bar's own order (text before
-/// mosaic, unlike `Tool::ALL`): the tool each activates, the SF Symbol name
-/// (with fallbacks) and the hint that names the key. The action uses the
-/// tool's model index (`Tool as u8`), never the row's position.
-const TOOL_BUTTONS: [(Tool, &str, &str); 6] = [
-    (Tool::Rect, "rectangle", "矩形 (R)"),
-    (Tool::Ellipse, "circle", "椭圆 (E)"),
-    (Tool::Arrow, "arrow.up.right", "箭头 (A)"),
-    (Tool::Pen, "pencil.tip", "画笔 (B)"),
-    (Tool::Text, "character", "文字 (T)"),
-    (
-        Tool::Mosaic,
-        "checkerboard.rectangle|squareshape.split.2x2",
-        "马赛克 (M)",
-    ),
+/// mosaic, unlike `Tool::ALL`): the tool each activates, the glyph name and
+/// the hover capsule's title + key. The action uses the tool's model index
+/// (`Tool as u8`), never the row's position.
+const TOOL_BUTTONS: [(Tool, &str, &str, &str); 6] = [
+    (Tool::Rect, "rect", "矩形", "R"),
+    (Tool::Ellipse, "ellipse", "椭圆", "E"),
+    (Tool::Arrow, "arrow", "箭头", "A"),
+    (Tool::Pen, "pen", "画笔", "B"),
+    (Tool::Text, "text", "文字", "T"),
+    (Tool::Mosaic, "mosaic", "马赛克", "M"),
 ];
 
 /// NSH's light, frosted toolbar: six annotation tools, then pin, scrolling
-/// screenshot, OCR and the temp-path hand-off, then history, save, cancel
-/// and copy. Every symbol is AppKit's own (`sf_icon`), every button is a
-/// 30 × 30 target with a native tooltip, and every action hops to the main
-/// thread: NSH's `on_press` runs in the engine.
+/// screenshot, OCR and the path hand-off, then history, save, cancel and
+/// copy. Every glyph is one of the fifteen hairline icons in `sf_icon`,
+/// every button is a 30 × 30 target with a 150 ms hover capsule, and every
+/// action hops to the main thread: NSH's `on_press` runs in the engine.
 pub(crate) fn toolbar() -> impl IntoElement {
     let can_undo = signal(false);
     let can_redo = signal(false);
@@ -2390,13 +2401,13 @@ pub(crate) fn toolbar() -> impl IntoElement {
         .border_color(rgba(HAIRLINE))
         .macos_backdrop(capsule_backdrop());
 
-    for (entry, symbol, tooltip) in TOOL_BUTTONS {
+    for (entry, glyph, title, key) in TOOL_BUTTONS {
         let index = entry as u8;
         row = row.child(icon_button(
-            symbol,
-            tooltip,
+            glyph,
+            title,
+            key,
             move || if tool.get() == index { ACCENT } else { INK },
-            crate::sf_icon::Weight::Regular,
             move || tool_wash(tool.get() == index),
             move || dispatch(MainAction::Tool(index)),
         ));
@@ -2406,74 +2417,74 @@ pub(crate) fn toolbar() -> impl IntoElement {
         .child(divider(18.0, 4.0))
         .child(icon_button(
             "pin",
-            "贴图 (P)",
+            "贴图",
+            "P",
             INK,
-            crate::sf_icon::Weight::Regular,
             rgba(0x00000000),
             || dispatch(MainAction::Pin),
         ))
         .child(icon_button(
-            "rectangle.expand.vertical|arrow.up.and.down.square",
-            "滚动长截图 (L)",
+            "scroll",
+            "滚动长截图",
+            "L",
             INK,
-            crate::sf_icon::Weight::Regular,
             rgba(0x00000000),
             || dispatch(MainAction::Scroll),
         ))
         .child(icon_button(
-            "text.viewfinder",
-            "识别文字 (O)",
+            "ocr",
+            "识别文字",
+            "O",
             INK,
-            crate::sf_icon::Weight::Regular,
             rgba(0x00000000),
             || dispatch(MainAction::Ocr),
         ))
         .child(icon_button(
-            "link",
-            "存为临时文件 (⇧⌘C)",
+            "temp",
+            "复制临时路径",
+            "⇧⌘C",
             INK,
-            crate::sf_icon::Weight::Regular,
             rgba(0x00000000),
             || dispatch(MainAction::Temp),
         ))
         .child(divider(18.0, 4.0))
         .child(icon_button(
-            "arrow.uturn.backward",
-            "撤销 (⌘Z)",
+            "undo",
+            "撤销",
+            "⌘Z",
             move || if can_undo.get() { INK } else { INK_MUTED },
-            crate::sf_icon::Weight::Regular,
             rgba(0x00000000),
             || dispatch(MainAction::Undo),
         ))
         .child(icon_button(
-            "arrow.uturn.forward",
-            "重做 (⇧⌘Z)",
+            "redo",
+            "重做",
+            "⇧⌘Z",
             move || if can_redo.get() { INK } else { INK_MUTED },
-            crate::sf_icon::Weight::Regular,
             rgba(0x00000000),
             || dispatch(MainAction::Redo),
         ))
         .child(icon_button(
-            "square.and.arrow.down",
-            "保存 (⌘S)",
+            "save",
+            "保存",
+            "⌘S",
             INK,
-            crate::sf_icon::Weight::Regular,
             rgba(0x00000000),
             || dispatch(MainAction::Save),
         ))
         .child(icon_button(
-            "xmark",
-            "取消 (Esc)",
+            "cancel",
+            "取消",
+            "Esc",
             DANGER,
-            crate::sf_icon::Weight::Regular,
             rgba(0x00000000),
             || dispatch(MainAction::Cancel),
         ))
         .child(icon_button(
-            "checkmark",
-            "复制到剪贴板 (↵)",
+            "copy",
+            "复制到剪贴板",
+            "↵",
             SUCCESS,
-            crate::sf_icon::Weight::Medium,
             rgba(0x00000000),
             || dispatch(MainAction::Copy),
         ));
@@ -2656,13 +2667,14 @@ mod tests {
     #[test]
     fn every_tool_has_one_button_with_its_model_index() {
         let mut seen = [false; 6];
-        for (tool, symbol, tooltip) in TOOL_BUTTONS {
+        for (tool, glyph, title, key) in TOOL_BUTTONS {
             let index = tool as usize;
             assert!(!seen[index], "{tool:?} has two buttons");
             seen[index] = true;
             assert_eq!(Tool::ALL[index], tool, "the action uses the model's index");
-            assert!(!symbol.is_empty());
-            assert!(tooltip.contains('('), "the hint names the key: {tooltip}");
+            assert!(!glyph.is_empty());
+            assert!(!title.is_empty());
+            assert!(!key.is_empty(), "{title} names its key");
         }
         assert!(seen.iter().all(|seen| *seen), "a tool has no button");
     }

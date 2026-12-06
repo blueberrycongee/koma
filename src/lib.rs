@@ -58,11 +58,14 @@ mod scroll;
 mod session;
 #[cfg(target_os = "macos")]
 mod settings_app;
-/// The toolbar's SF Symbols, drawn by AppKit (`src/sf_icon.rs`).
+/// The toolbar's fifteen hairline glyphs, drawn as vectors (`src/sf_icon.rs`).
 #[cfg(target_os = "macos")]
 mod sf_icon;
 #[cfg(target_os = "macos")]
 mod text_input;
+/// The toolbar's 150 ms hover capsule, a native panel (`src/tooltip.rs`).
+#[cfg(target_os = "macos")]
+mod tooltip;
 #[cfg(target_os = "macos")]
 mod ui;
 #[cfg(target_os = "macos")]
