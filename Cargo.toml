@@ -148,6 +148,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSScreen",
   "NSScrollView",
   "NSSecureTextField",
+  # The beautifier's three continuous controls: native NSSlider, small
+  # size, continuous action on every pointer move.
+  "NSSlider",
   "NSStatusBar",
   "NSStatusBarButton",
   "NSStatusItem",
