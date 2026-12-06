@@ -10,6 +10,19 @@ project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Automatic selection is back to pure window hit testing for v0.5.2. The
+  experimental in-window visual pane splitter (frozen-frame luma analysis) and
+  the background `AXUIElement` harvest are removed completely: no worker
+  thread, no accessibility IPC and no image analysis run during a capture.
+  Hovering a real window now always highlights that complete window, so a
+  single app window can never be chopped into sidebar/content fragments again.
+  Under the pointer the candidates are the real windows in `CGWindowList`
+  front-to-back order (the topmost complete window first, lower overlapping
+  windows behind it for wheel/`Tab`/`Option` piercing), followed by the whole
+  display as the final fallback over empty desktop pixels.
+
 ## [0.5.1] - 2026-12-07
 
 ### Fixed

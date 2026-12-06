@@ -23,7 +23,7 @@ use objc2_core_graphics::CGImage;
 
 use crate::{
     annotations::{self, Annotations, MosaicMode, Shape, Style, Tool, Weight},
-    autoselect::{self, AutoSelectIndex, Candidate},
+    autoselect::{AutoSelectIndex, Candidate},
     capture_view::CaptureViewComponent,
     config::Config,
     geometry::{
@@ -127,8 +127,6 @@ pub enum MainAction {
     PerfProbe,
     /// `--save-selftest`: inspect the live save panel, then cancel it.
     SaveProbe,
-    /// The background selector finished: install its sub-regions.
-    SubRegionsReady(HashMap<u32, Vec<Rect>>),
 }
 
 /// Installs the session on the main thread (before NSH starts).
@@ -224,7 +222,6 @@ fn run_main(action: MainAction) {
         }
         MainAction::PerfProbe => session.perf_probe(),
         MainAction::SaveProbe => session.save_probe(),
-        MainAction::SubRegionsReady(regions) => session.sub_regions_ready(regions),
     }
 }
 
@@ -290,8 +287,8 @@ fn after(ms: u64, action: MainAction) {
 }
 
 /// A press starts from the rectangle that is visibly highlighted right now
-/// (sub-pane, window, lower window or display), never from a fresh window
-/// lookup. `mouse_up` then turns a click into exactly that rectangle.
+/// (window, lower window or display), never from a fresh window lookup.
+/// `mouse_up` then turns a click into exactly that rectangle.
 fn drag_from_hover(anchor: Point, hover: Option<Rect>) -> Drag {
     Drag::New {
         anchor,
@@ -450,9 +447,9 @@ pub struct Session {
     /// Displays whose overlay was requested (the engine owns the windows).
     pub windows: RefCell<Vec<u32>>,
     pub windows_list: RefCell<Vec<WindowInfo>>,
-    /// The pure-memory automatic-selection snapshot: windows front to back,
-    /// harvested sub-regions, and the displays. The 120 Hz pointer path
-    /// reads only this; no AX IPC and no image analysis happens here.
+    /// The pure-memory automatic-selection snapshot: windows front to back
+    /// and the displays. The 120 Hz pointer path reads only this; there is no
+    /// AX IPC, no image analysis and no background thread.
     pub auto_index: RefCell<AutoSelectIndex>,
     /// Displays whose capture failed; the pointer tick does not retry them.
     pub failed: RefCell<Vec<u32>>,
@@ -864,12 +861,6 @@ impl Session {
             screen.scale
         );
         self.open_display(&screen);
-        // Only real captures harvest AX/visual panes: the synthetic frames
-        // used by the selftests have no app windows to inspect and must keep
-        // the deterministic perf probe path.
-        if !self.synthetic {
-            self.spawn_harvest(&screen);
-        }
         if self.save_probe {
             // The no-soft-freeze gate: select, press save, let the panel
             // appear, then inspect and cancel it. The deadline stays as a
@@ -896,55 +887,6 @@ impl Session {
             // and an overlay alive forever. The save panel blocks the main
             // thread, so this only fires when the overlay is idle.
             after(60_000, MainAction::Deadline);
-        }
-    }
-
-    /// Starts the one-shot background harvest for `screen` after its frame
-    /// is frozen: the frontmost four windows on that display, the retained
-    /// frame for Engine B, and a main-queue callback when both engines are
-    /// done. Nothing here blocks the overlay's first paint.
-    fn spawn_harvest(self: &Rc<Self>, screen: &Screen) {
-        let Some(image) = self.state.borrow().images.get(&screen.id).cloned() else {
-            return;
-        };
-        let windows: Vec<WindowInfo> = {
-            let list = self.windows_list.borrow();
-            list.iter()
-                .filter(|window| window.bounds.intersects(&screen.frame))
-                .take(4)
-                .cloned()
-                .collect()
-        };
-        if windows.is_empty() {
-            return;
-        }
-        autoselect::spawn_harvest(screen.clone(), windows, image, |regions| {
-            dispatch(MainAction::SubRegionsReady(regions));
-        });
-    }
-
-    /// Installs the background selector's rectangles and re-evaluates the
-    /// hover at the last pointer. The whole call is a handful of map/vector
-    /// operations on the main thread; the expensive work already finished.
-    pub fn sub_regions_ready(self: &Rc<Self>, regions: HashMap<u32, Vec<Rect>>) {
-        {
-            let mut auto = self.auto_index.borrow_mut();
-            auto.merge_sub_regions(regions);
-            log::info!(
-                "capture: {} auto-select sub-region(s) ready",
-                auto.sub_region_count()
-            );
-        }
-        let mut state = self.state.borrow_mut();
-        let refresh = state.selection.is_none() && matches!(state.drag, Drag::None);
-        if refresh {
-            let pointer = state.last_pointer;
-            state.magnifier = self.config.show_magnifier;
-            self.update_hover_locked(&mut state, pointer);
-        }
-        drop(state);
-        if refresh {
-            self.refresh();
         }
     }
 
@@ -1452,7 +1394,7 @@ impl Session {
                 return true;
             }
             // Tab / Shift+Tab expands or shrinks the automatic selection
-            // through sub-pane → window → lower window → screen.
+            // through window → lower window → screen.
             48 if !has_selection => {
                 self.step_hover_depth(if shift { -1 } else { 1 }, true);
                 return true;
@@ -1803,8 +1745,8 @@ impl Session {
                 crate::ui::set_tool(None);
                 crate::ui::set_history(false, false);
                 self.hide_toolbar_locked(&mut state);
-                // What you see is what you get: the window/sub-region under
-                // the highlight is exactly what a click selects, including
+                // What you see is what you get: the window under the
+                // highlight is exactly what a click selects, including
                 // after Option/Tab/scroll moved the depth. Never re-resolve
                 // the frontmost window here.
                 state.drag = drag_from_hover(global, state.hover);
@@ -3455,14 +3397,14 @@ mod tests {
     #[test]
     fn a_click_starts_from_the_highlighted_target() {
         let anchor = Point::new(420.0, 260.0);
-        let pane = Rect::new(300.0, 150.0, 200.0, 100.0);
-        // A press starts exactly from the hovered sub-pane, not from a new
+        let window = Rect::new(300.0, 150.0, 200.0, 100.0);
+        // A press starts exactly from the hovered window, not from a new
         // frontmost-window lookup (the old click-what-you-see bug).
         assert_eq!(
-            drag_from_hover(anchor, Some(pane)),
+            drag_from_hover(anchor, Some(window)),
             Drag::New {
                 anchor,
-                window: Some(pane)
+                window: Some(window)
             }
         );
         // With nothing highlighted a fresh freehand drag starts cleanly.
@@ -3477,8 +3419,9 @@ mod tests {
 
     #[test]
     fn a_widened_hover_depth_is_used_for_the_click() {
-        // Option/Tab widened the highlight to the window after the pointer
-        // was already inside a pane; `mouse_up` must keep the widened rect.
+        // Option/Tab widened the highlight to a lower window while the
+        // pointer was over the top one; `mouse_up` must keep the widened
+        // rectangle.
         let expected = Rect::new(100.0, 100.0, 600.0, 400.0);
         let drag = drag_from_hover(Point::new(320.0, 180.0), Some(expected));
         match drag {
@@ -3488,45 +3431,58 @@ mod tests {
     }
 
     #[test]
-    fn the_first_frame_hover_is_the_innermost_candidate() {
-        let window = WindowInfo {
+    fn the_first_frame_hover_is_the_topmost_complete_window() {
+        let front = WindowInfo {
             id: 7,
             bounds: Rect::new(100.0, 100.0, 600.0, 400.0),
             layer: 0,
             alpha: 1.0,
             owner_pid: 100,
-            owner: "App".into(),
+            owner: "Front".into(),
             title: String::new(),
             bundle_id: String::new(),
             activation_policy: 0,
         };
-        let pane = Rect::new(300.0, 150.0, 200.0, 100.0);
-        let mut index = AutoSelectIndex::new(
-            vec![window.clone()],
+        let lower = WindowInfo {
+            id: 8,
+            bounds: Rect::new(300.0, 150.0, 600.0, 400.0),
+            ..front.clone()
+        };
+        let index = AutoSelectIndex::new(
+            vec![front.clone(), lower.clone()],
             vec![Rect::new(0.0, 0.0, 1000.0, 800.0)],
         );
-        let mut regions = HashMap::new();
-        regions.insert(window.id, vec![pane]);
-        index.merge_sub_regions(regions);
         let pointer = Point::new(320.0, 180.0);
         // The very first frame (no previous anchor, depth 0) already lands
-        // on the sub-pane: no mouse movement is needed for the target.
+        // on the complete topmost window: no mouse movement is needed and
+        // no interior split is possible.
         let first = hover_target(&index, pointer, None, 0);
-        assert_eq!(first.rect, Some(pane));
-        assert_eq!(first.window_id, Some(window.id));
+        assert_eq!(first.rect, Some(front.bounds));
+        assert_eq!(first.window_id, Some(front.id));
         assert_eq!(first.depth, 0);
-        // A widened depth survives a sub-pixel move inside the same pane...
+        // A widened depth reaches the lower window and survives a sub-pixel
+        // jitter inside the same top window...
         let widened = hover_target(&index, pointer, first.anchor, 1);
-        assert_eq!(widened.rect, Some(window.bounds));
+        assert_eq!(widened.rect, Some(lower.bounds));
+        assert_eq!(widened.window_id, Some(lower.id));
         assert_eq!(widened.depth, 1);
-        // ...and resets as soon as the pointer enters another pane.
-        let moved = hover_target(
+        let jittered = hover_target(
             &index,
-            Point::new(500.0, 180.0),
+            Point::new(321.0, 181.0),
             widened.anchor,
             widened.depth,
         );
+        assert_eq!(jittered.rect, Some(lower.bounds));
+        assert_eq!(jittered.depth, 1);
+        // ...and resets as soon as the pointer enters another window.
+        let moved = hover_target(
+            &index,
+            Point::new(800.0, 200.0),
+            jittered.anchor,
+            jittered.depth,
+        );
+        assert_eq!(moved.rect, Some(lower.bounds));
+        assert_eq!(moved.window_id, Some(lower.id));
         assert_eq!(moved.depth, 0);
-        assert_eq!(moved.rect, Some(window.bounds));
     }
 }
