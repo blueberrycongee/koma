@@ -35,9 +35,9 @@ use crate::{
     windows::{self, WindowInfo},
 };
 
-/// The toolbar's content size in points: 15 icon buttons of 30 × 30, two
+/// The toolbar's content size in points: 16 icon buttons of 30 × 30, two
 /// 1 pt dividers with 4 pt margins, 2 pt gaps, 8 pt side padding.
-pub const TOOLBAR_SIZE: (f64, f64) = (516.0, 40.0);
+pub const TOOLBAR_SIZE: (f64, f64) = (548.0, 40.0);
 /// The annotation style bar (three weights, six colours), tucked under the
 /// toolbar while a drawing tool is active.
 pub const STYLES_SIZE: (f64, f64) = (252.0, 36.0);
@@ -108,6 +108,8 @@ pub enum MainAction {
     /// Pick one of the six preset colours.
     Color(u8),
     Ocr,
+    /// Hand the annotated selection to `koma-helper --beautify` and exit.
+    Beautify,
     Pin,
     /// Hand the selection to `koma-helper --scroll` and exit.
     Scroll,
@@ -186,6 +188,11 @@ fn run_main(action: MainAction) {
         MainAction::Ocr => {
             if let Err(e) = session.ocr_now() {
                 log::error!("ocr: {e}");
+            }
+        }
+        MainAction::Beautify => {
+            if let Err(e) = session.beautify_now() {
+                log::error!("beautify: {e}");
             }
         }
         MainAction::Scroll => {
@@ -1216,6 +1223,12 @@ impl Session {
                 self.toggle_tool(index);
                 true
             }
+            "f" if has_selection => {
+                if let Err(e) = self.beautify_now() {
+                    log::error!("beautify: {e}");
+                }
+                true
+            }
             "c" => {
                 let hex = {
                     let state = self.state.borrow();
@@ -2137,6 +2150,35 @@ impl Session {
         Ok(())
     }
 
+    /// Hands the annotated selection to `koma-helper --beautify`, which
+    /// decodes the hand-off PNG, deletes it and opens the beautifier window.
+    /// This process exits immediately, so the frozen frame and the overlay
+    /// are gone before the user picks a backdrop.
+    pub fn beautify_now(self: &Rc<Self>) -> Result<(), String> {
+        self.commit_text();
+        let image = self.composed()?;
+        let selection = self
+            .state
+            .borrow()
+            .selection
+            .ok_or_else(|| "no selection".to_owned())?;
+        let scale = self
+            .set
+            .screen_at(selection.center())
+            .map(|screen| screen.scale)
+            .unwrap_or(2.0);
+        let child = crate::beautify::spawn_for_image(&image, scale)
+            .map_err(|e| format!("cannot start the beautify helper: {e}"))?;
+        let (w, h) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+        log::info!(
+            "capture: beautify helper spawned (pid {}) {w}x{h} px at {scale}×; quitting",
+            child.id()
+        );
+        crate::ui::push(crate::ui::UiCommand::CloseOverlays);
+        crate::ui::push(crate::ui::UiCommand::Quit);
+        Ok(())
+    }
+
     /// Pins the annotated selection as its own always-on-top window process.
     /// The capture helper (frozen frame, overlay, NSH) exits immediately, so
     /// a pin costs a few MiB instead of a whole capture session.
@@ -2380,7 +2422,7 @@ const TOOL_BUTTONS: [(Tool, &str, &str, &str); 6] = [
 
 /// NSH's light, frosted toolbar: six annotation tools, then pin, scrolling
 /// screenshot, OCR and the path hand-off, then history, save, cancel and
-/// copy. Every glyph is one of the fifteen hairline icons in `sf_icon`,
+/// copy. Every glyph is one of the sixteen hairline icons in `sf_icon`,
 /// every button is a 30 × 30 target with a 150 ms hover capsule, and every
 /// action hops to the main thread: NSH's `on_press` runs in the engine.
 pub(crate) fn toolbar() -> impl IntoElement {
@@ -2438,6 +2480,14 @@ pub(crate) fn toolbar() -> impl IntoElement {
             INK,
             rgba(0x00000000),
             || dispatch(MainAction::Ocr),
+        ))
+        .child(icon_button(
+            "beautify",
+            "美化背景",
+            "F",
+            INK,
+            rgba(0x00000000),
+            || dispatch(MainAction::Beautify),
         ))
         .child(icon_button(
             "temp",

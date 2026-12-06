@@ -1,4 +1,4 @@
-//! The toolbar's fifteen icons: one hand-drawn hairline set, not SF Symbols.
+//! The toolbar's sixteen icons: one hand-drawn hairline set, not SF Symbols.
 //!
 //! Every glyph is a few vector paths (`NSBezierPath`) drawn into the same
 //! 30 × 30 template image: a 1.45 pt stroke with round caps and joins
@@ -13,7 +13,7 @@
 //! rasterized once at 8× and their alpha bounding box is centred on
 //! `(15, 15)`. A stroke that is geometrically centred can still sit half a
 //! pixel high (a downward arrow has more ink above its stem than below), so
-//! this is what makes all fifteen share a true optical centre line instead of
+//! this is what makes all sixteen share a true optical centre line instead of
 //! each landing on its own.
 //!
 //! The views are transparent to the pointer twice over, because the two
@@ -86,6 +86,7 @@ enum Glyph {
     Save,
     Cancel,
     Copy,
+    Beautify,
 }
 
 impl Glyph {
@@ -106,6 +107,7 @@ impl Glyph {
             "save" => Glyph::Save,
             "cancel" => Glyph::Cancel,
             "copy" => Glyph::Copy,
+            "beautify" => Glyph::Beautify,
             _ => return None,
         })
     }
@@ -215,7 +217,7 @@ fn measure_centre(glyph: Glyph) -> (f64, f64) {
 }
 
 /// The cached template image for one glyph (the canvas is tint-independent,
-/// so all buttons share the same fifteen `NSImage`s).
+/// so all buttons share the same sixteen `NSImage`s).
 fn glyph_image(glyph: Glyph) -> Retained<NSImage> {
     thread_local! {
         static IMAGES: RefCell<HashMap<Glyph, Retained<NSImage>>> = RefCell::new(HashMap::new());
@@ -562,6 +564,54 @@ fn draw_glyph(glyph: Glyph, frame: Frame) {
                 &frame.polyline(&[(8.8, 15.5), (13.2, 20.0), (21.5, 10.5)]),
                 CHECK,
             );
+        }
+        // Beautify: a picture frame with a small landscape inside and a
+        // four-point sparkle at its top-right corner.
+        Glyph::Beautify => {
+            stroke(&frame.rounded(7.8, 10.2, 13.8, 11.2, 2.2), STROKE);
+            // The sun.
+            let sun = NSBezierPath::bezierPathWithOvalInRect(frame.rect(10.2, 13.5, 2.6, 2.6));
+            stroke(&sun, STROKE);
+            // The two hills.
+            stroke(
+                &frame.polyline(&[
+                    (9.6, 19.4),
+                    (12.4, 16.3),
+                    (14.2, 18.2),
+                    (16.6, 15.3),
+                    (18.9, 18.0),
+                ]),
+                STROKE,
+            );
+            // The sparkle, a soft four-point star.
+            let (cx, cy, r) = (21.0, 9.0, 2.0);
+            let star = NSBezierPath::bezierPath();
+            star.moveToPoint(frame.point(cx, cy - r));
+            frame.curve(
+                &star,
+                (cx + 0.35, cy - 0.55),
+                (cx + 0.55, cy - 0.35),
+                (cx + r, cy),
+            );
+            frame.curve(
+                &star,
+                (cx + 0.55, cy + 0.35),
+                (cx + 0.35, cy + 0.55),
+                (cx, cy + r),
+            );
+            frame.curve(
+                &star,
+                (cx - 0.35, cy + 0.55),
+                (cx - 0.55, cy + 0.35),
+                (cx - r, cy),
+            );
+            frame.curve(
+                &star,
+                (cx - 0.55, cy - 0.35),
+                (cx - 0.35, cy - 0.55),
+                (cx, cy - r),
+            );
+            stroke(&star, STROKE);
         }
     }
 }

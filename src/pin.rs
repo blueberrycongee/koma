@@ -237,6 +237,22 @@ impl Pin {
         }
     }
 
+    /// Hands the pinned picture to the short-lived beautifier. The pin
+    /// stays; the beautifier opens its own window and owns the hand-off
+    /// PNG from the moment it decodes it.
+    fn beautify(&self) {
+        let width = CGImage::width(Some(&self.image)) as f64;
+        let scale = if self.natural.w > 0.0 {
+            (width / self.natural.w).clamp(1.0, 4.0)
+        } else {
+            2.0
+        };
+        match crate::beautify::spawn_for_image(&self.image, scale) {
+            Ok(child) => log::info!("pin: spawned beautify helper (pid {})", child.id()),
+            Err(e) => log::warn!("pin: cannot spawn the beautify helper: {e}"),
+        }
+    }
+
     /// Hands the bitmap to a short-lived OCR helper and keeps the pin.
     fn ocr(&self) {
         match ocr_app::spawn_for_image(&self.image, "pin") {
@@ -823,7 +839,7 @@ impl PinView {
             // SAFETY: as above.
             unsafe { item.setTarget(Some(&*target as &AnyObject)) };
             menu.addItem(&item);
-            if action == sel!(ocrPin:) || action == sel!(opacityPin:) {
+            if action == sel!(beautifyPin:) || action == sel!(opacityPin:) {
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
             }
         }
@@ -860,6 +876,11 @@ define_class!(
         #[unsafe(method(ocrPin:))]
         fn ocr_pin(&self, _sender: Option<&NSMenuItem>) {
             with_pin(|pin| pin.ocr());
+        }
+
+        #[unsafe(method(beautifyPin:))]
+        fn beautify_pin(&self, _sender: Option<&NSMenuItem>) {
+            with_pin(|pin| pin.beautify());
         }
 
         #[unsafe(method(resetPin:))]

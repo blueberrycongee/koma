@@ -22,6 +22,10 @@ mod annotations;
 #[cfg(target_os = "macos")]
 mod app;
 #[cfg(target_os = "macos")]
+mod beautify;
+#[cfg(target_os = "macos")]
+mod beautify_render;
+#[cfg(target_os = "macos")]
 mod ca;
 #[cfg(target_os = "macos")]
 mod capture_app;
@@ -58,7 +62,7 @@ mod scroll;
 mod session;
 #[cfg(target_os = "macos")]
 mod settings_app;
-/// The toolbar's fifteen hairline glyphs, drawn as vectors (`src/sf_icon.rs`).
+/// The toolbar's sixteen hairline glyphs, drawn as vectors (`src/sf_icon.rs`).
 #[cfg(target_os = "macos")]
 mod sf_icon;
 #[cfg(target_os = "macos")]
@@ -82,7 +86,9 @@ pub fn run() -> std::process::ExitCode {
         permission::probe(out.as_deref());
         return std::process::ExitCode::SUCCESS;
     }
-    if args.iter().any(|arg| arg == "--scroll") {
+    if args.iter().any(|arg| arg == "--beautify") {
+        beautify::run_beautify(&args)
+    } else if args.iter().any(|arg| arg == "--scroll") {
         scroll::run_scroll(&args)
     } else if args.iter().any(|arg| arg == "--capture") {
         capture_app::run_capture()
@@ -98,7 +104,7 @@ pub fn run() -> std::process::ExitCode {
     } else {
         eprintln!(
             "koma-helper: this is the on-demand helper; run `koma` for the menu-bar app\n\
-             usage: koma-helper --capture | --pin <png> … | --ocr <png> | --m0-panel | --tcc-probe [out]"
+             usage: koma-helper --capture | --pin <png> … | --ocr <png> | --beautify <png> | --m0-panel | --tcc-probe [out]"
         );
         std::process::ExitCode::FAILURE
     }
