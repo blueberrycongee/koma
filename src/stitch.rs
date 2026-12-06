@@ -65,6 +65,10 @@ pub const DEFAULT_MAX_PIXELS: u64 = 96_000_000;
 /// The largest RGBA image an in-memory composition will materialise
 /// (128 MiB); larger images use the streaming PNG path.
 pub const DEFAULT_COMPOSE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// The live preview's fixed width in pixels (124 pt at 2×).
+pub const DEFAULT_THUMBNAIL_WIDTH: u32 = 248;
+/// The live preview only keeps the newest rows: 248 × 2000 RGBA is 1.89 MiB.
+pub const DEFAULT_THUMBNAIL_MAX_HEIGHT: u32 = 2000;
 /// Per-row mean channel difference under which a row is "sticky chrome".
 pub const DEFAULT_CHROME_TOLERANCE: f64 = 2.5;
 /// Fine-match MAD ceiling (0–255 scale).
@@ -268,6 +272,8 @@ pub struct Stats {
     pub resyncs: u32,
     pub content_height: u32,
     pub total_height: u32,
+    /// One viewport's height in pixels (the first frame's height).
+    pub viewport_height: u32,
     pub header_rows: u32,
     pub footer_rows: u32,
     pub last_dy: Option<u32>,
@@ -378,6 +384,167 @@ impl Drop for Spool {
     }
 }
 
+/// The live preview's tiny copy of the confirmed rows.
+///
+/// It is deliberately unrelated to the output spool: every confirmed strip
+/// is box-downscaled to a fixed 248 px width and appended here, and once the
+/// buffer is taller than its cap the oldest rows are dropped. A long page can
+/// grow to megabytes of spool, while this preview can never exceed
+/// `DEFAULT_THUMBNAIL_WIDTH * DEFAULT_THUMBNAIL_MAX_HEIGHT * 4` bytes
+/// (≈1.9 MiB), so drawing it costs the UI nothing close to a second image.
+#[derive(Debug)]
+pub struct Thumbnail {
+    width: u32,
+    max_height: u32,
+    rows: Vec<u8>,
+    revision: u64,
+}
+
+impl Thumbnail {
+    fn new(width: u32, max_height: u32) -> Self {
+        // Reserve the whole budget once: the preview then grows into this
+        // exact buffer and can never make `Vec` double past its memory cap.
+        let capacity = width as usize * max_height as usize * 4;
+        Thumbnail {
+            width,
+            max_height,
+            rows: Vec::with_capacity(capacity),
+            revision: 0,
+        }
+    }
+
+    /// Rows currently retained (never more than `max_height`).
+    pub fn height(&self) -> u32 {
+        if self.width == 0 {
+            return 0;
+        }
+        (self.rows.len() / (self.width as usize * 4)) as u32
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Bumps on every content change so the UI can skip redundant renders.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Drops the retained rows but keeps the reserved budget for the next
+    /// first frame.
+    pub fn clear(&mut self) {
+        if !self.rows.is_empty() {
+            self.rows.clear();
+            self.revision += 1;
+        }
+    }
+
+    /// Frees the buffer itself when the helper is done.
+    fn release(&mut self) {
+        if !self.rows.is_empty() || self.rows.capacity() > 0 {
+            self.rows = Vec::new();
+            self.revision += 1;
+        }
+    }
+
+    /// The retained rows as a tightly packed RGBA frame.
+    pub fn view(&self) -> Option<FrameView<'_>> {
+        let height = self.height();
+        (height > 0).then(|| FrameView::rgba(self.width, height, &self.rows))
+    }
+
+    /// Box-downscales `frame[start..end]` to the preview width and appends
+    /// it, dropping the oldest rows beyond the cap. Returns the number of
+    /// preview rows produced (0 for an empty strip).
+    fn push_strip(&mut self, frame: FrameView<'_>, start: u32, end: u32) -> u32 {
+        if self.width == 0 || frame.width == 0 {
+            return 0;
+        }
+        let end = end.min(frame.height);
+        let start = start.min(end);
+        let src_rows = end - start;
+        if src_rows == 0 {
+            return 0;
+        }
+        let tw = self.width as usize;
+        let src_w = frame.width as usize;
+        let src_h = src_rows as usize;
+        // Round to the nearest row so the preview's aspect tracks the page
+        // instead of accumulating a half-row bias on every append.
+        let total_out_h = ((src_rows as u64 * self.width as u64 + frame.width as u64 / 2)
+            / frame.width as u64)
+            .max(1) as usize;
+        // Only the newest rows survive the cap: skip the top rows before
+        // allocating, so a narrow strip cannot even transiently exceed it.
+        let out_h = total_out_h.min(self.max_height as usize).max(1);
+        let skipped = total_out_h - out_h;
+        let row_bytes = tw * 4;
+        let mut out = vec![0u8; row_bytes * out_h];
+
+        // Each output pixel averages at most 4 × 4 source pixels. That is
+        // enough to keep a downscaled text page from shimmering, while the
+        // total work stays proportional to the preview, not the frame.
+        let x_samples: Vec<(usize, usize)> = (0..tw)
+            .map(|ox| {
+                let x0 = ox * src_w / tw;
+                let x1 = (((ox + 1) * src_w / tw).max(x0 + 1)).min(src_w);
+                (x0, x1)
+            })
+            .collect();
+        for oy in 0..out_h {
+            let out_y = skipped + oy;
+            let y0 = start as usize + out_y * src_h / total_out_h;
+            let y1 = (start as usize + (out_y + 1) * src_h / total_out_h)
+                .max(y0 + 1)
+                .min(end as usize);
+            let ys = samples(y0, y1, 4);
+            let dst = &mut out[oy * row_bytes..(oy + 1) * row_bytes];
+            for (ox, &(x0, x1)) in x_samples.iter().enumerate() {
+                let xs = samples(x0, x1, 4);
+                let mut sum = [0u32; 4];
+                for &y in &ys {
+                    let row = &frame.data[y * frame.stride..y * frame.stride + src_w * 4];
+                    for &x in &xs {
+                        let i = x * 4;
+                        sum[0] += row[i] as u32;
+                        sum[1] += row[i + 1] as u32;
+                        sum[2] += row[i + 2] as u32;
+                        sum[3] += row[i + 3] as u32;
+                    }
+                }
+                let count = (ys.len() * xs.len()) as u32;
+                let i = ox * 4;
+                dst[i] = (sum[0] / count) as u8;
+                dst[i + 1] = (sum[1] / count) as u8;
+                dst[i + 2] = (sum[2] / count) as u8;
+                dst[i + 3] = (sum[3] / count) as u8;
+            }
+        }
+        let cap = self.width as usize * self.max_height as usize * 4;
+        if self.rows.capacity() < cap {
+            self.rows.reserve_exact(cap - self.rows.len());
+        }
+        // `out_h` is already clipped to `max_height`, so this strip fits the
+        // budget; drop just enough old rows to make room and append it.
+        if self.rows.len() + out.len() > cap {
+            let drop = (self.rows.len() + out.len() - cap).div_ceil(row_bytes) * row_bytes;
+            self.rows.drain(..drop.min(self.rows.len()));
+        }
+        self.rows.extend_from_slice(&out);
+        self.revision += 1;
+        out_h as u32
+    }
+}
+
+/// Up to `n` evenly distributed positions in `[a, b)`.
+fn samples(a: usize, b: usize, n: usize) -> Vec<usize> {
+    let span = b.saturating_sub(a).max(1);
+    let n = n.min(span);
+    (0..n)
+        .map(|i| a + if n <= 1 { 0 } else { i * (span - 1) / (n - 1) })
+        .collect()
+}
+
 /// The running stitcher. It is deliberately `!Send`: the capture flow owns
 /// it on one thread, so the spool's file offset needs no locking.
 pub struct Stitcher {
@@ -392,6 +559,7 @@ pub struct Stitcher {
     footer: Vec<u8>,
     spool: Spool,
     reference: Option<Reference>,
+    thumbnail: Thumbnail,
     finished: bool,
     limit_reached: bool,
     seen: u64,
@@ -416,6 +584,7 @@ impl Stitcher {
             footer: Vec::new(),
             spool: Spool::new(1),
             reference: None,
+            thumbnail: Thumbnail::new(DEFAULT_THUMBNAIL_WIDTH, DEFAULT_THUMBNAIL_MAX_HEIGHT),
             finished: false,
             limit_reached: false,
             seen: 0,
@@ -472,6 +641,20 @@ impl Stitcher {
         &self.spool.path
     }
 
+    /// The live preview buffer (None until the first frame is held). The
+    /// caller borrows it for one render and must not keep it.
+    pub fn thumbnail(&self) -> Option<FrameView<'_>> {
+        self.thumbnail.view()
+    }
+
+    pub fn thumbnail_revision(&self) -> u64 {
+        self.thumbnail.revision()
+    }
+
+    pub fn thumbnail_bytes(&self) -> usize {
+        self.thumbnail.bytes()
+    }
+
     pub fn stats(&self) -> Stats {
         Stats {
             frames_seen: self.seen,
@@ -481,6 +664,7 @@ impl Stitcher {
             resyncs: self.resyncs,
             content_height: self.spool.rows,
             total_height: self.total_height(),
+            viewport_height: self.frame_height,
             header_rows: self.layout.map(|l| l.header).unwrap_or(0),
             footer_rows: self.layout.map(|l| l.footer).unwrap_or(0),
             last_dy: self.last_dy,
@@ -497,6 +681,7 @@ impl Stitcher {
     pub fn cleanup(&mut self) {
         let _ = std::fs::remove_file(&self.spool.path);
         self.spool.file.take();
+        self.thumbnail.release();
     }
 
     /// Feeds one frame. The caller drops its RGBA buffer immediately after
@@ -573,8 +758,11 @@ impl Stitcher {
             }
             self.pending_first = Some(first);
             // The pending first frame is already part of the image the
-            // user sees; count it in the status bar.
+            // user sees; count it in the status bar and show it in the
+            // preview card immediately.
             self.used = 1;
+            self.thumbnail.clear();
+            self.thumbnail.push_strip(frame, 0, frame.height);
             return Step::Started {
                 total_height: self.frame_height,
             };
@@ -617,6 +805,11 @@ impl Stitcher {
         ));
         self.layout = Some(layout);
         self.used = 1;
+        // The footer is sticky chrome, not content: the preview shows the
+        // header plus the real content, exactly the part that scrolls.
+        self.thumbnail.clear();
+        self.thumbnail
+            .push_strip(first, 0, layout.header + content_h);
         Ok(())
     }
 
@@ -686,6 +879,7 @@ impl Stitcher {
                 if let Err(message) = self.spool.append(&new_rows) {
                     return Step::Failed { message };
                 }
+                self.thumbnail.push_strip(frame, start, end);
                 self.footer = rows_rgba(frame, layout.header + content_h, self.frame_height);
                 self.commit_reference(gray, features, content_h);
                 self.used += 1;
@@ -2057,6 +2251,85 @@ mod tests {
         assert!(path.exists(), "the spool exists after the first append");
         drop(stitcher);
         assert!(!path.exists(), "the spool must be deleted on drop");
+    }
+
+    fn stripe_frame(width: u32, height: u32, phase: u8) -> Vec<u8> {
+        let mut data = vec![0u8; width as usize * height as usize * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y as usize * width as usize + x as usize) * 4;
+                data[i] = (y % 256) as u8;
+                data[i + 1] = phase;
+                data[i + 2] = (x % 256) as u8;
+                data[i + 3] = 255;
+            }
+        }
+        data
+    }
+
+    /// The preview buffer downscales to its fixed width, grows with each
+    /// confirmed strip, and once it hits the cap it keeps the newest rows.
+    #[test]
+    fn the_thumbnail_scales_appends_and_keeps_only_the_newest_rows() {
+        let mut thumb = Thumbnail::new(DEFAULT_THUMBNAIL_WIDTH, DEFAULT_THUMBNAIL_MAX_HEIGHT);
+        let frame = stripe_frame(100, 50, 7);
+        let rows = thumb.push_strip(FrameView::rgba(100, 50, &frame), 0, 50);
+        assert_eq!(rows, 124, "50 source rows at 100 px wide scale to 124");
+        assert_eq!(thumb.height(), 124);
+        assert!(thumb.bytes() <= 2 * 1024 * 1024, "preview stays tiny");
+        let first = thumb.view().expect("preview rows");
+        assert_eq!((first.width, first.height), (248, 124));
+
+        let tall = stripe_frame(100, 1000, 9);
+        let rows = thumb.push_strip(FrameView::rgba(100, 1000, &tall), 0, 1000);
+        assert_eq!(rows, DEFAULT_THUMBNAIL_MAX_HEIGHT);
+        assert_eq!(thumb.height(), DEFAULT_THUMBNAIL_MAX_HEIGHT);
+        assert!(
+            thumb.bytes() <= 2 * 1024 * 1024,
+            "even a long strip cannot exceed the 2 MiB cap"
+        );
+        assert!(
+            thumb.rows.capacity() <= 2 * 1024 * 1024,
+            "the reserved buffer itself stays under the cap"
+        );
+        let view = thumb.view().expect("preview rows");
+        // Rows are top-down and the oldest ones were dropped: the first
+        // retained row is the newest strip, the last row is its bottom row.
+        assert_eq!(view.data[1], 9);
+        let last = &view.data[view.data.len() - 4..];
+        assert_eq!(last[1], 9);
+        assert_eq!(last[0], (999 % 256) as u8);
+        assert_eq!(last[3], 255);
+    }
+
+    /// The stitcher keeps the preview in step with the spool and frees it on
+    /// cleanup, so the helper leaves no preview bytes behind.
+    #[test]
+    fn the_stitcher_preview_tracks_content_and_stays_bounded() {
+        let page = SyntheticPage::new(120, 20, 18, 200, 900);
+        let mut stitcher = Stitcher::new(config());
+        for offset in [0u32, 60, 150, 260, 380] {
+            feed(&mut stitcher, &page, offset);
+        }
+        assert!(stitcher.stats().appends >= 3);
+        let thumb = stitcher.thumbnail().expect("preview is available");
+        assert_eq!(thumb.width, DEFAULT_THUMBNAIL_WIDTH);
+        assert!(thumb.height > 0);
+        assert!((stitcher.thumbnail_bytes() as u64) <= 2 * 1024 * 1024);
+
+        let revision = stitcher.thumbnail_revision();
+        feed(&mut stitcher, &page, 380);
+        assert_eq!(
+            stitcher.thumbnail_revision(),
+            revision,
+            "a static frame does not touch the preview"
+        );
+        feed(&mut stitcher, &page, 460);
+        assert!(stitcher.thumbnail_revision() > revision);
+
+        stitcher.cleanup();
+        assert!(stitcher.thumbnail().is_none());
+        assert_eq!(stitcher.thumbnail_bytes(), 0);
     }
 
     /// Small helper for the ImageIO round trip.

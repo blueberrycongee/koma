@@ -1,14 +1,16 @@
 //! `koma --scroll --x … --y … --w … --h …`: a short-lived scrolling
 //! long-screenshot helper.
 //!
-//! The helper owns three things and nothing else:
+//! The helper owns four things and nothing else:
 //!
-//! - a click-through, glowing border around the requested screen region
-//!   (it never takes the pointer, so the wheel keeps scrolling the app
-//!   below);
-//! - a small floating control bar with the live stitched height, frame
-//!   count and finish/save/temp/cancel actions (`Esc` cancels, `Enter`
-//!   copies);
+//! - a click-through, selection-blue border around the requested screen
+//!   region (it never takes the pointer, so the wheel keeps scrolling the
+//!   app below);
+//! - a light, frosted control bar with a plain-language status and
+//!   save/copy-path/cancel/finish actions (`Esc` cancels, `Enter` copies);
+//! - a live preview card beside the region that grows with the stitched
+//!   image and keeps the newest rows in view, fed by a ≤2 MiB thumbnail
+//!   buffer inside [`crate::stitch`];
 //! - a ScreenCaptureKit worker that captures **only the requested region**
 //!   every `--interval` ms and hands RGBA frames to [`crate::stitch`]. The
 //!   frame is dropped as soon as its new rows are confirmed; the stitcher
@@ -19,7 +21,8 @@
 //! all gone immediately. `--scroll --selftest` runs the whole stitching
 //! algorithm with synthetic frames, writes and decodes a real PNG, prints a
 //! machine-readable PASS line and exits — no TCC grant or human needed, so
-//! the memory gate can include it.
+//! the memory gate can include it. `--scroll --preview` scrolls a synthetic
+//! light page on screen (no TCC) so the chrome can be checked visually.
 
 use std::{
     cell::{Cell, RefCell},
@@ -42,13 +45,17 @@ use nsh_platform_macos::objc2::{
     sel,
 };
 use nsh_platform_macos::objc2_app_kit::{
-    NSAppearance, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
-    NSBackingStoreType, NSBezelStyle, NSBezierPath, NSButton, NSColor, NSControlSize, NSEvent,
-    NSEventMask, NSEventModifierFlags, NSFont, NSPanel, NSSavePanel, NSStatusWindowLevel,
-    NSTextAlignment, NSTextField, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication,
+    NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
+    NSBezierPath, NSButton, NSColor, NSControlSize, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSFocusRingType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSPanel,
+    NSSavePanel, NSStatusWindowLevel, NSTextAlignment, NSTextField, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use nsh_platform_macos::objc2_foundation::{
-    NSArray, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
+    NSArray, NSAttributedString, NSDictionary, NSError, NSObject, NSObjectProtocol, NSPoint,
+    NSRect, NSSize, NSString, NSTimer,
 };
 use objc2_core_foundation::{CFRetained, CFURL, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -64,19 +71,49 @@ use objc2_screen_capture_kit::{
 
 use crate::geometry::{Point, Rect, Screen, ScreenSet};
 use crate::stitch::{FrameView, Step, StitchConfig, Stitcher, SyntheticPage};
-use crate::{output, permission, screens};
+use crate::{ca, output, permission, screens};
 
 /// The glow drawn outside the captured region (click-through).
 const GLOW: f64 = 10.0;
+/// The scrolling helper's light, frosted chrome.
+const PANEL_BG: u32 = 0xF8F9FB;
+const PANEL_ALPHA: f64 = 0.94;
+const HAIRLINE: u32 = 0x000000;
+const HAIRLINE_ALPHA: f64 = 0.10;
+const INK: u32 = 0x1D1D1F;
+const MUTED_INK: u32 = 0x6E6E73;
+const SYSTEM_BLUE: u32 = 0x007AFF;
+const WECHAT_GREEN: u32 = 0x07C160;
+const WARNING_ORANGE: u32 = 0xFF9500;
+const DANGER_RED: u32 = 0xE5484D;
+const SECONDARY_FILL: u32 = 0xF2F2F7;
+/// The main overlay's selection blue (`#2985FF`).
+const SELECT_BLUE: u32 = 0x2985FF;
 /// Control-bar size in points.
-const BAR_WIDTH: f64 = 568.0;
-const BAR_HEIGHT: f64 = 52.0;
+const BAR_WIDTH: f64 = 420.0;
+const BAR_HEIGHT: f64 = 42.0;
+const BAR_RADIUS: f64 = 10.0;
+const BUTTON_RADIUS: f64 = 7.0;
 /// Gap between the region and the control bar.
 const BAR_GAP: f64 = 10.0;
+/// The live preview card: fixed width, a small shadow margin inside its
+/// transparent panel, and a pinned 20 pt caption strip.
+const PREVIEW_WIDTH: f64 = 136.0;
+const PREVIEW_GAP: f64 = 12.0;
+const PREVIEW_PADDING: f64 = 6.0;
+const PREVIEW_LABEL_HEIGHT: f64 = 20.0;
+const PREVIEW_THUMB_WIDTH: f64 = PREVIEW_WIDTH - 2.0 * PREVIEW_PADDING;
+const PREVIEW_MIN_HEIGHT: f64 = 96.0;
+const PREVIEW_MAX_HEIGHT: f64 = 520.0;
+const PREVIEW_SHADOW_PAD: f64 = 10.0;
+/// 248 preview pixels shown in 124 pt: the @2× preview scale.
+const PREVIEW_SCALE: f64 = 2.0;
 /// How often the main thread drains captured frames and updates the label.
 const UI_TICK: Duration = Duration::from_millis(100);
 /// Default capture cadence; the requirement's 180–250 ms band.
 const DEFAULT_INTERVAL_MS: u64 = 180;
+/// The demo page `--scroll --preview` scrolls on screen for visual QA.
+const PREVIEW_DEMO_FRAMES: [u32; 9] = [0, 90, 220, 360, 500, 640, 780, 920, 1060];
 
 /// The parsed command line.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +121,7 @@ struct Args {
     region: Option<Rect>,
     interval_ms: u64,
     selftest: bool,
+    preview: bool,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -93,6 +131,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     let mut h = None;
     let mut interval_ms = DEFAULT_INTERVAL_MS;
     let mut selftest = false;
+    let mut preview = false;
     let mut i = 0;
     while i < argv.len() {
         let name = argv[i].clone();
@@ -105,6 +144,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         match argv[i].as_str() {
             "--scroll" => {}
             "--selftest" => selftest = true,
+            "--preview" => preview = true,
             "--x" => x = Some(take(&mut i)?.parse::<f64>().map_err(|_| "bad --x")?),
             "--y" => y = Some(take(&mut i)?.parse::<f64>().map_err(|_| "bad --y")?),
             "--w" => w = Some(take(&mut i)?.parse::<f64>().map_err(|_| "bad --w")?),
@@ -121,6 +161,20 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             region: None,
             interval_ms,
             selftest: true,
+            preview: false,
+        });
+    }
+    if !(100..=2000).contains(&interval_ms) {
+        return Err("--interval must be between 100 and 2000 ms".to_owned());
+    }
+    // `--preview` supplies its own region (centred on the primary display)
+    // when the caller does not pass one.
+    if x.is_none() && y.is_none() && w.is_none() && h.is_none() && preview {
+        return Ok(Args {
+            region: None,
+            interval_ms,
+            selftest: false,
+            preview: true,
         });
     }
     let region = match (x, y, w, h) {
@@ -139,13 +193,11 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             );
         }
     };
-    if !(100..=2000).contains(&interval_ms) {
-        return Err("--interval must be between 100 and 2000 ms".to_owned());
-    }
     Ok(Args {
         region: Some(region),
         interval_ms,
         selftest: false,
+        preview,
     })
 }
 
@@ -183,9 +235,15 @@ fn run_interactive(args: Args) -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let requested = args.region.expect("the parser requires a region");
     let set = screens::screen_set();
-    let (region, screen) = match resolve_region(requested, &set) {
+    let resolved = match args.region {
+        Some(requested) => resolve_region(requested, &set),
+        None if args.preview => default_preview_region(&set),
+        None => {
+            Err("--scroll needs --x <pt> --y <pt> --w <pt> --h <pt> (or --selftest)".to_owned())
+        }
+    };
+    let (region, screen) = match resolved {
         Ok(value) => value,
         Err(message) => {
             eprintln!("koma --scroll: {message}");
@@ -195,27 +253,28 @@ fn run_interactive(args: Args) -> std::process::ExitCode {
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    if let Some(appearance) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
+    if let Some(appearance) = aqua_appearance() {
         app.setAppearance(Some(&appearance));
     }
-    if !permission::granted() {
+    if !args.preview && !permission::granted() {
         permission::guide_and_exit();
     }
 
     let config = StitchConfig::default();
     let stitcher = Stitcher::new(config);
     let controller = Controller::new(mtm);
-    let (bar, status) = make_bar(mtm, &controller, &set, &region, &screen);
+    let bar = make_bar(mtm, &controller, &set, &region, &screen);
     let border = make_border(mtm, &set, &region);
+    let preview = PreviewPanel::new(mtm, set.primary_height);
     let session = Rc::new(Session {
         region,
         screen: screen.clone(),
         interval: Duration::from_millis(args.interval_ms),
         stitcher: RefCell::new(stitcher),
         capture: RefCell::new(None),
-        bar: bar.clone(),
+        bar,
         border: border.clone(),
-        status: status.clone(),
+        preview,
         controller: controller.clone(),
         timer: RefCell::new(None),
         monitor: RefCell::new(None),
@@ -223,6 +282,8 @@ fn run_interactive(args: Args) -> std::process::ExitCode {
         shutting_down: Cell::new(false),
         error: RefCell::new(None),
         last_status: RefCell::new(String::new()),
+        last_thumb_revision: Cell::new(None),
+        demo: RefCell::new(None),
     });
     SESSION.with(|slot| *slot.borrow_mut() = Some(session.clone()));
 
@@ -240,13 +301,18 @@ fn run_interactive(args: Args) -> std::process::ExitCode {
     *session.timer.borrow_mut() = Some(timer);
 
     // Show the overlays before opening ScreenCaptureKit: the capture filter
-    // excludes this process' own windows, and it can only exclude windows
-    // that already exist.
+    // excludes this process' own windows (the border, the control bar and
+    // the preview card), and it can only exclude windows that already exist.
     border.orderFrontRegardless();
+    session.preview.order_front();
     app.activate();
-    bar.makeKeyAndOrderFront(None);
-    bar.makeKeyWindow();
-    session.start_capture();
+    session.bar.panel.makeKeyAndOrderFront(None);
+    session.bar.panel.makeKeyWindow();
+    if args.preview {
+        session.start_demo();
+    } else {
+        session.start_capture();
+    }
     session.refresh_status();
     log::info!(
         "scroll: region {:.0}x{:.0} pt at ({:.0}, {:.0}) on display {} ({:.1}x), {}x{} px, every {} ms",
@@ -304,6 +370,25 @@ fn resolve_region(requested: Rect, set: &ScreenSet) -> Result<(Rect, Screen), St
     Ok((region, screen))
 }
 
+/// The `--scroll --preview` demo area: a roomy selection centred on the
+/// primary display, leaving room for the preview card on its right.
+fn default_preview_region(set: &ScreenSet) -> Result<(Rect, Screen), String> {
+    let screen = set
+        .screens
+        .first()
+        .cloned()
+        .ok_or_else(|| "no display is available".to_owned())?;
+    let w = (screen.frame.w * 0.46).clamp(320.0, 720.0);
+    let h = (screen.frame.h * 0.48).clamp(260.0, 520.0);
+    let region = Rect::new(
+        screen.frame.x + (screen.frame.w - w) / 2.0,
+        screen.frame.y + (screen.frame.h - h) / 2.0,
+        w,
+        h,
+    );
+    resolve_region(region, set)
+}
+
 // ---------------------------------------------------------------------------
 // Session: state, capture feed, actions
 // ---------------------------------------------------------------------------
@@ -322,9 +407,9 @@ struct Session {
     interval: Duration,
     stitcher: RefCell<Stitcher>,
     capture: RefCell<Option<CaptureFeed>>,
-    bar: Retained<ScrollBarPanel>,
+    bar: ScrollBar,
     border: Retained<NSPanel>,
-    status: Retained<NSTextField>,
+    preview: PreviewPanel,
     #[allow(dead_code)]
     controller: Retained<Controller>,
     timer: RefCell<Option<Retained<NSTimer>>>,
@@ -333,11 +418,145 @@ struct Session {
     shutting_down: Cell<bool>,
     error: RefCell<Option<(String, Instant)>>,
     last_status: RefCell<String>,
+    last_thumb_revision: Cell<Option<u64>>,
+    demo: RefCell<Option<Demo>>,
+}
+
+/// `--scroll --preview`: a synthetic page scrolled on screen for visual QA.
+/// It exercises the real stitcher and the real preview card without TCC.
+struct Demo {
+    page: DemoPage,
+    index: usize,
+    next_at: Instant,
+    stop_at: Instant,
+}
+
+/// A light, article-like page for `--scroll --preview`: a fixed navigation
+/// bar, a fixed input bar and soft tinted cards, so the QA screenshot shows
+/// the real frosted chrome around recognisable content instead of a test
+/// pattern. Every row has a unique landmark so the stitcher's matcher sees
+/// exactly what it would see on a real page.
+struct DemoPage {
+    width: u32,
+    header: u32,
+    footer: u32,
+    viewport: u32,
+    content_rows: u32,
+    content: Vec<u8>,
+}
+
+impl DemoPage {
+    fn new() -> Self {
+        let width = 720u32;
+        let content_rows = 2000u32;
+        let mut content = Vec::with_capacity(width as usize * content_rows as usize * 4);
+        for y in 0..content_rows {
+            for x in 0..width {
+                content.extend_from_slice(&demo_content_pixel(x, y, width));
+            }
+        }
+        DemoPage {
+            width,
+            header: 42,
+            footer: 48,
+            viewport: 760,
+            content_rows,
+            content,
+        }
+    }
+
+    fn frame_height(&self) -> u32 {
+        self.header + self.viewport + self.footer
+    }
+
+    fn max_scroll(&self) -> u32 {
+        self.content_rows.saturating_sub(self.viewport)
+    }
+
+    fn frame(&self, scroll: u32) -> Vec<u8> {
+        let scroll = scroll.min(self.max_scroll());
+        let row_bytes = self.width as usize * 4;
+        let mut out = Vec::with_capacity(row_bytes * self.frame_height() as usize);
+        for y in 0..self.header {
+            for x in 0..self.width {
+                out.extend_from_slice(&demo_header_pixel(x, y, self.width));
+            }
+        }
+        let start = scroll as usize * row_bytes;
+        let end = start + self.viewport as usize * row_bytes;
+        out.extend_from_slice(&self.content[start..end]);
+        for y in 0..self.footer {
+            for x in 0..self.width {
+                out.extend_from_slice(&demo_footer_pixel(x, y, self.width));
+            }
+        }
+        out
+    }
+}
+
+fn demo_content_pixel(x: u32, y: u32, width: u32) -> [u8; 4] {
+    let section = (y / 240) % 4;
+    let within = y % 240;
+    let mut rgb = [250, 250, 252];
+    if within < 2 {
+        rgb = [236, 238, 242];
+    } else if (24..220).contains(&within) && x > 40 && x + 40 < width {
+        rgb = match section {
+            0 => [232, 240, 255],
+            1 => [235, 246, 238],
+            2 => [255, 241, 230],
+            _ => [244, 238, 252],
+        };
+        let line = (within - 24) % 26;
+        if line < 7 && x > 64 && x + 64 < width && !(x / 7 + within / 26).is_multiple_of(7) {
+            rgb = [60, 64, 72];
+        }
+        if within / 26 == 3 && x > 64 && x < width / 2 && (10..24).contains(&line) {
+            rgb = [174, 198, 236];
+        }
+    }
+    // One white landmark per row keeps a long repeated card unambiguous.
+    if x == (y * 37 + 11) % width {
+        rgb = [255, 255, 255];
+    }
+    [rgb[0], rgb[1], rgb[2], 255]
+}
+
+fn demo_header_pixel(x: u32, y: u32, width: u32) -> [u8; 4] {
+    if y >= 40 {
+        return [225, 227, 233, 255];
+    }
+    let dx = x as i64 - 26;
+    let dy = y as i64 - 21;
+    if dx * dx + dy * dy < 49 {
+        return [0, 122, 255, 255];
+    }
+    if x > width - 210 && x < width - 20 && (16..24).contains(&y) && x % 22 < 10 {
+        return [92, 96, 104, 255];
+    }
+    [248, 249, 251, 255]
+}
+
+fn demo_footer_pixel(x: u32, y: u32, width: u32) -> [u8; 4] {
+    if y < 8 {
+        return [232, 234, 240, 255];
+    }
+    if x > 16 && x + 92 < width && (12..36).contains(&y) {
+        return [242, 243, 247, 255];
+    }
+    if x + 24 > width && (18..32).contains(&y) {
+        return [7, 193, 96, 255];
+    }
+    [250, 250, 252, 255]
 }
 
 impl Session {
     fn tick(&self) {
         if self.busy.get() || self.shutting_down.get() {
+            return;
+        }
+        self.advance_demo();
+        if self.shutting_down.get() {
             return;
         }
         // At most three frames per tick: the UI stays responsive and a
@@ -417,44 +636,112 @@ impl Session {
     }
 
     fn refresh_status(&self) {
-        let label = {
+        // A stopped capture keeps its error until the user retries; a
+        // transient notice (for example "nothing to export yet") fades.
+        let stopped = self.capture.borrow().is_none() && self.demo.borrow().is_none();
+        let (dot, text, caption) = {
             let error = self.error.borrow();
-            if let Some((message, when)) = error.as_ref()
-                && when.elapsed() < Duration::from_secs(4)
+            if let Some((_, when)) = error.as_ref()
+                && (stopped || when.elapsed() < Duration::from_secs(4))
             {
-                format!("⚠︎ {message}")
+                (DANGER_RED, "无法继续截图".to_owned(), "长图预览".to_owned())
             } else {
                 drop(error);
                 let stitcher = self.stitcher.borrow();
                 let stats = stitcher.stats();
-                if stats.total_height == 0 {
-                    format!("等待第一帧… · {} 帧", stats.frames_seen)
+                let caption = if stats.appends == 0 {
+                    "长图预览".to_owned()
                 } else {
-                    let mut text = format!(
-                        "已拼接 {} px · {} 帧",
-                        stats.total_height, stats.frames_seen
-                    );
-                    if stats.limit_reached {
-                        text.push_str(" · 上限");
-                    } else if stats.rejections > 0 {
-                        text.push_str(" · 等待对齐…");
-                    }
-                    text
-                }
+                    screen_estimate(stats.total_height, stats.viewport_height)
+                };
+                let (dot, text) = if stats.limit_reached {
+                    (WARNING_ORANGE, "已达长度上限".to_owned())
+                } else if stats.appends == 0 {
+                    (SYSTEM_BLUE, "向下滚动页面".to_owned())
+                } else {
+                    (WECHAT_GREEN, "正在拼接…".to_owned())
+                };
+                (dot, text, caption)
             }
         };
-        let mut last = self.last_status.borrow_mut();
-        if *last != label {
-            *last = label.clone();
-            self.status.setStringValue(&NSString::from_str(&label));
+        if *self.last_status.borrow() != text {
+            self.bar.set_status(dot, &text);
+            *self.last_status.borrow_mut() = text;
         }
+        self.refresh_preview(&caption);
+    }
+
+    /// Re-renders the preview card only when the stitcher's thumbnail moved;
+    /// its height and caption still update live even for tiny scrolls.
+    fn refresh_preview(&self, caption: &str) {
+        let revision = self.stitcher.borrow().thumbnail_revision();
+        let redraw = self.last_thumb_revision.replace(Some(revision)) != Some(revision);
+        let stitcher = self.stitcher.borrow();
+        self.preview.update(
+            stitcher.thumbnail(),
+            self.region,
+            &self.screen,
+            caption,
+            redraw,
+        );
     }
 
     fn set_error(&self, message: &str) {
         *self.error.borrow_mut() = Some((message.to_owned(), Instant::now()));
-        let text = format!("⚠︎ {message}");
-        *self.last_status.borrow_mut() = text.clone();
-        self.status.setStringValue(&NSString::from_str(&text));
+        self.refresh_status();
+    }
+
+    fn start_demo(&self) {
+        let page = DemoPage::new();
+        let now = Instant::now();
+        *self.demo.borrow_mut() = Some(Demo {
+            page,
+            index: 0,
+            next_at: now,
+            stop_at: now + Duration::from_secs(5),
+        });
+        log::info!("scroll: preview demo started");
+    }
+
+    fn advance_demo(&self) {
+        let finished = {
+            let mut demo = self.demo.borrow_mut();
+            let Some(demo) = demo.as_mut() else {
+                return;
+            };
+            let now = Instant::now();
+            if demo.index < PREVIEW_DEMO_FRAMES.len() {
+                if now >= demo.next_at {
+                    let offset = PREVIEW_DEMO_FRAMES[demo.index];
+                    let frame = demo.page.frame(offset);
+                    let view = FrameView::rgba(demo.page.width, demo.page.frame_height(), &frame);
+                    let step = self.stitcher.borrow_mut().push_frame(view);
+                    demo.index += 1;
+                    demo.next_at = now + Duration::from_millis(180);
+                    log::debug!("scroll: preview demo frame {} -> {step:?}", demo.index);
+                    if demo.index == PREVIEW_DEMO_FRAMES.len() {
+                        demo.stop_at = now + Duration::from_secs(3);
+                    }
+                }
+                return;
+            }
+            now >= demo.stop_at
+        };
+        if finished {
+            let (width, height, thumb) = {
+                let stitcher = self.stitcher.borrow();
+                (
+                    stitcher.width(),
+                    stitcher.total_height(),
+                    stitcher.thumbnail_bytes(),
+                )
+            };
+            println!(
+                "scroll-preview: PASS frames={} stitched={width}x{height} thumb_bytes={thumb}",
+                PREVIEW_DEMO_FRAMES.len()
+            );
+            self.terminate();
+        }
     }
 
     fn start_capture(&self) {
@@ -546,10 +833,17 @@ impl Session {
     }
 
     fn finish_save(&self) {
+        // The modal save panel sits above the chrome: hide the border, the
+        // preview and the bar first so the panel can never be trapped
+        // behind a status-level window.
+        self.hide_chrome();
         let Some(path) = choose_save_path() else {
             log::info!("scroll: save cancelled; capture resumes");
             self.busy.set(false);
-            self.start_capture();
+            self.restore_chrome();
+            if self.demo.borrow().is_none() {
+                self.start_capture();
+            }
             self.refresh_status();
             return;
         };
@@ -574,10 +868,24 @@ impl Session {
             }
             Err(message) => {
                 log::warn!("scroll: save failed: {message}");
-                self.set_error(&message);
                 self.busy.set(false);
+                self.restore_chrome();
+                self.set_error(&message);
             }
         }
+    }
+
+    fn hide_chrome(&self) {
+        self.border.orderOut(None);
+        self.preview.order_out();
+        self.bar.panel.orderOut(None);
+    }
+
+    fn restore_chrome(&self) {
+        self.border.orderFrontRegardless();
+        self.preview.order_front();
+        self.bar.panel.makeKeyAndOrderFront(None);
+        self.bar.panel.makeKeyWindow();
     }
 
     fn finish_temp(&self) {
@@ -629,12 +937,15 @@ impl Session {
         }
         self.stitcher.borrow_mut().cleanup();
         let stats = self.stitcher.borrow().stats();
+        self.preview.order_out();
+        self.demo.borrow_mut().take();
         self.border.close();
-        self.bar.close();
+        self.bar.panel.close();
         log::info!(
-            "scroll: exiting with {} px ({} content, {} frames, {} appends, {} rejections, {} resyncs, spool {} KiB, last dy {:?} mad {:?} conf {:?})",
+            "scroll: exiting with {} px ({} content, {} frames seen, {} used, {} appends, {} rejections, {} resyncs, spool {} KiB, last dy {:?} mad {:?} conf {:?})",
             stats.total_height,
             stats.content_height,
+            stats.frames_seen,
             stats.frames_used,
             stats.appends,
             stats.rejections,
@@ -654,6 +965,8 @@ impl Session {
     fn cleanup_after_run(&self) {
         self.shutting_down.set(true);
         self.pause_capture();
+        self.preview.order_out();
+        self.demo.borrow_mut().take();
         self.stitcher.borrow_mut().cleanup();
     }
 }
@@ -682,15 +995,10 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
-            // Several translucent rings outside the region: a cheap glow
-            // without a compositing filter or an extra window layer.
-            let rings: [(f64, f64, f64); 4] = [
-                (9.0, 10.0, 0.07),
-                (6.0, 7.0, 0.12),
-                (3.0, 4.5, 0.22),
-                (1.5, 2.0, 0.96),
-            ];
-            for (outset, width, alpha) in rings {
+            // A soft, short halo outside the crisp edge: the same selection
+            // blue as the main overlay (#2985FF), never a neon ring.
+            let glow: [(f64, f64, f64); 3] = [(8.0, 9.0, 0.05), (5.0, 6.0, 0.09), (2.5, 3.0, 0.16)];
+            for (outset, width, alpha) in glow {
                 let x = GLOW - outset;
                 let y = GLOW - outset;
                 let rect = NSRect::new(
@@ -702,19 +1010,26 @@ define_class!(
                 );
                 let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                     rect,
-                    9.0 + outset,
-                    9.0 + outset,
+                    2.0 + outset,
+                    2.0 + outset,
                 );
                 path.setLineWidth(width);
-                let color = NSColor::colorWithSRGBRed_green_blue_alpha(
-                    0.20,
-                    0.66,
-                    1.0,
-                    alpha,
-                );
-                color.setStroke();
+                ns_color(SELECT_BLUE, alpha).setStroke();
                 path.stroke();
             }
+            // The edge itself: 1.5 pt sharp, centred exactly on the region.
+            let edge = GLOW - 0.75;
+            let rect = NSRect::new(
+                NSPoint::new(edge, edge),
+                NSSize::new(
+                    (bounds.size.width - 2.0 * edge).max(1.5),
+                    (bounds.size.height - 2.0 * edge).max(1.5),
+                ),
+            );
+            let path = NSBezierPath::bezierPathWithRect(rect);
+            path.setLineWidth(1.5);
+            ns_color(SELECT_BLUE, 0.98).setStroke();
+            path.stroke();
         }
     }
 );
@@ -865,7 +1180,7 @@ fn make_bar(
     set: &ScreenSet,
     region: &Rect,
     screen: &Screen,
-) -> (Retained<ScrollBarPanel>, Retained<NSTextField>) {
+) -> ScrollBar {
     let origin = bar_origin(*region, screen.frame, (BAR_WIDTH, BAR_HEIGHT), BAR_GAP);
     let appkit = NSRect::new(
         NSPoint::new(origin.x, set.primary_height - origin.y - BAR_HEIGHT),
@@ -884,6 +1199,9 @@ fn make_bar(
     );
     panel.setBecomesKeyOnlyIfNeeded(false);
     panel.setHidesOnDeactivate(false);
+    if let Some(appearance) = aqua_appearance() {
+        panel.setAppearance(Some(&appearance));
+    }
     // SAFETY: koma keeps the panel alive for the helper's lifetime.
     unsafe { panel.setReleasedWhenClosed(false) };
     panel.setMovable(false);
@@ -892,70 +1210,494 @@ fn make_bar(
         NSView::alloc(mtm),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(BAR_WIDTH, BAR_HEIGHT)),
     );
-    view.setWantsLayer(true);
-    let root = CALayer::new();
-    root.setFrame(CGRect::new(
-        CGPoint::new(0.0, 0.0),
-        CGSize::new(BAR_WIDTH, BAR_HEIGHT),
-    ));
-    root.setBackgroundColor(Some(&CGColor::new_generic_rgb(0.075, 0.085, 0.105, 0.985)));
-    root.setCornerRadius(12.0);
-    root.setBorderWidth(1.0);
-    root.setBorderColor(Some(&CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.16)));
-    view.setLayer(Some(&root));
+    let (effect, fill) = frosted_background(mtm, BAR_WIDTH, BAR_HEIGHT, BAR_RADIUS);
+    view.addSubview(&effect);
+    view.addSubview(&fill);
 
-    let status = NSTextField::labelWithString(&NSString::from_str("等待第一帧…"), mtm);
-    status.setFont(Some(&NSFont::boldSystemFontOfSize(12.0)));
-    status.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        0.94, 0.96, 1.0, 1.0,
-    )));
+    let dot = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(12.0, (BAR_HEIGHT - 7.0) / 2.0),
+            NSSize::new(7.0, 7.0),
+        ),
+    );
+    dot.setWantsLayer(true);
+    if let Some(layer) = dot.layer() {
+        layer.setBackgroundColor(Some(&*cg_color(SYSTEM_BLUE, 1.0)));
+        layer.setCornerRadius(3.5);
+    }
+    view.addSubview(&dot);
+
+    let status = NSTextField::labelWithString(&NSString::from_str("向下滚动页面"), mtm);
+    status.setFont(Some(&NSFont::systemFontOfSize(12.5)));
+    status.setTextColor(Some(&ns_color(INK, 1.0)));
     status.setAlignment(NSTextAlignment::Left);
+    status.setFrame(NSRect::new(
+        NSPoint::new(26.0, (BAR_HEIGHT - 18.0) / 2.0),
+        NSSize::new(91.0, 18.0),
+    ));
     view.addSubview(&status);
 
-    // Right-to-left layout: the action buttons end at the bar's right edge,
-    // the live status takes the rest.
-    let specs: [(&str, Sel, f64); 4] = [
-        ("完成并复制", sel!(finishCopy:), 104.0),
-        ("保存", sel!(saveScroll:), 62.0),
-        ("临时路径", sel!(tempScroll:), 82.0),
-        ("取消", sel!(cancelScroll:), 62.0),
-    ];
-    let pad = 12.0;
-    let gap = 8.0;
+    view.addSubview(&divider(mtm, 127.0));
+
+    // The four actions, left to right, all on the pale capsule: save, the
+    // agent hand-off path, cancel, and the green finish that copies.
     let button_y = (BAR_HEIGHT - 28.0) / 2.0;
-    let mut right = BAR_WIDTH - pad;
-    for (title, action, width) in specs {
-        right -= width;
-        // SAFETY: AppKit's button factory; the controller outlives the
-        // helper and the selector is implemented above.
-        let button = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(title),
-                Some(controller as &AnyObject),
-                Some(action),
-                mtm,
-            )
-        };
-        button.setBezelStyle(NSBezelStyle::Push);
-        button.setControlSize(NSControlSize::Small);
-        button.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-        button.setFrame(NSRect::new(
-            NSPoint::new(right, button_y),
-            NSSize::new(width, 28.0),
-        ));
+    let specs: [(&str, Sel, f64, f64, u32, u32); 4] = [
+        ("保存", sel!(saveScroll:), 138.0, 54.0, SECONDARY_FILL, INK),
+        (
+            "复制路径",
+            sel!(tempScroll:),
+            200.0,
+            78.0,
+            SECONDARY_FILL,
+            INK,
+        ),
+        (
+            "取消",
+            sel!(cancelScroll:),
+            286.0,
+            54.0,
+            SECONDARY_FILL,
+            DANGER_RED,
+        ),
+        (
+            "完成",
+            sel!(finishCopy:),
+            348.0,
+            60.0,
+            WECHAT_GREEN,
+            0xFFFFFF,
+        ),
+    ];
+    for (title, action, x, width, fill_color, ink) in specs {
+        let button = make_button(
+            mtm,
+            controller,
+            title,
+            action,
+            NSRect::new(NSPoint::new(x, button_y), NSSize::new(width, 28.0)),
+            fill_color,
+            ink,
+        );
         view.addSubview(&button);
-        right -= gap;
     }
-    status.setFrame(NSRect::new(
-        NSPoint::new(pad, button_y + 5.0),
-        NSSize::new((right - pad).max(120.0), 18.0),
-    ));
+
     panel.setContentView(Some(&view));
-    // Hide after the content view is installed: with
-    // `FullSizeContentView` the standard traffic lights otherwise sit on
-    // top of the status text. `alphaValue` is belt and braces on macOS
-    // versions that re-show them when the panel becomes key.
-    (panel, status)
+    ScrollBar { panel, status, dot }
+}
+
+/// The scrolling helper's light frosted capsule: `NSVisualEffectView`
+/// (Popover, behind-window blending) under a pale `rgba(248,249,251,0.94)`
+/// fill with a 0.5 pt hairline. Returns the material view and the fill; the
+/// caller inserts both and then adds its content above them.
+fn frosted_background(
+    mtm: MainThreadMarker,
+    width: f64,
+    height: f64,
+    radius: f64,
+) -> (Retained<NSVisualEffectView>, Retained<NSView>) {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
+    let effect = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
+    effect.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    effect.setMaterial(NSVisualEffectMaterial::Popover);
+    effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    effect.setState(NSVisualEffectState::Active);
+    effect.setWantsLayer(true);
+    if let Some(appearance) = aqua_appearance() {
+        effect.setAppearance(Some(&appearance));
+    }
+    if let Some(layer) = effect.layer() {
+        layer.setCornerRadius(radius);
+        layer.setMasksToBounds(true);
+    }
+
+    let fill = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    fill.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    fill.setWantsLayer(true);
+    if let Some(layer) = fill.layer() {
+        layer.setBackgroundColor(Some(&*cg_color(PANEL_BG, PANEL_ALPHA)));
+        layer.setCornerRadius(radius);
+        layer.setBorderWidth(0.5);
+        layer.setBorderColor(Some(&*cg_color(HAIRLINE, HAIRLINE_ALPHA)));
+    }
+    (effect, fill)
+}
+
+fn make_button(
+    mtm: MainThreadMarker,
+    controller: &Controller,
+    title: &str,
+    action: Sel,
+    frame: NSRect,
+    fill: u32,
+    ink: u32,
+) -> Retained<NSButton> {
+    // SAFETY: AppKit's button factory; the controller outlives the helper
+    // and the selector is implemented above.
+    let button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &NSString::from_str(title),
+            Some(controller as &AnyObject),
+            Some(action),
+            mtm,
+        )
+    };
+    button.setBezelStyle(NSBezelStyle::Push);
+    button.setControlSize(NSControlSize::Small);
+    button.setBordered(false);
+    button.setFocusRingType(NSFocusRingType::None);
+    button.setWantsLayer(true);
+    if let Some(layer) = button.layer() {
+        layer.setBackgroundColor(Some(&*cg_color(fill, 1.0)));
+        layer.setCornerRadius(BUTTON_RADIUS);
+    }
+    button.setAttributedTitle(&attributed_title(title, 12.0, ink, 1.0));
+    button.setFrame(frame);
+    button
+}
+
+fn attributed_title(text: &str, size: f64, ink: u32, alpha: f64) -> Retained<NSAttributedString> {
+    let font = NSFont::systemFontOfSize(size);
+    let color = ns_color(ink, alpha);
+    // SAFETY: the attribute-name statics are immutable AppKit constants.
+    let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+    let values: [&AnyObject; 2] = [&*font as &AnyObject, &*color as &AnyObject];
+    let attributes = NSDictionary::from_slices(&keys, &values);
+    // SAFETY: font and colour are the documented value types for these keys.
+    unsafe { NSAttributedString::new_with_attributes(&NSString::from_str(text), &attributes) }
+}
+
+fn divider(mtm: MainThreadMarker, x: f64) -> Retained<NSView> {
+    let view = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(x, (BAR_HEIGHT - 18.0) / 2.0),
+            NSSize::new(1.0, 18.0),
+        ),
+    );
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setBackgroundColor(Some(&*cg_color(HAIRLINE, HAIRLINE_ALPHA)));
+    }
+    view
+}
+
+fn cg_color(hex: u32, alpha: f64) -> CFRetained<CGColor> {
+    CGColor::new_generic_rgb(
+        ((hex >> 16) & 0xFF) as f64 / 255.0,
+        ((hex >> 8) & 0xFF) as f64 / 255.0,
+        (hex & 0xFF) as f64 / 255.0,
+        alpha,
+    )
+}
+
+fn ns_color(hex: u32, alpha: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        ((hex >> 16) & 0xFF) as f64 / 255.0,
+        ((hex >> 8) & 0xFF) as f64 / 255.0,
+        (hex & 0xFF) as f64 / 255.0,
+        alpha,
+    )
+}
+
+fn aqua_appearance() -> Option<Retained<NSAppearance>> {
+    // SAFETY: the appearance-name statics are immutable AppKit constants.
+    NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua })
+}
+
+/// The light, frosted control capsule. Owned by [`Session`] for the helper's
+/// lifetime; its dot and text carry the human status.
+struct ScrollBar {
+    panel: Retained<ScrollBarPanel>,
+    status: Retained<NSTextField>,
+    dot: Retained<NSView>,
+}
+
+impl ScrollBar {
+    fn set_status(&self, color: u32, text: &str) {
+        let _animations = ca::NoAnimations::new();
+        if let Some(layer) = self.dot.layer() {
+            layer.setBackgroundColor(Some(&*cg_color(color, 1.0)));
+        }
+        self.status.setStringValue(&NSString::from_str(text));
+    }
+}
+
+/// The live long-image preview card: a 136 pt pale-frosted panel that grows
+/// with the stitched image and always shows the newest rows at its bottom.
+/// Its window is click-through and is excluded from ScreenCaptureKit by the
+/// helper's own-window exclusion.
+struct PreviewPanel {
+    panel: Retained<NSPanel>,
+    effect: Retained<NSVisualEffectView>,
+    card: Retained<NSView>,
+    clip: Retained<CALayer>,
+    image: Retained<CALayer>,
+    edge: Retained<CALayer>,
+    label: Retained<NSTextField>,
+    primary_height: f64,
+    card_height: Cell<f64>,
+    visible: Cell<bool>,
+    caption: RefCell<String>,
+}
+
+impl PreviewPanel {
+    fn new(mtm: MainThreadMarker, primary_height: f64) -> Self {
+        let width = PREVIEW_WIDTH + 2.0 * PREVIEW_SHADOW_PAD;
+        let height = PREVIEW_MIN_HEIGHT + 2.0 * PREVIEW_SHADOW_PAD;
+        let appkit = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
+        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+            NSPanel::alloc(mtm),
+            appkit,
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        panel.setHasShadow(false);
+        panel.setLevel(NSStatusWindowLevel);
+        panel.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        panel.setIgnoresMouseEvents(true);
+        panel.setHidesOnDeactivate(false);
+        if let Some(appearance) = aqua_appearance() {
+            panel.setAppearance(Some(&appearance));
+        }
+        // SAFETY: koma keeps the panel alive for the helper's lifetime.
+        unsafe { panel.setReleasedWhenClosed(false) };
+
+        let root = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
+        );
+        let (effect, card) = frosted_background(mtm, PREVIEW_WIDTH, PREVIEW_MIN_HEIGHT, BAR_RADIUS);
+        // The card needs its own soft shadow and must not clip its sublayers
+        // (the thumbnail clip layer does the clipping), so the shared pale
+        // fill is adjusted to a shadow-casting card here.
+        if let Some(layer) = card.layer() {
+            layer.setMasksToBounds(false);
+            layer.setShadowColor(Some(&*cg_color(0x000000, 0.16)));
+            layer.setShadowOpacity(1.0);
+            layer.setShadowRadius(10.0);
+            layer.setShadowOffset(CGSize::new(0.0, -2.0));
+        }
+        let card_origin = NSPoint::new(PREVIEW_SHADOW_PAD, PREVIEW_SHADOW_PAD);
+        effect.setFrame(NSRect::new(
+            card_origin,
+            NSSize::new(PREVIEW_WIDTH, PREVIEW_MIN_HEIGHT),
+        ));
+        card.setFrame(NSRect::new(
+            card_origin,
+            NSSize::new(PREVIEW_WIDTH, PREVIEW_MIN_HEIGHT),
+        ));
+
+        let clip = CALayer::new();
+        clip.setMasksToBounds(true);
+        clip.setCornerRadius(6.0);
+        clip.setBackgroundColor(Some(&*cg_color(0xFFFFFF, 0.55)));
+        let image = CALayer::new();
+        image.setContentsScale(PREVIEW_SCALE);
+        let edge = CALayer::new();
+        edge.setBackgroundColor(Some(&*cg_color(SYSTEM_BLUE, 0.85)));
+        edge.setHidden(true);
+        clip.addSublayer(&image);
+        clip.addSublayer(&edge);
+        if let Some(layer) = card.layer() {
+            layer.addSublayer(&clip);
+        }
+
+        let label = NSTextField::labelWithString(&NSString::from_str("长图预览"), mtm);
+        label.setFont(Some(&NSFont::systemFontOfSize(10.5)));
+        label.setTextColor(Some(&ns_color(MUTED_INK, 1.0)));
+        label.setAlignment(NSTextAlignment::Center);
+        label.setFrame(NSRect::new(
+            NSPoint::new(0.0, 3.0),
+            NSSize::new(PREVIEW_WIDTH, 14.0),
+        ));
+        card.addSubview(&label);
+
+        root.addSubview(&effect);
+        root.addSubview(&card);
+        panel.setContentView(Some(&root));
+
+        PreviewPanel {
+            panel,
+            effect,
+            card,
+            clip,
+            image,
+            edge,
+            label,
+            primary_height,
+            card_height: Cell::new(PREVIEW_MIN_HEIGHT),
+            visible: Cell::new(false),
+            caption: RefCell::new("长图预览".to_owned()),
+        }
+    }
+
+    fn order_front(&self) {
+        self.panel.orderFrontRegardless();
+        self.visible.set(true);
+    }
+
+    fn order_out(&self) {
+        self.panel.orderOut(None);
+        self.visible.set(false);
+    }
+
+    fn show(&self) {
+        if !self.visible.replace(true) {
+            self.panel.orderFrontRegardless();
+        }
+    }
+
+    /// Recomputes the card's height and placement and, when `redraw` is set,
+    /// pushes the newest thumbnail rows into the card's clip layer.
+    fn update(
+        &self,
+        thumb: Option<FrameView<'_>>,
+        region: Rect,
+        screen: &Screen,
+        caption: &str,
+        redraw: bool,
+    ) {
+        let card_height = preview_card_height(thumb.map_or(0, |view| view.height), region.h);
+        self.card_height.set(card_height);
+
+        let size = (PREVIEW_WIDTH, card_height);
+        let Some(card_origin) = preview_card_origin(region, screen.frame, size, PREVIEW_GAP) else {
+            self.order_out();
+            return;
+        };
+
+        let panel_width = PREVIEW_WIDTH + 2.0 * PREVIEW_SHADOW_PAD;
+        let panel_height = card_height + 2.0 * PREVIEW_SHADOW_PAD;
+        let appkit = NSRect::new(
+            NSPoint::new(
+                card_origin.x - PREVIEW_SHADOW_PAD,
+                self.primary_height - card_origin.y - card_height - PREVIEW_SHADOW_PAD,
+            ),
+            NSSize::new(panel_width, panel_height),
+        );
+
+        let _animations = ca::NoAnimations::new();
+        if self.panel.frame() != appkit {
+            log::debug!(
+                "scroll: preview card at ({:.0}, {:.0}) {:.0}x{:.0} pt",
+                card_origin.x,
+                card_origin.y,
+                PREVIEW_WIDTH,
+                card_height
+            );
+            self.panel.setFrame_display(appkit, true);
+        }
+
+        let card_frame = NSRect::new(
+            NSPoint::new(PREVIEW_SHADOW_PAD, PREVIEW_SHADOW_PAD),
+            NSSize::new(PREVIEW_WIDTH, card_height),
+        );
+        self.effect.setFrame(card_frame);
+        self.card.setFrame(card_frame);
+
+        let clip_height = (card_height - 2.0 * PREVIEW_PADDING - PREVIEW_LABEL_HEIGHT).max(0.0);
+        self.clip.setFrame(CGRect::new(
+            CGPoint::new(PREVIEW_PADDING, PREVIEW_PADDING + PREVIEW_LABEL_HEIGHT),
+            CGSize::new(PREVIEW_THUMB_WIDTH, clip_height),
+        ));
+        self.edge.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(PREVIEW_THUMB_WIDTH, 2.0),
+        ));
+
+        if *self.caption.borrow() != caption {
+            *self.caption.borrow_mut() = caption.to_owned();
+            self.label.setStringValue(&NSString::from_str(caption));
+        }
+
+        let Some(thumb) = thumb else {
+            // SAFETY: clearing a CALayer's contents is safe.
+            unsafe { self.image.setContents(None) };
+            self.edge.setHidden(true);
+            self.show();
+            return;
+        };
+
+        let image_height = thumb.height as f64 / PREVIEW_SCALE;
+        let image_y = (clip_height - image_height).max(0.0);
+        self.image.setFrame(CGRect::new(
+            CGPoint::new(0.0, image_y),
+            CGSize::new(PREVIEW_THUMB_WIDTH, image_height),
+        ));
+        let overflow = thumb.height as f64 / PREVIEW_SCALE > clip_height + 0.01;
+        self.edge.setHidden(!overflow);
+
+        if redraw {
+            match self.render(thumb) {
+                Ok(image) => ca::set_layer_image(&self.image, &image),
+                Err(message) => log::warn!("scroll: preview render failed: {message}"),
+            }
+        }
+        self.show();
+    }
+
+    /// Freezes the retained thumbnail rows into one exact-size CGImage.
+    /// The buffer itself is at most 248 × 2000 RGBA (1.9 MiB); this render
+    /// is a short-lived copy the layer retains, never a second long image.
+    fn render(&self, thumb: FrameView<'_>) -> Result<CFRetained<CGImage>, String> {
+        rgba_to_cgimage(thumb.width, thumb.height, thumb.data)
+    }
+}
+
+/// The card's height: the retained preview rows at 124 pt wide (248 px at
+/// @2×), plus the padding and the caption strip, smoothly clamped between
+/// 96 pt and `min(region height, 520 pt)`. Pure geometry so it is testable.
+fn preview_card_height(thumb_height: u32, region_height: f64) -> f64 {
+    let max_height = region_height.clamp(1.0, PREVIEW_MAX_HEIGHT);
+    let min_height = PREVIEW_MIN_HEIGHT.min(max_height);
+    let image_height = thumb_height as f64 / PREVIEW_SCALE;
+    (image_height + 2.0 * PREVIEW_PADDING + PREVIEW_LABEL_HEIGHT).clamp(min_height, max_height)
+}
+
+/// Where the preview card's top-left corner goes: 12 pt right of the region,
+/// else 12 pt left, else nowhere (the card would cover the selection). Pure
+/// geometry so it is testable.
+fn preview_card_origin(region: Rect, screen: Rect, size: (f64, f64), gap: f64) -> Option<Point> {
+    let right_room = screen.right() - (region.right() + gap);
+    let left_room = region.x - gap - screen.x;
+    let x = if right_room >= size.0 {
+        region.right() + gap
+    } else if left_room >= size.0 {
+        region.x - gap - size.0
+    } else {
+        return None;
+    };
+    let top = region
+        .y
+        .clamp(screen.y, (screen.bottom() - size.1).max(screen.y));
+    Some(Point::new(x, top))
+}
+
+/// The preview's caption in plain language: screenfuls, never pixels or
+/// frame counts. `1.8` keeps one decimal; `2` stays an integer.
+fn screen_estimate(stitched_height: u32, viewport_height: u32) -> String {
+    if viewport_height == 0 {
+        return "长图预览".to_owned();
+    }
+    let ratio = stitched_height as f64 / viewport_height as f64;
+    let rounded = (ratio * 10.0).round() / 10.0;
+    if (rounded - rounded.round()).abs() < 1e-9 {
+        format!("约 {:.0} 屏", rounded)
+    } else {
+        format!("约 {:.1} 屏", rounded)
+    }
 }
 
 /// Where the control bar goes: below the region, else above, else to the
@@ -997,6 +1739,14 @@ fn choose_save_path() -> Option<PathBuf> {
     panel.setNameFieldStringValue(&NSString::from_str(&output::default_png_name()));
     panel.setTitle(Some(&NSString::from_str("保存滚动长截图")));
     panel.setPrompt(Some(&NSString::from_str("保存")));
+    if let Some(appearance) = aqua_appearance() {
+        panel.setAppearance(Some(&appearance));
+    }
+    // The chrome is already ordered out; putting the panel at the status
+    // level keeps it above any other floating window so it can never get
+    // trapped behind one.
+    panel.setLevel(NSStatusWindowLevel);
+    panel.center();
     if panel.runModal() != 1 {
         return None;
     }
@@ -1168,10 +1918,10 @@ impl RegionCapturer {
                     match display {
                         None => Err(format!("no SCDisplay for display {wanted}")),
                         Some(display) => {
-                            // Exclude koma's own windows (the glow border
-                            // and the control bar): they must never appear
-                            // in the stitched image, even if the requested
-                            // region happens to lie under them.
+                            // Exclude koma's own windows (the glow border,
+                            // the control bar and the live preview card):
+                            // they must never appear in the stitched image,
+                            // even if the requested region lies under them.
                             let mut excluded = Vec::new();
                             let pid = std::process::id() as i32;
                             // SAFETY: an object in the callback's content.
@@ -1382,9 +2132,8 @@ fn image_to_rgba(image: &CGImage) -> Result<(u32, u32, Vec<u8>), String> {
 }
 
 /// Copies RGBA rows into a CoreGraphics bitmap and freezes it as an image.
-/// The context stores rows top-down, exactly like the stitcher; the unit
-/// tests use this to pin the orientation contract.
-#[cfg(test)]
+/// The context stores rows top-down, exactly like the stitcher, so the live
+/// preview and the clipboard see the same orientation.
 fn rgba_to_cgimage(width: u32, height: u32, rgba: &[u8]) -> Result<CFRetained<CGImage>, String> {
     let expected = width as usize * height as usize * 4;
     if rgba.len() != expected {
@@ -1525,6 +2274,12 @@ fn selftest() -> Result<(), String> {
             stitcher.content_height()
         ));
     }
+    if stitcher.thumbnail_bytes() > 2 * 1024 * 1024 {
+        return Err(format!(
+            "the live preview is {} bytes, over its 2 MiB budget",
+            stitcher.thumbnail_bytes()
+        ));
+    }
     let expected = page.image();
     let path =
         std::env::temp_dir().join(format!("koma-scroll-selftest-{}.png", std::process::id()));
@@ -1569,7 +2324,8 @@ fn selftest() -> Result<(), String> {
         elapsed.as_secs_f64() * 1000.0
     );
     println!(
-        "scroll-selftest: memory frame_rgba={frame_bytes}B gray={gray_bytes}B band={band_bytes}B features={features}B spool={}B footprint={}",
+        "scroll-selftest: memory frame_rgba={frame_bytes}B gray={gray_bytes}B band={band_bytes}B features={features}B thumb={}B spool={}B footprint={}",
+        stitcher.thumbnail_bytes(),
         stats.spool_bytes,
         footprint
             .map(|mb| format!("{mb:.1}MiB"))
@@ -1673,6 +2429,56 @@ mod tests {
         let placed = bar_origin(region, screen, size, 10.0);
         assert!(placed.x >= 4.0 && placed.x + size.0 <= screen.right() - 4.0 + 0.001);
         assert!(placed.y >= 4.0 && placed.y + size.1 <= screen.bottom() - 4.0 + 0.001);
+    }
+
+    #[test]
+    fn the_preview_sits_beside_the_selection_or_hides() {
+        let screen = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let size = (PREVIEW_WIDTH, 300.0);
+        // Roomy right side: 12 pt from the region's right edge, top aligned.
+        let region = Rect::new(200.0, 200.0, 600.0, 400.0);
+        assert_eq!(
+            preview_card_origin(region, screen, size, PREVIEW_GAP),
+            Some(Point::new(812.0, 200.0))
+        );
+        // The right side is too narrow: flip to the left.
+        let region = Rect::new(700.0, 200.0, 600.0, 400.0);
+        assert_eq!(
+            preview_card_origin(region, screen, size, PREVIEW_GAP),
+            Some(Point::new(552.0, 200.0))
+        );
+        // Neither side leaves the 136 pt card plus its gap: hide.
+        let narrow = Rect::new(0.0, 0.0, 400.0, 900.0);
+        let region = Rect::new(120.0, 200.0, 160.0, 400.0);
+        assert_eq!(preview_card_origin(region, narrow, size, PREVIEW_GAP), None);
+    }
+
+    #[test]
+    fn the_preview_card_grows_with_the_image_and_caps() {
+        // 325 preview rows are 162.5 pt at @2×, plus 12 pt of padding and
+        // the 20 pt caption.
+        let height = preview_card_height(325, 900.0);
+        assert!((height - 194.5).abs() < 0.001, "got {height}");
+        // The card never exceeds the selection or 520 pt.
+        assert_eq!(preview_card_height(2000, 400.0), 400.0);
+        assert_eq!(preview_card_height(2000, 900.0), 520.0);
+        // ... and never drops below 96 pt for a tiny image.
+        assert_eq!(preview_card_height(20, 900.0), 96.0);
+    }
+
+    #[test]
+    fn the_preview_counts_screenfuls_not_pixels() {
+        assert_eq!(screen_estimate(812, 812), "约 1 屏");
+        assert_eq!(screen_estimate(1462, 812), "约 1.8 屏");
+        assert_eq!(screen_estimate(1624, 812), "约 2 屏");
+        assert_eq!(screen_estimate(1000, 0), "长图预览");
+    }
+
+    #[test]
+    fn the_preview_flag_picks_its_own_region() {
+        let parsed = parse(&args(&["--scroll", "--preview"])).expect("valid preview args");
+        assert!(parsed.preview);
+        assert_eq!(parsed.region, None);
     }
 
     #[test]
