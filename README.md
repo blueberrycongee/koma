@@ -176,15 +176,18 @@ with it when it exits.
 
 ### Annotations
 
-- **Six tools** — rectangle, ellipse, arrow, freehand pen, mosaic brush and
-  text. `R` / `E` / `A` / `B` / `M` / `T`, or the toolbar.
+- **Six tools** — rectangle, ellipse, arrow, freehand pen, mosaic (drag a
+  rectangle or paint with the brush) and text. `R` / `E` / `A` / `B` / `M` /
+  `T`, or the toolbar.
 - **Apple palette and weights** — red `#F44336` (default), amber, WeChat
   green `#07C160`, system blue `#007AFF`, white and black `#1C1C1E`; three
   weights that mean stroke width, mosaic block size or text size depending
   on the tool. `Shift` squares rectangles and
   ellipses and draws from the anchor; `Option` draws from the centre.
-- **Style bar** — a compact second popup tucked under the toolbar with the
-  three weights and six swatches, shown while a drawing tool is active.
+- **Style bar** — a compact second popup tucked under the toolbar, shown
+  while a drawing tool is active. Mosaic gets its own tool-specific bar
+  (`框选 / 涂抹 ｜ three block sizes`) with no colour swatches; the other tools
+  show the three weights and six colours.
 - **Text that survives Chinese input** — a borderless, transparent native
   `NSTextView` opens exactly where you click. Marked text, the IME candidate
   window and multi-character composition are AppKit's, so nothing is

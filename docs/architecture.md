@@ -296,7 +296,8 @@ enum Shape {
     Ellipse { rect: CGRect, color: Color, width: f32 },
     Arrow { from: CGPoint, to: CGPoint, color: Color, width: f32 },
     Pen { points: Vec<CGPoint>, color: Color, width: f32 },
-    Mosaic { rect: CGRect, block: u32 },
+    Mosaic { points: Vec<CGPoint>, brush: f64 },
+    MosaicRect { rect: CGRect, block: f64 },
     Text { origin: CGPoint, text: String, color: Color, size: f32 },
 }
 struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape>, draft: Option<Shape> }
@@ -310,8 +311,12 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape>, draft: Option<Shape> 
      可画在 annotation layer。
 - 这样鼠标移动只重绘标注层，不重绘整屏快照；避免 NSH Canvas 的
   高频异步路径（~50 MiB）。
-- **马赛克**：块大小 8–16 px；对每一块从冻结 `CGImage` 采样平均色/
-  中心色，填到标注层；最终合成时用同一算法重放，不保留第二张全屏图。
+- **马赛克**：双模式——默认「框选打码」拖出矩形（`Shift` 正方形、
+  `Option` 中心对称，钳制在选区内），矩形精确映射到冻结帧，按 `block`
+  将区域用 `CGBitmapContext` box 缩到「每块一像素」，再以最近邻贴回矩形；
+  「涂抹」沿用块网格 + 笔刷圆采样。两种模式的预览与导出都走同一份像素
+  计算，框外不溢色、边缘无透明缝。拖动矩形时复用同一个 `CALayer` 并叠加
+  1 pt 淡蓝参考框，松手后参考框消失，只有干净的马赛克像素。
 - **文字**：点击位置放一个原生 `NSTextField`（支持中文输入法/IME），
   提交后成为 `Shape::Text`；字体/字号/颜色固定可选；不做富文本。
 - **画笔**：`mouseDragged` 收集点，距离阈值 1.5 px 去重；绘制用
@@ -808,7 +813,7 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape> }  // undo/redo
   每条只是几何，KB 级。
 
 `src/render.rs` 是唯一的「形状长什么样」实现：`text_image()`、
-`mosaic_image()`、`draw_shapes()`（导出）。预览侧
+`mosaic_image()`、`mosaic_rect_image()`、`draw_shapes()`（导出）。预览侧
 `capture_view::shape_layers()` 只负责把同样的路径/位图塞进
 `CAShapeLayer`/`CALayer`。
 
@@ -962,7 +967,7 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape> }  // undo/redo
   （含回退到 100 %）、滚动步进单调有界、离屏拖拽的最小可见钳制。
 - `render`: 文字排版（1 行 vs 2 行、空串）、文字位图确有彩色像素、矢量
   矩形落在预期像素、箭头实心且头部更宽、马赛克块颜色（红/蓝分界）、
-  文字/马赛克目标矩形位置。
+  矩形马赛克块数/精确覆盖/框外透明/行方向、文字/马赛克目标矩形位置。
 - `output`: 标注合成逐像素校验（描边、内部不变、外部不变）。
 - `pin`: 命令行解析、缺少参数/正面尺寸校验、PNG 往返解码（并断言交接
   文件被删除）。
@@ -970,8 +975,8 @@ struct Annotations { shapes: Vec<Shape>, redo: Vec<Shape> }  // undo/redo
   「koma screenshot 123 / 截图工具」的 `CGImage`，调用本地识别模块，断言
   中英文关键词、字数、耗时；空白图不报错、零字符。
 - `sc`: 合成冻结帧处处不透明（回归 M1 的色带 bug）。
-- `session`: 拖拽草稿几何（矩形/椭圆/箭头/画笔/马赛克、越界裁剪）、
-  「单击不算图形」、样式条贴靠与翻位、预设色索引往返。
+- `session`: 拖拽草稿几何（矩形/椭圆/箭头/画笔/马赛克双模式、越界裁剪）、
+  「单击不算图形」、样式条贴靠、紧凑马赛克宽度与翻位、预设色索引往返。
 
 ### 9.9 已知限制与后续接口
 

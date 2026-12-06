@@ -54,6 +54,8 @@ pub enum UiCommand {
         h: f64,
         width: u8,
         color: u8,
+        mosaic: bool,
+        mosaic_mode: u8,
     },
     MoveStyles {
         x: f64,
@@ -70,6 +72,10 @@ pub enum UiCommand {
     /// The active annotation tool changed (`u8::MAX` = none).
     SetTool {
         tool: u8,
+    },
+    /// The mosaic mode changed (0 = rectangle, 1 = brush).
+    SetMosaicMode {
+        mode: u8,
     },
     Quit,
 }
@@ -104,10 +110,15 @@ struct Signals {
     can_undo: Option<Signal<bool>>,
     can_redo: Option<Signal<bool>>,
     tool: Option<Signal<u8>>,
+    /// The style panel's mosaic branch and its rect/brush choice.
+    styles_is_mosaic: Option<Signal<bool>>,
+    styles_mosaic_mode: Option<Signal<u8>>,
     can_undo_value: bool,
     can_redo_value: bool,
     /// `None`: no tool has been chosen yet (the toolbar's `u8::MAX`).
     tool_value: Option<u8>,
+    styles_is_mosaic_value: bool,
+    styles_mosaic_mode_value: u8,
 }
 
 impl Signals {
@@ -115,17 +126,32 @@ impl Signals {
         self.can_undo_value = can_undo;
         self.can_redo_value = can_redo;
         if let Some(signal) = self.can_undo {
-            signal.set(can_undo);
+            let _ = signal.try_set(can_undo);
         }
         if let Some(signal) = self.can_redo {
-            signal.set(can_redo);
+            let _ = signal.try_set(can_redo);
         }
     }
 
     fn set_tool(&mut self, tool: u8) {
         self.tool_value = Some(tool);
         if let Some(signal) = self.tool {
-            signal.set(tool);
+            let _ = signal.try_set(tool);
+        }
+        self.set_styles_is_mosaic(tool == crate::annotations::Tool::Mosaic as u8);
+    }
+
+    fn set_styles_is_mosaic(&mut self, is_mosaic: bool) {
+        self.styles_is_mosaic_value = is_mosaic;
+        if let Some(signal) = self.styles_is_mosaic {
+            let _ = signal.try_set(is_mosaic);
+        }
+    }
+
+    fn set_styles_mosaic_mode(&mut self, mode: u8) {
+        self.styles_mosaic_mode_value = mode;
+        if let Some(signal) = self.styles_mosaic_mode {
+            let _ = signal.try_set(mode);
         }
     }
 }
@@ -148,6 +174,18 @@ pub(crate) fn register_signals(can_undo: Signal<bool>, can_redo: Signal<bool>, t
         ui.signals.can_undo = Some(can_undo);
         ui.signals.can_redo = Some(can_redo);
         ui.signals.tool = Some(tool);
+    });
+}
+
+/// Called by the style panel's component so the engine can switch its
+/// mosaic branch (and highlight the mode) without rebuilding the window.
+pub(crate) fn register_style_signals(is_mosaic: Signal<bool>, mosaic_mode: Signal<u8>) {
+    UI.with(|ui| {
+        let mut ui = ui.borrow_mut();
+        is_mosaic.set(ui.signals.styles_is_mosaic_value);
+        mosaic_mode.set(ui.signals.styles_mosaic_mode_value);
+        ui.signals.styles_is_mosaic = Some(is_mosaic);
+        ui.signals.styles_mosaic_mode = Some(mosaic_mode);
     });
 }
 
@@ -287,6 +325,11 @@ fn apply(command: UiCommand) {
                 if let Some(toolbar) = ui.toolbar.take() {
                     toolbar.close();
                 }
+                // The window's signals are disposed with its component; a
+                // later SetTool/SetHistory must not write through them.
+                ui.signals.can_undo = None;
+                ui.signals.can_redo = None;
+                ui.signals.tool = None;
             }
             UiCommand::OpenStyles {
                 x,
@@ -295,10 +338,15 @@ fn apply(command: UiCommand) {
                 h,
                 width,
                 color,
+                mosaic,
+                mosaic_mode,
             } => {
-                // The panel's content is tool-independent (weights + colours),
-                // so an open panel just moves; the colours and weights are
-                // its own signals.
+                // The panel's content is tool-dependent (weights + colours,
+                // or the mosaic mode + block sizes), so the signal is updated
+                // even when the window already exists. Its width also follows
+                // the tool and stays right-aligned with the toolbar.
+                ui.signals.set_styles_is_mosaic(mosaic);
+                ui.signals.set_styles_mosaic_mode(mosaic_mode);
                 if let Some(styles) = &ui.styles {
                     styles.set_bounds(WindowFrame {
                         x: Some(Points(x as f32)),
@@ -364,6 +412,8 @@ fn apply(command: UiCommand) {
                 if let Some(styles) = ui.styles.take() {
                     styles.close();
                 }
+                ui.signals.styles_is_mosaic = None;
+                ui.signals.styles_mosaic_mode = None;
             }
             UiCommand::CloseOverlays => {
                 for overlay in ui.overlays.drain(..) {
@@ -378,6 +428,7 @@ fn apply(command: UiCommand) {
                 ui.signals.set_history(can_undo, can_redo)
             }
             UiCommand::SetTool { tool } => ui.signals.set_tool(tool),
+            UiCommand::SetMosaicMode { mode } => ui.signals.set_styles_mosaic_mode(mode),
             UiCommand::Quit => {
                 log::info!("capture: quitting");
                 quit();
@@ -396,4 +447,9 @@ pub fn set_tool(tool: Option<u8>) {
     push(UiCommand::SetTool {
         tool: tool.unwrap_or(u8::MAX),
     });
+}
+
+/// Updates the style panel's rect/brush highlight.
+pub fn set_mosaic_mode(mode: u8) {
+    push(UiCommand::SetMosaicMode { mode });
 }

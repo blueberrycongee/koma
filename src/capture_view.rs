@@ -197,6 +197,10 @@ pub struct Ivars {
     mosaic_points: Cell<usize>,
     mosaic_brush_bits: Cell<u64>,
     mosaic_bounds: Cell<(f64, f64)>,
+    /// The rectangle grid (`origin`, `block`, `cols × rows`) whose averaged
+    /// bitmap is in `draft_mosaic`; between block boundaries a drag reuses
+    /// it and only stretches the layer frame.
+    mosaic_rect_key: Cell<Option<(u64, u64, u64, u32, u32)>>,
 }
 
 define_class!(
@@ -473,8 +477,11 @@ impl CaptureView {
         draft_mosaic.setMagnificationFilter(unsafe { kCAFilterNearest });
         draft_mosaic.setMinificationFilter(unsafe { kCAFilterNearest });
         draft_mosaic.setHidden(true);
-        draft_root.addSublayer(&draft_vector);
+        // The mosaic bitmap goes below the vector layer: a dragged
+        // `MosaicRect` draws its 1 pt reference frame on `draft_vector`,
+        // which must stay visible above the live pixel preview.
         draft_root.addSublayer(&draft_mosaic);
+        draft_root.addSublayer(&draft_vector);
         anno_root.addSublayer(&committed_root);
         anno_root.addSublayer(&draft_root);
         root.addSublayer(&anno_root);
@@ -590,6 +597,7 @@ impl CaptureView {
             mosaic_points: Cell::new(0),
             mosaic_brush_bits: Cell::new(0),
             mosaic_bounds: Cell::new((0.0, 0.0)),
+            mosaic_rect_key: Cell::new(None),
         };
         let view = Self::alloc(mtm).set_ivars(ivars);
         // SAFETY: NSView's designated initializer, on the main thread.
@@ -1167,12 +1175,27 @@ impl CaptureView {
             // without producing a new bitmap, and hiding/clearing the layer
             // here made the whole preview blink off and on at the drag rate.
             // Only a draft that is not a mosaic clears the mosaic layer.
-            let keep_mosaic = matches!(state.draft, Some(Shape::Mosaic { .. }));
+            let keep_mosaic = matches!(
+                state.draft,
+                Some(Shape::Mosaic { .. } | Shape::MosaicRect { .. })
+            );
             reset_draft_layers(&ivars.draft_vector, &ivars.draft_mosaic, keep_mosaic);
             match (selection, state.draft.as_ref()) {
                 (Some(selection), Some(Shape::Mosaic { points, brush })) => {
                     let transform = ViewTransform::layer(size.height, Point::default());
                     self.sync_draft_mosaic(points, *brush, &transform, selection, image);
+                }
+                (Some(selection), Some(Shape::MosaicRect { rect, block })) => {
+                    let transform = ViewTransform::layer(size.height, Point::default());
+                    self.sync_draft_mosaic_rect(*rect, *block, &transform, selection, image);
+                    // The thin reference frame is only a drag aid; the
+                    // committed shape is the clean pixel mosaic alone.
+                    show_mosaic_reference_frame(
+                        &ivars.draft_vector,
+                        *rect,
+                        &transform,
+                        ivars.display.scale,
+                    );
                 }
                 (Some(_selection), Some(draft)) => {
                     if let (Some(path), Some(paint)) = (
@@ -1205,6 +1228,7 @@ impl CaptureView {
                 ivars.mosaic_points.set(0);
                 ivars.mosaic_brush_bits.set(0);
                 ivars.mosaic_bounds.set((0.0, 0.0));
+                ivars.mosaic_rect_key.set(None);
             }
             ivars.draft_built.set(state.draft_version);
         }
@@ -1269,6 +1293,58 @@ impl CaptureView {
             CGSize::new(frame.w, frame.h),
         ));
         set_layer_image(&ivars.draft_mosaic, &mosaic.image);
+        ivars.draft_mosaic.setContentsScale(ivars.display.scale);
+        ivars.draft_mosaic.setHidden(false);
+    }
+
+    /// Updates the live `draft_mosaic` bitmap for a dragged rectangle. The
+    /// layer is reused and never hidden/cleared first: every mouse move
+    /// swaps only its contents and frame, so the 120 Hz drag never blinks.
+    fn sync_draft_mosaic_rect(
+        &self,
+        rect: Rect,
+        block: f64,
+        transform: &ViewTransform,
+        selection: Rect,
+        image: Option<&CGImage>,
+    ) {
+        let ivars = self.ivars();
+        // A missing source or a zero-sized drag keeps the last bitmap on
+        // screen; hiding it here would flash the frozen frame through.
+        let Some(image) = image else { return };
+        let source = render::Source {
+            image,
+            screen: &ivars.display,
+            selection,
+        };
+        // The frame always follows the pointer; the averaged bitmap only has
+        // to be re-rasterized when the block grid changes (or the drag origin
+        // moves). Between block boundaries the existing bitmap is stretched
+        // with nearest-neighbour, which is both crisp and flicker-free.
+        let frame = transform.rect(rect);
+        ivars.draft_mosaic.setFrame(CGRect::new(
+            CGPoint::new(frame.x, frame.y),
+            CGSize::new(frame.w, frame.h),
+        ));
+        let (cols, rows) = render::mosaic_rect_grid(rect, block, ivars.display.scale);
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let key = (
+            rect.x.to_bits(),
+            rect.y.to_bits(),
+            block.to_bits(),
+            cols,
+            rows,
+        );
+        if ivars.mosaic_rect_key.get() != Some(key) {
+            let Some(mosaic) = render::mosaic_rect_image(rect, block, &source, ivars.display.scale)
+            else {
+                return;
+            };
+            set_layer_image(&ivars.draft_mosaic, &mosaic.image);
+            ivars.mosaic_rect_key.set(Some(key));
+        }
         ivars.draft_mosaic.setContentsScale(ivars.display.scale);
         ivars.draft_mosaic.setHidden(false);
     }
@@ -1460,12 +1536,43 @@ impl nsh_platform_macos::NativeComponent for CaptureViewComponent {
 /// blink off and on at the pointer's rate.
 fn reset_draft_layers(vector: &CAShapeLayer, mosaic: &CALayer, mosaic_draft: bool) {
     vector.setHidden(true);
+    // The mosaic drag's guide is a plain 1 pt border on this reusable layer;
+    // a vector draft must not inherit it.
+    vector.setBorderWidth(0.0);
+    vector.setBorderColor(None);
     if !mosaic_draft {
         mosaic.setHidden(true);
         // SAFETY: `contents` is the CGImage the layer was given; clearing
         // it is the documented way to drop that reference.
         unsafe { mosaic.setContents(None) };
     }
+}
+
+/// The restrained 1 pt `rgba(41, 133, 255, 0.75)` frame that accompanies a
+/// rectangle-mosaic drag. It lives on the reusable vector draft layer and is
+/// gone as soon as the drag commits — the saved pixels carry no outline.
+fn show_mosaic_reference_frame(
+    vector: &CAShapeLayer,
+    rect: Rect,
+    transform: &ViewTransform,
+    scale: f64,
+) {
+    let frame = transform.rect(rect);
+    let stroke = CGColor::new_generic_rgb(41.0 / 255.0, 133.0 / 255.0, 255.0 / 255.0, 0.75);
+    // A layer border (not a path) keeps a 120 Hz drag from re-tessellating a
+    // shape every event while it still follows the exact rectangle.
+    vector.setFrame(CGRect::new(
+        CGPoint::new(frame.x, frame.y),
+        CGSize::new(frame.w, frame.h),
+    ));
+    vector.setPath(None);
+    vector.setBackgroundColor(None);
+    vector.setFillColor(None);
+    vector.setStrokeColor(None);
+    vector.setBorderColor(Some(&stroke));
+    vector.setBorderWidth(1.0);
+    vector.setContentsScale(scale);
+    vector.setHidden(false);
 }
 
 /// The preview layers for one shape on one display: vector shapes become a
@@ -1539,6 +1646,41 @@ fn shape_layers(
                 mosaic.rect.y
             );
             if !mosaic.rect.intersects(&local_part) {
+                return out;
+            }
+            let layer = CALayer::new();
+            disable_implicit_actions(&layer);
+            let frame = transform.rect(mosaic.rect);
+            layer.setFrame(CGRect::new(
+                CGPoint::new(frame.x, frame.y),
+                CGSize::new(frame.w, frame.h),
+            ));
+            set_layer_image(&layer, &mosaic.image);
+            layer.setContentsGravity(unsafe { kCAGravityResize });
+            layer.setMagnificationFilter(unsafe { kCAFilterNearest });
+            layer.setMinificationFilter(unsafe { kCAFilterNearest });
+            layer.setContentsScale(display.scale);
+            out.push(layer);
+        }
+        Shape::MosaicRect { rect, block } => {
+            let Some(image) = image else { return out };
+            let source = render::Source {
+                image,
+                screen: display,
+                selection,
+            };
+            let Some(mosaic) = render::mosaic_rect_image(*rect, *block, &source, display.scale)
+            else {
+                return out;
+            };
+            log::debug!(
+                "view: mosaic rect {}x{} block(s) at ({:.0}, {:.0})",
+                mosaic.cols,
+                mosaic.rows,
+                rect.x,
+                rect.y
+            );
+            if !rect.intersects(&local_part) {
                 return out;
             }
             let layer = CALayer::new();
@@ -2220,6 +2362,51 @@ mod tests {
         // Committing the stroke (draft becomes None) must clear it, so the
         // next stroke does not start with this bitmap.
         reset_draft_layers(&vector, &mosaic, false);
+        assert!(mosaic.isHidden());
+        // SAFETY: as above.
+        assert!(unsafe { mosaic.contents() }.is_none());
+    }
+
+    /// The rectangle mode reuses the same live mosaic layer and adds only a
+    /// 1 pt reference frame on the vector layer; neither layer may blink or
+    /// carry the outline into the committed shape.
+    #[test]
+    fn a_mosaic_rect_draft_keeps_its_live_layer_and_reference_frame() {
+        let space = CGColorSpace::new_device_rgb().unwrap();
+        let info = objc2_core_graphics::CGImageAlphaInfo::PremultipliedLast.0
+            | objc2_core_graphics::CGImageByteOrderInfo::Order32Big.0;
+        // SAFETY: our own 2×2 RGBA bitmap, used as the layer's preview.
+        let source =
+            unsafe { CGBitmapContextCreate(std::ptr::null_mut(), 2, 2, 8, 8, Some(&space), info) }
+                .unwrap();
+        let image = CGBitmapContextCreateImage(Some(&source)).unwrap();
+        let vector = CAShapeLayer::new();
+        let mosaic = CALayer::new();
+        set_layer_image(&mosaic, &image);
+        mosaic.setHidden(false);
+
+        let transform = ViewTransform::layer(800.0, Point::new(40.0, 30.0));
+        let rect = Rect::new(10.0, 12.0, 120.0, 48.0);
+        for _frame in 0..3 {
+            let keep_mosaic = matches!(
+                Some(&Shape::MosaicRect { rect, block: 16.0 }),
+                Some(Shape::MosaicRect { .. })
+            );
+            reset_draft_layers(&vector, &mosaic, keep_mosaic);
+            show_mosaic_reference_frame(&vector, rect, &transform, 2.0);
+            assert!(!mosaic.isHidden(), "the live mosaic layer was hidden");
+            // SAFETY: reading the layer's own contents property.
+            assert!(
+                unsafe { mosaic.contents() }.is_some(),
+                "the live mosaic bitmap was cleared"
+            );
+            assert!(!vector.isHidden(), "the reference frame is not visible");
+            assert_eq!(vector.borderWidth(), 1.0);
+            assert!(vector.borderColor().is_some());
+        }
+        // The drag commit drops the frame and the live bitmap together.
+        reset_draft_layers(&vector, &mosaic, false);
+        assert!(vector.isHidden());
         assert!(mosaic.isHidden());
         // SAFETY: as above.
         assert!(unsafe { mosaic.contents() }.is_none());

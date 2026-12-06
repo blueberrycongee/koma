@@ -10,6 +10,25 @@ project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Rectangle mosaic mode (the default) alongside the freehand brush: drag a box
+  to hide a whole chat bubble, table row or key in one gesture, with `Shift`
+  for a square, `Option` for a centred box, live 120 Hz preview, a restrained
+  1 pt reference frame while dragging, and full `⌘Z` / `⌘⇧Z` history.
+- `render::mosaic_rect_image()` maps the rectangle exactly onto the frozen
+  frame, averages each block through a `CGBitmapContext` box downscale and
+  draws it back with nearest-neighbour interpolation, so preview, copy, save,
+  temp path, pin and beautifier exports are pixel-identical with no edge
+  bleed or uncovered seams.
+
+### Changed
+
+- The mosaic style bar no longer shows six meaningless colour swatches: it is
+  a compact tool-specific bar with `框选 / 涂抹` mode pills and the same three
+  block-size dots, right-aligned under the toolbar (`196 × 36 pt`); the other
+  five tools keep their `[weights] | [colours]` bar (`252 × 36 pt`).
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

@@ -22,7 +22,7 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 
 use crate::{
-    annotations::{self, Annotations, Shape, Style, Tool, Weight},
+    annotations::{self, Annotations, MosaicMode, Shape, Style, Tool, Weight},
     capture_view::CaptureViewComponent,
     config::Config,
     geometry::{
@@ -39,8 +39,12 @@ use crate::{
 /// 1 pt dividers with 4 pt margins, 2 pt gaps, 8 pt side padding.
 pub const TOOLBAR_SIZE: (f64, f64) = (548.0, 40.0);
 /// The annotation style bar (three weights, six colours), tucked under the
-/// toolbar while a drawing tool is active.
+/// toolbar while a drawing tool is active. The mosaic bar is narrower: it
+/// swaps the six colours for the rect/brush mode switch.
 pub const STYLES_SIZE: (f64, f64) = (252.0, 36.0);
+/// The mosaic style bar: `框选 / 涂抹 ｜ three block sizes`, right-aligned
+/// with the toolbar's trailing edge exactly like the normal bar.
+pub const MOSAIC_STYLES_SIZE: (f64, f64) = (196.0, 36.0);
 /// The gap between the toolbar and the style bar.
 const STYLES_GAP: f64 = 6.0;
 
@@ -105,6 +109,8 @@ pub enum MainAction {
     Tool(u8),
     /// Pick one of the three weights.
     Width(u8),
+    /// Pick the mosaic mode: 0 = rectangle, 1 = brush.
+    MosaicMode(u8),
     /// Pick one of the six preset colours.
     Color(u8),
     Ocr,
@@ -184,6 +190,7 @@ fn run_main(action: MainAction) {
         MainAction::Redo => session.redo(),
         MainAction::Tool(index) => session.toggle_tool(index),
         MainAction::Width(index) => session.set_weight(index),
+        MainAction::MosaicMode(index) => session.set_mosaic_mode(index),
         MainAction::Color(index) => session.set_color(index),
         MainAction::Ocr => {
             if let Err(e) = session.ocr_now() {
@@ -263,7 +270,8 @@ fn raise_popups() {
         let size = window.frame().size;
         let near = |a: f64, b: f64| (a - b).abs() < 2.0;
         let popup = (near(size.width, TOOLBAR_SIZE.0) && near(size.height, TOOLBAR_SIZE.1))
-            || (near(size.width, STYLES_SIZE.0) && near(size.height, STYLES_SIZE.1));
+            || (near(size.width, STYLES_SIZE.0) && near(size.height, STYLES_SIZE.1))
+            || (near(size.width, MOSAIC_STYLES_SIZE.0) && near(size.height, MOSAIC_STYLES_SIZE.1));
         if popup && window.level() <= NSStatusWindowLevel {
             window.setLevel(NSStatusWindowLevel + 2);
             window.orderFrontRegardless();
@@ -347,6 +355,8 @@ pub struct State {
     pub corner_feedback: Option<Instant>,
     /// Colour + weight used for the next shape.
     pub style: Style,
+    /// Rectangle (default) or brush mosaic.
+    pub mosaic_mode: MosaicMode,
     /// The shape being dragged right now (not committed yet).
     pub draft: Option<Shape>,
     /// Bumped whenever `draft` changes: the overlay rebuilds just the draft
@@ -459,6 +469,7 @@ impl Session {
                 corner_radius: 0.0,
                 corner_feedback: None,
                 style,
+                mosaic_mode: MosaicMode::default(),
                 draft: None,
                 draft_version: 0,
                 revision: 0,
@@ -989,11 +1000,52 @@ impl Session {
         }
         let mosaic_stats = perf_stats(|i| self.mouse_dragged(mosaic_at(i), false, false), 200);
 
+        // Rectangle mosaic: every frame re-averages the cropped region into
+        // the reused live layer (plus the 1 pt reference frame), the path
+        // that must stay flicker-free while the box is stretched.
+        {
+            let mut state = self.state.borrow_mut();
+            state.draft = None;
+            state.draft_version += 1;
+            state.drag = Drag::None;
+        }
+        self.refresh();
+        let rect_anchor = Point::new(selection.x + 12.0, selection.y + 16.0);
+        {
+            let mut state = self.state.borrow_mut();
+            state.tool = Some(Tool::Mosaic);
+            state.mosaic_mode = MosaicMode::Rect;
+            state.style = Style {
+                color: annotations::PRESETS[1],
+                weight: Weight::Medium,
+            };
+            state.draft = Some(Shape::MosaicRect {
+                rect: Rect::new(12.0, 16.0, 1.0, 1.0),
+                block: Weight::Medium.mosaic(),
+            });
+            state.draft_version += 1;
+            state.drag = Drag::Draw {
+                anchor: rect_anchor,
+            };
+            state.magnifier = true;
+        }
+        let rect_at = |i: usize| {
+            Point::new(
+                selection.x + 12.0 + i as f64 * 2.5,
+                selection.y + 16.0 + (i as f64 * 0.09).sin() * selection.h * 0.22,
+            )
+        };
+        for i in 0..10 {
+            self.mouse_dragged(rect_at(i), false, false);
+        }
+        let rect_stats = perf_stats(|i| self.mouse_dragged(rect_at(i), false, false), 200);
+
         for (name, (median, p99)) in [
             ("hover+magnifier", hover_stats),
             ("selection drag", select_stats),
             ("pen drag", pen_stats),
-            ("mosaic drag", mosaic_stats),
+            ("mosaic brush", mosaic_stats),
+            ("mosaic rect", rect_stats),
         ] {
             log::info!("perf: {name:16} median {median:.3} ms   p99 {p99:.3} ms   (200 frames)");
         }
@@ -1001,12 +1053,14 @@ impl Session {
             .0
             .max(select_stats.0)
             .max(pen_stats.0)
-            .max(mosaic_stats.0);
+            .max(mosaic_stats.0)
+            .max(rect_stats.0);
         let worst_p99 = hover_stats
             .1
             .max(select_stats.1)
             .max(pen_stats.1)
-            .max(mosaic_stats.1);
+            .max(mosaic_stats.1)
+            .max(rect_stats.1);
         if worst_median < 1.0 && worst_p99 < 8.3 {
             log::info!(
                 "perf: PASS (worst median {worst_median:.3} ms < 1.0 ms, worst p99 {worst_p99:.3} ms < 8.3 ms)"
@@ -1072,6 +1126,10 @@ impl Session {
                     })
                     .collect(),
                 brush: Weight::Medium.mosaic(),
+            },
+            Shape::MosaicRect {
+                rect: Rect::new(w * 0.56, h * 0.72, w * 0.30, h * 0.16),
+                block: Weight::Thick.mosaic(),
             },
             Shape::Text {
                 origin: Point::new(w * 0.52, h * 0.66),
@@ -1428,12 +1486,20 @@ impl Session {
                     local.y.clamp(0.0, selection.h),
                 );
                 let style = state.style;
+                let mosaic_mode = state.mosaic_mode;
                 if tool == Tool::Text {
                     drop(state);
                     self.begin_text(anchor, host);
                     return;
                 }
-                state.draft = Some(draft_shape(tool, anchor, anchor, style, selection));
+                state.draft = Some(draft_shape(
+                    tool,
+                    mosaic_mode,
+                    anchor,
+                    anchor,
+                    style,
+                    selection,
+                ));
                 state.draft_version += 1;
                 state.drag = Drag::Draw { anchor };
                 drop(state);
@@ -1573,6 +1639,7 @@ impl Session {
                     (global.y - selection.y).clamp(0.0, selection.h),
                 );
                 let freehand = tool.map(|t| t.is_freehand()).unwrap_or(false);
+                let mosaic_mode = state.mosaic_mode;
                 let mut changed = false;
                 if let Some(shape) = state.draft.as_mut() {
                     match shape {
@@ -1581,7 +1648,9 @@ impl Session {
                             // the stroke: no path, no bitmap, no refresh.
                             changed = annotations::push_point(points, current);
                         }
-                        Shape::Rect { rect, .. } | Shape::Ellipse { rect, .. } => {
+                        Shape::Rect { rect, .. }
+                        | Shape::Ellipse { rect, .. }
+                        | Shape::MosaicRect { rect, .. } => {
                             *rect = drag_rect(anchor, current, shift, option)
                                 .intersect(&Rect::new(0.0, 0.0, selection.w, selection.h));
                             changed = true;
@@ -1593,7 +1662,14 @@ impl Session {
                         Shape::Text { .. } => {}
                     }
                 } else if !freehand && let Some(tool) = tool {
-                    state.draft = Some(draft_shape(tool, anchor, current, style, selection));
+                    state.draft = Some(draft_shape(
+                        tool,
+                        mosaic_mode,
+                        anchor,
+                        current,
+                        style,
+                        selection,
+                    ));
                     changed = true;
                 }
                 if changed {
@@ -1864,9 +1940,14 @@ impl Session {
     /// The style bar follows the toolbar: open it when a tool is active,
     /// close it otherwise, and move it when the toolbar moves.
     fn refresh_styles(&self) {
-        let (tool, style, toolbar) = {
+        let (tool, style, mosaic_mode, toolbar) = {
             let state = self.state.borrow();
-            (state.tool, state.style, state.toolbar_frame)
+            (
+                state.tool,
+                state.style,
+                state.mosaic_mode,
+                state.toolbar_frame,
+            )
         };
         let Some(tool) = tool else {
             crate::ui::push(crate::ui::UiCommand::CloseStyles);
@@ -1879,16 +1960,18 @@ impl Session {
         let Some(screen) = self.set.dominant_screen(toolbar).cloned() else {
             return;
         };
-        let origin = styles_origin(toolbar, screen.frame);
+        let size = styles_size(Some(tool));
+        let origin = styles_origin(toolbar, screen.frame, size);
         crate::ui::push(crate::ui::UiCommand::OpenStyles {
             x: origin.x,
             y: origin.y,
-            w: STYLES_SIZE.0,
-            h: STYLES_SIZE.1,
+            w: size.0,
+            h: size.1,
             width: style.weight.index() as u8,
             color: preset_index(style.color),
+            mosaic: tool == Tool::Mosaic,
+            mosaic_mode: mosaic_mode.as_u8(),
         });
-        let _ = tool;
     }
 
     pub fn set_weight(self: &Rc<Self>, index: u8) {
@@ -1896,6 +1979,21 @@ impl Session {
         self.state.borrow_mut().style.weight = weight;
         log::info!("capture: weight {}", weight.label());
         self.refresh();
+    }
+
+    pub fn set_mosaic_mode(self: &Rc<Self>, index: u8) {
+        let mode = MosaicMode::from_index(index);
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let changed = state.mosaic_mode != mode;
+            state.mosaic_mode = mode;
+            changed
+        };
+        if changed {
+            log::info!("capture: mosaic mode {}", mode.as_u8());
+            crate::ui::set_mosaic_mode(mode.as_u8());
+            self.refresh();
+        }
     }
 
     pub fn set_color(self: &Rc<Self>, index: u8) {
@@ -2059,6 +2157,7 @@ impl Session {
         };
         let origin = toolbar_origin(rect, screen.frame, TOOLBAR_SIZE, 8.0);
         let frame = Rect::new(origin.x, origin.y, TOOLBAR_SIZE.0, TOOLBAR_SIZE.1);
+        let size = styles_size(state.tool);
         drop(state);
         self.state.borrow_mut().toolbar_frame = Some(frame);
         if self.state.borrow().toolbar_open {
@@ -2067,7 +2166,7 @@ impl Session {
                 y: origin.y,
             });
             if let Some(screen) = self.set.dominant_screen(rect).cloned() {
-                let styles = styles_origin(frame, screen.frame);
+                let styles = styles_origin(frame, screen.frame, size);
                 crate::ui::push(crate::ui::UiCommand::MoveStyles {
                     x: styles.x,
                     y: styles.y,
@@ -2412,14 +2511,21 @@ fn tool_wash(active: bool) -> AdaptiveColor {
     }
 }
 
-/// The line under the toolbar: three weights and the six preset colours.
-/// It carries its own signals, so clicking a swatch highlights it without a
-/// round trip through the main thread (the main thread is told either way).
+/// The line under the toolbar. It carries its own signals, so clicking a
+/// weight, swatch or mosaic mode highlights it without a round trip through
+/// the main thread (the main thread is told either way).
+///
+/// Mosaic gets a bar of its own: the six colour dots are meaningless for
+/// pixels, so it shows `框选 / 涂抹 ｜ three block sizes` instead. The panel
+/// width follows the tool (`196 pt` vs `252 pt`) and stays right-aligned.
 pub(crate) fn style_panel() -> impl IntoElement {
     let initial = crate::ui::initial_style();
     let width = signal(initial.0);
     let color = signal(initial.1);
-    let mut row = view()
+    let is_mosaic = signal(false);
+    let mosaic_mode = signal(0u8);
+    crate::ui::register_style_signals(is_mosaic, mosaic_mode);
+    view()
         .flex_row()
         .items_center()
         .justify_center()
@@ -2430,8 +2536,17 @@ pub(crate) fn style_panel() -> impl IntoElement {
         .bg(rgba(PANEL_BG))
         .border_1()
         .border_color(rgba(HAIRLINE))
-        .macos_backdrop(capsule_backdrop());
-    // Three dots growing with the stroke: 5, 8 and 11 pt.
+        .macos_backdrop(capsule_backdrop())
+        .child(
+            when(is_mosaic, move || mosaic_style_controls(width, mosaic_mode))
+                .otherwise(move || colour_style_controls(width, color)),
+        )
+}
+
+/// The three weight dots, shared by both style bars. The dot itself is the
+/// visual: 5, 8 and 11 pt for thin, medium and thick.
+fn weight_dots(width: Signal<u8>) -> AnyElement {
+    let mut row = view().flex_row().items_center().gap(px(2.0));
     for (index, weight) in Weight::ALL.iter().enumerate() {
         let index = index as u8;
         let diameter = match weight {
@@ -2467,7 +2582,17 @@ pub(crate) fn style_panel() -> impl IntoElement {
                 ),
         );
     }
-    row = row.child(divider(16.0, 4.0));
+    row.into_element()
+}
+
+/// The normal toolbar's style row: three weights, a divider, six colours.
+fn colour_style_controls(width: Signal<u8>, color: Signal<u8>) -> AnyElement {
+    let mut row = view()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .child(weight_dots(width))
+        .child(divider(16.0, 4.0));
     for (index, preset) in annotations::PRESETS.iter().enumerate() {
         let index = index as u8;
         let fill = style_color(*preset);
@@ -2508,7 +2633,58 @@ pub(crate) fn style_panel() -> impl IntoElement {
                 ),
         );
     }
-    row
+    row.into_element()
+}
+
+/// The mosaic style row: rect/brush mode pills, a divider, three granularity
+/// dots. There is deliberately no colour swatch in this branch.
+fn mosaic_style_controls(width: Signal<u8>, mode: Signal<u8>) -> AnyElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .child(mode_pill("框选", 0, mode))
+        .child(mode_pill("涂抹", 1, mode))
+        .child(divider(16.0, 4.0))
+        .child(weight_dots(width))
+        .into_element()
+}
+
+/// One compact 26 pt mode pill: a pale blue wash and `#007AFF` text when
+/// active, otherwise transparent with dark ink.
+fn mode_pill(label: &'static str, index: u8, mode: Signal<u8>) -> AnyElement {
+    button()
+        .h(px(26.0))
+        .px(px(9.0))
+        .rounded(px(6.0))
+        .items_center()
+        .justify_center()
+        .bg(move || {
+            if mode.get() == index {
+                AdaptiveColor::from(rgba(ACCENT_WASH))
+            } else {
+                AdaptiveColor::from(rgba(0x00000000))
+            }
+        })
+        .hover(|style| style.brightness(HOVER_DIM))
+        .active(|style| style.brightness(PRESS_DIM))
+        .on_press(move || {
+            mode.set(index);
+            dispatch(MainAction::MosaicMode(index));
+        })
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if mode.get() == index {
+                        AdaptiveColor::from(rgba(ACCENT))
+                    } else {
+                        AdaptiveColor::from(rgba(0x3A3D45FF))
+                    }
+                }),
+        )
+        .into_element()
 }
 
 /// A preset colour as the reactive fill of a swatch.
@@ -2654,8 +2830,16 @@ pub(crate) fn toolbar() -> impl IntoElement {
 
 /// A fresh draft for `tool` as the pointer moves from `anchor` to `current`
 /// (both selection-local points). Text never has a draft: it is created by
-/// the editor on commit.
-fn draft_shape(tool: Tool, anchor: Point, current: Point, style: Style, selection: Rect) -> Shape {
+/// the editor on commit. Mosaic starts as a rect or a brush dot according to
+/// the style bar's mode; the drag loop updates either representation.
+fn draft_shape(
+    tool: Tool,
+    mosaic_mode: MosaicMode,
+    anchor: Point,
+    current: Point,
+    style: Style,
+    selection: Rect,
+) -> Shape {
     let bounds = Rect::new(0.0, 0.0, selection.w, selection.h);
     match tool {
         Tool::Rect => Shape::Rect {
@@ -2675,9 +2859,15 @@ fn draft_shape(tool: Tool, anchor: Point, current: Point, style: Style, selectio
             points: vec![anchor],
             style,
         },
-        Tool::Mosaic => Shape::Mosaic {
-            points: vec![anchor],
-            brush: style.weight.mosaic(),
+        Tool::Mosaic => match mosaic_mode {
+            MosaicMode::Rect => Shape::MosaicRect {
+                rect: Rect::from_points(anchor, current).intersect(&bounds),
+                block: style.weight.mosaic(),
+            },
+            MosaicMode::Brush => Shape::Mosaic {
+                points: vec![anchor],
+                brush: style.weight.mosaic(),
+            },
         },
         Tool::Text => Shape::Text {
             origin: anchor,
@@ -2696,22 +2886,33 @@ fn is_drawable(shape: &Shape) -> bool {
         Shape::Arrow { from, to, .. } => (to.x - from.x).hypot(to.y - from.y) >= 3.0,
         Shape::Pen { points, .. } => !points.is_empty(),
         Shape::Mosaic { points, .. } => !points.is_empty(),
+        Shape::MosaicRect { rect, .. } => rect.w >= 2.0 && rect.h >= 2.0,
         Shape::Text { text, .. } => !text.trim().is_empty(),
+    }
+}
+
+/// The style bar's window size for `tool`: compact for mosaic (no colours),
+/// the normal weights-and-colours width for everything else.
+fn styles_size(tool: Option<Tool>) -> (f64, f64) {
+    if tool == Some(Tool::Mosaic) {
+        MOSAIC_STYLES_SIZE
+    } else {
+        STYLES_SIZE
     }
 }
 
 /// Where the style bar goes: under the toolbar, above it when the screen
 /// ends, right-aligned with the toolbar's trailing edge.
-fn styles_origin(toolbar: Rect, screen: Rect) -> Point {
+fn styles_origin(toolbar: Rect, screen: Rect, size: (f64, f64)) -> Point {
     let below = toolbar.bottom() + STYLES_GAP;
-    let y = if below + STYLES_SIZE.1 <= screen.bottom() - 4.0 {
+    let y = if below + size.1 <= screen.bottom() - 4.0 {
         below
     } else {
-        (toolbar.y - STYLES_GAP - STYLES_SIZE.1).max(screen.y + 4.0)
+        (toolbar.y - STYLES_GAP - size.1).max(screen.y + 4.0)
     };
-    let x = (toolbar.right() - STYLES_SIZE.0).clamp(
+    let x = (toolbar.right() - size.0).clamp(
         screen.x + 4.0,
-        (screen.right() - STYLES_SIZE.0 - 4.0).max(screen.x + 4.0),
+        (screen.right() - size.0 - 4.0).max(screen.x + 4.0),
     );
     Point::new(x, y)
 }
@@ -2741,7 +2942,14 @@ mod tests {
         let style = a_style();
         let anchor = Point::new(20.0, 30.0);
         let current = Point::new(80.0, 90.0);
-        match draft_shape(Tool::Rect, anchor, current, style, selection) {
+        match draft_shape(
+            Tool::Rect,
+            MosaicMode::Rect,
+            anchor,
+            current,
+            style,
+            selection,
+        ) {
             Shape::Rect { rect, style: s } => {
                 assert_eq!(rect, Rect::new(20.0, 30.0, 60.0, 60.0));
                 assert_eq!(s, style);
@@ -2749,10 +2957,24 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(
-            draft_shape(Tool::Ellipse, anchor, current, style, selection),
+            draft_shape(
+                Tool::Ellipse,
+                MosaicMode::Rect,
+                anchor,
+                current,
+                style,
+                selection
+            ),
             Shape::Ellipse { .. }
         ));
-        match draft_shape(Tool::Arrow, anchor, current, style, selection) {
+        match draft_shape(
+            Tool::Arrow,
+            MosaicMode::Rect,
+            anchor,
+            current,
+            style,
+            selection,
+        ) {
             Shape::Arrow { from, to, .. } => {
                 assert_eq!(from, anchor);
                 assert_eq!(to, current);
@@ -2761,11 +2983,41 @@ mod tests {
         }
         // Freehand tools start with the press point; mosaic takes the
         // weight's block size.
-        match draft_shape(Tool::Pen, anchor, current, style, selection) {
+        match draft_shape(
+            Tool::Pen,
+            MosaicMode::Rect,
+            anchor,
+            current,
+            style,
+            selection,
+        ) {
             Shape::Pen { points, .. } => assert_eq!(points, vec![anchor]),
             other => panic!("{other:?}"),
         }
-        match draft_shape(Tool::Mosaic, anchor, current, style, selection) {
+        // Mosaic's default mode drags the whole rectangle…
+        match draft_shape(
+            Tool::Mosaic,
+            MosaicMode::Rect,
+            anchor,
+            current,
+            style,
+            selection,
+        ) {
+            Shape::MosaicRect { rect, block } => {
+                assert_eq!(rect, Rect::new(20.0, 30.0, 60.0, 60.0));
+                assert_eq!(block, Weight::Thin.mosaic());
+            }
+            other => panic!("{other:?}"),
+        }
+        // …while brush mode starts with the press point.
+        match draft_shape(
+            Tool::Mosaic,
+            MosaicMode::Brush,
+            anchor,
+            current,
+            style,
+            selection,
+        ) {
             Shape::Mosaic { points, brush } => {
                 assert_eq!(points, vec![anchor]);
                 assert_eq!(brush, Weight::Thin.mosaic());
@@ -2776,6 +3028,7 @@ mod tests {
         // draw outside the copied area.
         match draft_shape(
             Tool::Rect,
+            MosaicMode::Rect,
             anchor,
             Point::new(-50.0, 500.0),
             style,
@@ -2788,6 +3041,19 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        match draft_shape(
+            Tool::Mosaic,
+            MosaicMode::Rect,
+            Point::new(150.0, 80.0),
+            Point::new(500.0, -100.0),
+            style,
+            selection,
+        ) {
+            Shape::MosaicRect { rect, .. } => {
+                assert_eq!(rect, Rect::new(150.0, 0.0, 50.0, 80.0));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -2797,6 +3063,7 @@ mod tests {
         let at = Point::new(10.0, 10.0);
         assert!(!is_drawable(&draft_shape(
             Tool::Rect,
+            MosaicMode::Rect,
             at,
             at,
             style,
@@ -2804,6 +3071,7 @@ mod tests {
         )));
         assert!(!is_drawable(&draft_shape(
             Tool::Arrow,
+            MosaicMode::Rect,
             at,
             at,
             style,
@@ -2811,6 +3079,7 @@ mod tests {
         )));
         assert!(is_drawable(&draft_shape(
             Tool::Pen,
+            MosaicMode::Rect,
             at,
             at,
             style,
@@ -2818,8 +3087,26 @@ mod tests {
         )));
         assert!(is_drawable(&draft_shape(
             Tool::Rect,
+            MosaicMode::Rect,
             at,
             Point::new(40.0, 40.0),
+            style,
+            selection
+        )));
+        // A mosaic rectangle needs a real two-point box in both directions.
+        assert!(!is_drawable(&draft_shape(
+            Tool::Mosaic,
+            MosaicMode::Rect,
+            at,
+            Point::new(11.9, 40.0),
+            style,
+            selection
+        )));
+        assert!(is_drawable(&draft_shape(
+            Tool::Mosaic,
+            MosaicMode::Rect,
+            at,
+            Point::new(12.0, 12.0),
             style,
             selection
         )));
@@ -2844,14 +3131,26 @@ mod tests {
     fn the_style_bar_hugs_the_toolbar() {
         let screen = Rect::new(0.0, 0.0, 1800.0, 1169.0);
         let toolbar = Rect::new(600.0, 400.0, TOOLBAR_SIZE.0, TOOLBAR_SIZE.1);
-        let p = styles_origin(toolbar, screen);
+        let normal = styles_size(Some(Tool::Rect));
+        let mosaic = styles_size(Some(Tool::Mosaic));
+        assert_eq!(normal, STYLES_SIZE);
+        assert_eq!(mosaic, MOSAIC_STYLES_SIZE);
+        assert_eq!(styles_size(None), STYLES_SIZE);
+        let p = styles_origin(toolbar, screen, normal);
         // Right-aligned with the toolbar, just below it.
-        assert_eq!(p.x + STYLES_SIZE.0, toolbar.right());
+        assert_eq!(p.x + normal.0, toolbar.right());
         assert_eq!(p.y, toolbar.bottom() + STYLES_GAP);
+        // The compact mosaic bar keeps the same trailing edge.
+        let compact = styles_origin(toolbar, screen, mosaic);
+        assert_eq!(compact.x + mosaic.0, toolbar.right());
+        assert!(compact.x > p.x, "the narrower bar starts further right");
         // Near the bottom of the screen it flips above the toolbar.
         let low = Rect::new(600.0, 1169.0 - 60.0, TOOLBAR_SIZE.0, TOOLBAR_SIZE.1);
-        let p = styles_origin(low, screen);
-        assert!(p.y + STYLES_SIZE.1 <= low.y);
+        let p = styles_origin(low, screen, normal);
+        assert!(p.y + normal.1 <= low.y);
+        assert!(p.y >= screen.y);
+        let p = styles_origin(low, screen, mosaic);
+        assert!(p.y + mosaic.1 <= low.y);
         assert!(p.y >= screen.y);
     }
 

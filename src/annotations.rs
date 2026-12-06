@@ -192,6 +192,32 @@ impl Tool {
     }
 }
 
+/// How the mosaic tool paints: a dragged rectangle (the default — the
+/// quickest way to hide a whole chat bubble, table row or key) or a
+/// freehand brush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MosaicMode {
+    #[default]
+    Rect,
+    Brush,
+}
+
+impl MosaicMode {
+    pub fn from_index(index: u8) -> Self {
+        match index {
+            1 => MosaicMode::Brush,
+            _ => MosaicMode::Rect,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            MosaicMode::Rect => 0,
+            MosaicMode::Brush => 1,
+        }
+    }
+}
+
 /// One drawn annotation, in selection-local points.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
@@ -217,6 +243,13 @@ pub enum Shape {
         /// Both the brush diameter and the block size, in points.
         brush: f64,
     },
+    /// A rectangular region painted with one averaged block per
+    /// `block × block` points. The bitmap covers exactly `rect`.
+    MosaicRect {
+        rect: Rect,
+        /// The mosaic block size in points.
+        block: f64,
+    },
     Text {
         origin: Point,
         text: String,
@@ -241,6 +274,7 @@ impl Shape {
             Shape::Mosaic { points, brush } => {
                 points_bounds(points).map(|r| r.expanded(*brush * 0.5))
             }
+            Shape::MosaicRect { rect, .. } => Some(*rect),
             Shape::Text { .. } => None,
         }
     }
@@ -283,7 +317,7 @@ impl Shape {
                 })
             }
             Shape::Arrow { style, .. } => Some(Paint::Fill { color: style.color }),
-            Shape::Mosaic { .. } | Shape::Text { .. } => None,
+            Shape::Mosaic { .. } | Shape::MosaicRect { .. } | Shape::Text { .. } => None,
         }
     }
 
@@ -300,7 +334,7 @@ impl Shape {
                 let _ = style;
                 Some(pen_path(points))
             }
-            Shape::Mosaic { .. } | Shape::Text { .. } => None,
+            Shape::Mosaic { .. } | Shape::MosaicRect { .. } | Shape::Text { .. } => None,
         }
     }
 }
@@ -699,11 +733,22 @@ mod tests {
         assert_eq!(Weight::Thin.stroke(), 2.0);
         assert_eq!(Weight::Medium.stroke(), 4.0);
         assert_eq!(Weight::Thick.stroke(), 7.0);
-        assert!(Weight::Thin.mosaic() < Weight::Medium.mosaic());
-        assert!(Weight::Medium.mosaic() < Weight::Thick.mosaic());
+        assert_eq!(Weight::Thin.mosaic(), 10.0);
+        assert_eq!(Weight::Medium.mosaic(), 16.0);
+        assert_eq!(Weight::Thick.mosaic(), 24.0);
         assert!(Weight::Thin.text_size() < Weight::Thick.text_size());
         assert_eq!(Weight::from_index(0), Weight::Thin);
         assert_eq!(Weight::from_index(9), Weight::Thick);
+    }
+
+    #[test]
+    fn mosaic_mode_defaults_to_rect_and_round_trips() {
+        assert_eq!(MosaicMode::default(), MosaicMode::Rect);
+        assert_eq!(MosaicMode::Rect.as_u8(), 0);
+        assert_eq!(MosaicMode::Brush.as_u8(), 1);
+        assert_eq!(MosaicMode::from_index(0), MosaicMode::Rect);
+        assert_eq!(MosaicMode::from_index(1), MosaicMode::Brush);
+        assert_eq!(MosaicMode::from_index(u8::MAX), MosaicMode::Rect);
     }
 
     #[test]
@@ -805,6 +850,22 @@ mod tests {
     }
 
     #[test]
+    fn mosaic_rect_undo_redo_keeps_the_exact_rectangle() {
+        let mut annotations = Annotations::new();
+        let rect = Shape::MosaicRect {
+            rect: Rect::new(12.0, 18.0, 64.0, 32.0),
+            block: 16.0,
+        };
+        assert!(annotations.push(rect.clone()));
+        assert_eq!(annotations.shapes(), &[rect.clone()]);
+        assert_eq!(annotations.undo(), Some(0));
+        assert!(annotations.can_redo());
+        assert_eq!(annotations.redo(), Some(1));
+        assert_eq!(annotations.shapes(), &[rect]);
+        assert!(!annotations.can_redo());
+    }
+
+    #[test]
     fn undo_redo_is_a_state_machine() {
         let mut annotations = Annotations::new();
         assert!(!annotations.can_undo() && !annotations.can_redo());
@@ -902,6 +963,13 @@ mod tests {
             brush: 10.0,
         };
         assert_eq!(mosaic.bounds(), Some(Rect::new(-5.0, -5.0, 20.0, 20.0)));
+        let mosaic_rect = Shape::MosaicRect {
+            rect: Rect::new(8.0, 12.0, 40.0, 24.0),
+            block: 16.0,
+        };
+        assert_eq!(mosaic_rect.bounds(), Some(Rect::new(8.0, 12.0, 40.0, 24.0)));
+        assert!(mosaic_rect.paint().is_none());
+        assert!(mosaic_rect.path().is_none());
         assert_eq!(
             Shape::Text {
                 origin: p(0.0, 0.0),

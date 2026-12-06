@@ -295,6 +295,96 @@ pub fn mosaic_image_from_blocks(
     })
 }
 
+/// The block grid a rectangle mosaic uses: `cols × rows` one-pixel cells.
+/// The live preview keys its bitmap cache on this, so a drag regenerates the
+/// averaged pixels only when a block boundary is crossed; between boundaries
+/// the existing bitmap is nearest-neighbour stretched to the new frame (the
+/// committed shape always re-renders exactly from its final rect).
+pub fn mosaic_rect_grid(rect: Rect, block: f64, scale: f64) -> (u32, u32) {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return (0, 0);
+    }
+    let block_px = (block * scale).round().max(2.0);
+    let cols = ((rect.w * scale) / block_px).round().max(1.0) as u32;
+    let rows = ((rect.h * scale) / block_px).round().max(1.0) as u32;
+    (cols, rows)
+}
+
+/// A dragged mosaic rectangle as a `cols × rows` bitmap of averaged frozen
+/// pixels. The crop is exactly `rect` mapped into the frozen frame; each
+/// bitmap cell is one `block × block` point square, and the bitmap is
+/// stretched back onto `rect` with nearest-neighbour interpolation. Unlike
+/// the brush's bounding-box grid, this grid follows the rectangle itself, so
+/// the edges stay flush with the frame and nothing outside it is painted.
+pub fn mosaic_rect_image(
+    rect: Rect,
+    block: f64,
+    source: &Source<'_>,
+    scale: f64,
+) -> Option<MosaicImage> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return None;
+    }
+    let origin = source.origin_px(scale);
+    let crop = Rect::new(
+        origin.x + rect.x * scale,
+        origin.y + rect.y * scale,
+        rect.w * scale,
+        rect.h * scale,
+    );
+    let (cols, rows) = mosaic_rect_grid(rect, block, scale);
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    let image_w = CGImage::width(Some(source.image)) as f64;
+    let image_h = CGImage::height(Some(source.image)) as f64;
+    // Clip to the frozen frame. A selection is on-screen, so this normally
+    // is the whole rectangle; the fractions keep a clipped crop from being
+    // stretched over the missing edge.
+    let x0 = crop.x.max(0.0).min(image_w);
+    let y0 = crop.y.max(0.0).min(image_h);
+    let x1 = (crop.x + crop.w).max(0.0).min(image_w);
+    let y1 = (crop.y + crop.h).max(0.0).min(image_h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let ctx = rgb_context(cols, rows)?;
+    CGContext::clear_rect(
+        Some(&ctx),
+        CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(cols as f64, rows as f64),
+        ),
+    );
+    let Some(cropped) = CGImage::with_image_in_rect(
+        Some(source.image),
+        CGRect::new(CGPoint::new(x0, y0), CGSize::new(x1 - x0, y1 - y0)),
+    ) else {
+        return None;
+    };
+    let dest = CGRect::new(
+        CGPoint::new(
+            (x0 - crop.x) / crop.w * cols as f64,
+            (crop.y + crop.h - y1) / crop.h * rows as f64,
+        ),
+        CGSize::new(
+            (x1 - x0) / crop.w * cols as f64,
+            (y1 - y0) / crop.h * rows as f64,
+        ),
+    );
+    // Box minification: CoreGraphics' medium-quality downscale averages the
+    // source area into each block pixel.
+    CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::Medium);
+    CGContext::draw_image(Some(&ctx), dest, Some(&cropped));
+    let image = CGBitmapContextCreateImage(Some(&ctx))?;
+    Some(MosaicImage {
+        image,
+        cols,
+        rows,
+        rect,
+    })
+}
+
 /// A one-pixel-per-block coverage mask: white where the brush painted,
 /// black elsewhere. Block row 0 is the top row of the mask image; runs of
 /// painted cells become one fill each.
@@ -412,6 +502,15 @@ pub fn draw_shapes(
             Shape::Mosaic { points, brush } => {
                 let Some(source) = source else { continue };
                 let Some(mosaic) = mosaic_image(points, *brush, source, scale) else {
+                    continue;
+                };
+                let dest = mosaic_destination(mosaic.rect, &mosaic, canvas_px, scale);
+                CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::None);
+                CGContext::draw_image(Some(ctx), dest, Some(&mosaic.image));
+            }
+            Shape::MosaicRect { rect, block } => {
+                let Some(source) = source else { continue };
+                let Some(mosaic) = mosaic_rect_image(*rect, *block, source, scale) else {
                     continue;
                 };
                 let dest = mosaic_destination(mosaic.rect, &mosaic, canvas_px, scale);
@@ -655,6 +754,169 @@ mod tests {
         // A stroke entirely outside the frozen frame has nothing to sample.
         let outside = mosaic_image(&[Point::new(-400.0, -400.0)], 16.0, &source, 2.0);
         assert!(outside.is_none());
+    }
+
+    #[test]
+    fn mosaic_rect_image_has_exact_block_counts_and_coverage() {
+        // A frozen frame with a vertical colour split: averaging and the
+        // exact crop are both visible in the block bitmap.
+        let frame = context(100, 80);
+        let red = objc2_core_graphics::CGColor::new_generic_rgb(1.0, 0.0, 0.0, 1.0);
+        let blue = objc2_core_graphics::CGColor::new_generic_rgb(0.0, 0.0, 1.0, 1.0);
+        CGContext::set_fill_color_with_color(Some(&frame), Some(&red));
+        CGContext::fill_rect(
+            Some(&frame),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(50.0, 80.0)),
+        );
+        CGContext::set_fill_color_with_color(Some(&frame), Some(&blue));
+        CGContext::fill_rect(
+            Some(&frame),
+            CGRect::new(CGPoint::new(50.0, 0.0), CGSize::new(50.0, 80.0)),
+        );
+        let frozen = CGBitmapContextCreateImage(Some(&frame)).expect("frozen image");
+        let screen = Screen {
+            id: 1,
+            frame: Rect::new(0.0, 0.0, 50.0, 40.0),
+            scale: 2.0,
+        };
+        let selection = Rect::new(0.0, 0.0, 50.0, 40.0);
+        let source = Source {
+            image: &frozen,
+            screen: &screen,
+            selection,
+        };
+        let rect = Rect::new(10.0, 10.0, 30.0, 20.0);
+        // 60 × 40 px at 2×: 10/16/24 pt blocks round to 3×2, 2×1 and 1×1
+        // cells respectively.
+        for (block, expected) in [(10.0, (3, 2)), (16.0, (2, 1)), (24.0, (1, 1))] {
+            let mosaic = mosaic_rect_image(rect, block, &source, 2.0).expect("rect mosaic");
+            assert_eq!((mosaic.cols, mosaic.rows), expected, "block {block} pt");
+            assert_eq!(mosaic.rect, rect, "the bitmap maps back onto the rectangle");
+            let ctx = context(mosaic.cols, mosaic.rows);
+            CGContext::draw_image(
+                Some(&ctx),
+                CGRect::new(
+                    CGPoint::new(0.0, 0.0),
+                    CGSize::new(mosaic.cols as f64, mosaic.rows as f64),
+                ),
+                Some(&mosaic.image),
+            );
+            for y in 0..mosaic.rows as usize {
+                for x in 0..mosaic.cols as usize {
+                    assert_eq!(
+                        pixel(&ctx, x, y).3,
+                        255,
+                        "block ({x}, {y}) is transparent at {block} pt"
+                    );
+                }
+            }
+            // The crop crosses the red/blue boundary: its left cells are
+            // red, its right cells blue — not a stretched or offset frame.
+            // A single very coarse cell averages both halves.
+            if mosaic.cols >= 2 {
+                let left = pixel(&ctx, 0, 0);
+                assert!(left.0 > 200 && left.2 < 60, "{left:?} at {block} pt");
+                let right = pixel(&ctx, mosaic.cols as usize - 1, 0);
+                assert!(right.2 > 200 && right.0 < 60, "{right:?} at {block} pt");
+            } else {
+                let mixed = pixel(&ctx, 0, 0);
+                assert!(
+                    mixed.0 > 40 && mixed.2 > 40,
+                    "one cell must average red and blue: {mixed:?} at {block} pt"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mosaic_rect_export_covers_the_rectangle_and_nothing_outside_it() {
+        let frame = context(100, 80);
+        let red = objc2_core_graphics::CGColor::new_generic_rgb(1.0, 0.0, 0.0, 1.0);
+        CGContext::set_fill_color_with_color(Some(&frame), Some(&red));
+        CGContext::fill_rect(
+            Some(&frame),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 80.0)),
+        );
+        let frozen = CGBitmapContextCreateImage(Some(&frame)).expect("frozen image");
+        let screen = Screen {
+            id: 1,
+            frame: Rect::new(0.0, 0.0, 50.0, 40.0),
+            scale: 2.0,
+        };
+        let selection = Rect::new(0.0, 0.0, 50.0, 40.0);
+        let source = Source {
+            image: &frozen,
+            screen: &screen,
+            selection,
+        };
+        let shape = Shape::MosaicRect {
+            rect: Rect::new(10.0, 10.0, 30.0, 20.0),
+            block: 10.0,
+        };
+        let canvas = context(100, 80);
+        draw_shapes(&canvas, &[shape], selection, 2.0, Some(&source));
+        // The rectangle is x 20…80, y 20…60 in a y-up bitmap. Just inside
+        // every edge is opaque; one pixel outside is still untouched.
+        for (x, y) in [(21, 21), (78, 21), (21, 58), (78, 58)] {
+            let inside = pixel(&canvas, x, y);
+            assert_eq!(inside.3, 255, "({x}, {y}) is not covered: {inside:?}");
+            assert!(inside.0 > 180 && inside.2 < 80, "{inside:?}");
+        }
+        for (x, y) in [(19, 21), (81, 21), (21, 19), (21, 61)] {
+            assert_eq!(
+                pixel(&canvas, x, y).3,
+                0,
+                "({x}, {y}) outside the rectangle was painted"
+            );
+        }
+    }
+
+    #[test]
+    fn mosaic_rect_keeps_block_rows_upright() {
+        let frame = context(100, 100);
+        let red = objc2_core_graphics::CGColor::new_generic_rgb(1.0, 0.0, 0.0, 1.0);
+        let blue = objc2_core_graphics::CGColor::new_generic_rgb(0.0, 0.0, 1.0, 1.0);
+        CGContext::set_fill_color_with_color(Some(&frame), Some(&red));
+        CGContext::fill_rect(
+            Some(&frame),
+            CGRect::new(CGPoint::new(0.0, 50.0), CGSize::new(100.0, 50.0)),
+        );
+        CGContext::set_fill_color_with_color(Some(&frame), Some(&blue));
+        CGContext::fill_rect(
+            Some(&frame),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 50.0)),
+        );
+        let frozen = CGBitmapContextCreateImage(Some(&frame)).expect("frozen image");
+        let screen = Screen {
+            id: 1,
+            frame: Rect::new(0.0, 0.0, 50.0, 50.0),
+            scale: 2.0,
+        };
+        let selection = Rect::new(0.0, 0.0, 50.0, 50.0);
+        let source = Source {
+            image: &frozen,
+            screen: &screen,
+            selection,
+        };
+        let mosaic = mosaic_rect_image(Rect::new(0.0, 0.0, 20.0, 50.0), 25.0, &source, 2.0)
+            .expect("rect mosaic");
+        assert_eq!((mosaic.cols, mosaic.rows), (1, 2));
+        let ctx = context(mosaic.cols, mosaic.rows);
+        CGContext::draw_image(
+            Some(&ctx),
+            CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(mosaic.cols as f64, mosaic.rows as f64),
+            ),
+            Some(&mosaic.image),
+        );
+        let top = pixel(&ctx, 0, mosaic.rows as usize - 1);
+        assert!(top.0 > 200 && top.2 < 60, "top row is red: {top:?}");
+        let bottom = pixel(&ctx, 0, 0);
+        assert!(
+            bottom.2 > 200 && bottom.0 < 60,
+            "bottom row is blue: {bottom:?}"
+        );
     }
 
     #[test]
