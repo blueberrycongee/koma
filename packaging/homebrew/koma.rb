@@ -10,7 +10,7 @@
 # beside the tagged GitHub Release.
 cask "koma" do
   version "0.3.0"
-  sha256 "REPLACE_WITH_DMG_SHA256"
+  sha256 "7e9e081747596b33bbeb7b79209d310c228f97e31dacde256b7c31342a81280a"
 
   url "https://github.com/blueberrycongee/koma/releases/download/v#{version}/Koma-#{version}-arm64.dmg"
   name "Koma"
