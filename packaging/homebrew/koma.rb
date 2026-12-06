@@ -9,8 +9,8 @@
 # The release workflow publishes Koma-<version>-arm64.dmg and its .sha256
 # beside the tagged GitHub Release.
 cask "koma" do
-  version "0.5.1"
-  sha256 "1db9311995bf21e4b768aad63c5bc78fb294956bfd79ae8d596a75a4d0129a94"
+  version "0.5.2"
+  sha256 "57f051bca6a658187f5c4d0dd34575db15d63cfe28b33707fc7193328b173416"
 
   url "https://github.com/blueberrycongee/koma/releases/download/v#{version}/Koma-#{version}-arm64.dmg"
   name "Koma"

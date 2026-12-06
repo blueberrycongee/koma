@@ -10,6 +10,8 @@ project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-07
+
 ### Fixed
 
 - Automatic selection is back to pure window hit testing for v0.5.2. The
