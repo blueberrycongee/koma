@@ -226,7 +226,12 @@ fn apply(command: UiCommand) {
                 let mut attributes = WindowAttributes::default();
                 attributes.pointer_events = Some(WindowPointerEvents::Auto);
                 attributes.focusable = Some(true);
-                attributes.activate = Some(false);
+                // The overlay must actually become the key window: a
+                // non-activating panel never receives `mouseMoved`,
+                // `scrollWheel` or the Tab/Option/Esc/⌘C key equivalents,
+                // so the automatic target and the keyboard would depend on
+                // whichever app happened to be focused before the hotkey.
+                attributes.activate = Some(true);
                 attributes.close_on_escape = Some(false);
                 attributes.close_on_blur = Some(false);
                 attributes.shadow = Some(false);

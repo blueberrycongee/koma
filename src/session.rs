@@ -734,19 +734,28 @@ impl Session {
     #[allow(deprecated)]
     pub fn focus_overlay(&self, view: &nsh_platform_macos::objc2_app_kit::NSView) {
         use nsh_platform_macos::objc2::MainThreadMarker;
-        use nsh_platform_macos::objc2_app_kit::NSApplication;
+        use nsh_platform_macos::objc2_app_kit::{NSApplication, NSPanel};
         let mtm = MainThreadMarker::new().expect("the overlay is on the main thread");
         let app = NSApplication::sharedApplication(mtm);
-        app.activateIgnoringOtherApps(true);
         if let Some(window) = view.window() {
+            // NSH opens the overlay as a panel and marks it
+            // `becomesKeyOnlyIfNeeded`; a full-screen click surface has no
+            // "needed" control, so the flag has to be cleared or the panel
+            // never becomes key. Combined with `activate = true` on the
+            // window attributes (no `NonactivatingPanel` mask), this makes
+            // the overlay key regardless of which app was in front.
+            if let Some(panel) = window.downcast_ref::<NSPanel>() {
+                panel.setBecomesKeyOnlyIfNeeded(false);
+            }
+            app.activateIgnoringOtherApps(true);
             // `orderFrontRegardless` also works when activation was denied
             // (a helper launched from a terminal): a screenshot overlay must
             // appear over the frontmost app, not only over koma's windows.
             window.setLevel(nsh_platform_macos::objc2_app_kit::NSStatusWindowLevel);
             window.setAlphaValue(1.0);
-            window.makeFirstResponder(Some(view));
+            window.makeKeyAndOrderFront(None);
             window.orderFrontRegardless();
-            window.makeKeyWindow();
+            window.makeFirstResponder(Some(view));
             log::info!(
                 "capture: overlay window level {} visible {} key {}",
                 window.level(),
@@ -761,6 +770,20 @@ impl Session {
         let list =
             windows::selectable_for_screens(windows::window_list(self.own_pid), &screen_frames);
         log::info!("capture: {} selectable window(s)", list.len());
+        for (rank, w) in list.iter().take(5).enumerate() {
+            log::info!(
+                "capture: top window #{} id {} layer {} policy {} owner '{}' at ({:.0},{:.0}) {:.0}x{:.0}",
+                rank + 1,
+                w.id,
+                w.layer,
+                w.activation_policy,
+                w.owner,
+                w.bounds.x,
+                w.bounds.y,
+                w.bounds.w,
+                w.bounds.h
+            );
+        }
         for w in &list {
             log::debug!(
                 "capture: window {} '{}' layer {} alpha {:.2} at ({:.0},{:.0}) {:.0}x{:.0}",
@@ -1014,6 +1037,8 @@ impl Session {
             owner_pid: 0,
             owner: "koma".to_owned(),
             title: "perf".to_owned(),
+            bundle_id: String::new(),
+            activation_policy: 0,
         };
         *self.windows_list.borrow_mut() = vec![perf_window.clone()];
         self.auto_index
@@ -3472,6 +3497,8 @@ mod tests {
             owner_pid: 100,
             owner: "App".into(),
             title: String::new(),
+            bundle_id: String::new(),
+            activation_policy: 0,
         };
         let pane = Rect::new(300.0, 150.0, 200.0, 100.0);
         let mut index = AutoSelectIndex::new(

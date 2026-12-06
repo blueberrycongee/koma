@@ -10,6 +10,34 @@ project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Automatic selection no longer picks macOS chrome. Only window levels `0`
+  (normal), `3` (floating), `8` (modal) and `101` (pop-up/menu) are
+  selectable, so the Dock (20), menu bar (24), status items/notch shells
+  (25–29), desktop widgets/wallpaper (< 0) and the screenshot overlay itself
+  (102) are discarded. The list is then filtered by the owning process's
+  `bundleIdentifier` and `NSApplicationActivationPolicy`, which is
+  language-independent: `程序坞`/`控制中心`/`访达` are removed exactly like
+  `Dock`/`Control Center`/`Finder`, prohibited background daemons
+  (`com.trycua.driver`) and full-screen accessory/Finder/Notification Center
+  shells never cover real windows, and genuine floating panels, Spotlight,
+  menus and Koma pins are kept.
+- The capture overlay is now a real key window. It opens with
+  `activate = true` (no `NonactivatingPanel` mask), clears the panel's
+  `becomesKeyOnlyIfNeeded`, activates the app and calls
+  `makeKeyAndOrderFront`, so `mouseMoved`, `scrollWheel`, `Tab`, `Option`,
+  `Esc` and `⌘C` behave the same no matter which app was focused before the
+  hotkey. The first five selected windows are logged with id, layer,
+  activation policy, owner and bounds for field diagnosis.
+- Engine B's visual pane detection now finds the low-contrast sidebar splits
+  modern macOS apps use instead of a dark hairline: strong edges relax to
+  `first >= 8 || second >= 10` at 55% coverage, and a soft two-tone step of
+  at least 6 grey levels between the 3 px local means on each side counts at
+  65% coverage. Apple's light `#F5F5F7`/`#FFFFFF` and dark
+  `#1E1E1E`/`#262626` (6–9 levels after the 320 px downscale) split cleanly
+  without false positives on uniform or gently graded images.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

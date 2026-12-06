@@ -144,6 +144,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSProgressIndicator",
   "NSResponder",
   "NSRunningApplication",
+  # `runningApplicationWithProcessIdentifier:` (bundle id + activation
+  # policy lookup) is gated behind this feature in objc2-app-kit.
+  "libc",
   "NSSavePanel",
   "NSScreen",
   "NSScrollView",

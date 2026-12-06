@@ -335,6 +335,21 @@ fn panel_area(panel: Panel) -> usize {
     panel.x1.saturating_sub(panel.x0) * panel.y1.saturating_sub(panel.y0)
 }
 
+// Modern macOS palettes separate a sidebar from its content with a very
+// slight fill difference instead of a dark hairline: light mode is often
+// `#F5F5F7` (246) next to `#FFFFFF` (255), dark mode `#1E1E1E` (30) next to
+// `#262626` (38). After the 320 px downscale that is a step of 6–9, which the
+// old `first >= 10 || second >= 12` threshold missed. A line now counts when
+// it is either a strong edge across most of the span, or a soft two-tone
+// step between the 3 px means on each side of the cut.
+const STRONG_FIRST: i32 = 8;
+const STRONG_SECOND: i32 = 10;
+const SOFT_FIRST: i32 = 4;
+const SOFT_SECOND: i32 = 5;
+const SOFT_MEAN_STEP: f64 = 6.0;
+const STRONG_COVERAGE: f64 = 0.55;
+const SOFT_COVERAGE: f64 = 0.65;
+
 fn detect_horizontal_lines(luma: &[u8], width: usize, height: usize, sy: f64) -> Vec<Line> {
     let inset = ((28.0 / sy.max(0.001)).ceil() as usize).max(2);
     let nms = ((24.0 / sy.max(0.001)).round() as usize).max(1);
@@ -343,7 +358,8 @@ fn detect_horizontal_lines(luma: &[u8], width: usize, height: usize, sy: f64) ->
         return found;
     }
     for y in inset..height - inset {
-        let mut hits = 0usize;
+        let mut strong_hits = 0usize;
+        let mut soft_hits = 0usize;
         let mut sum = 0i64;
         for x in 0..width {
             let row = y * width + x;
@@ -352,16 +368,22 @@ fn detect_horizontal_lines(luma: &[u8], width: usize, height: usize, sy: f64) ->
             let down = luma[row + width] as i32;
             let first = (current - up).abs();
             let second = (down - up).abs();
-            if first >= 10 || second >= 12 {
-                hits += 1;
+            if first >= STRONG_FIRST || second >= STRONG_SECOND {
+                strong_hits += 1;
+            }
+            if (first >= SOFT_FIRST || second >= SOFT_SECOND)
+                && soft_step_horizontal(luma, width, height, y, x)
+            {
+                soft_hits += 1;
             }
             sum += first.max(second) as i64;
         }
-        let coverage = hits as f64 / width as f64;
-        if coverage >= 0.55 {
+        let strong = strong_hits as f64 / width as f64;
+        let soft = soft_hits as f64 / width as f64;
+        if strong >= STRONG_COVERAGE || soft >= SOFT_COVERAGE {
             found.push(Line {
                 pos: y,
-                strength: coverage * 1000.0 + sum as f64 / width as f64,
+                strength: strong.max(soft) * 1000.0 + sum as f64 / width as f64,
             });
         }
     }
@@ -376,7 +398,8 @@ fn detect_vertical_lines(luma: &[u8], width: usize, height: usize, sx: f64) -> V
         return found;
     }
     for x in inset..width - inset {
-        let mut hits = 0usize;
+        let mut strong_hits = 0usize;
+        let mut soft_hits = 0usize;
         let mut sum = 0i64;
         for y in 0..height {
             let row = y * width + x;
@@ -385,20 +408,72 @@ fn detect_vertical_lines(luma: &[u8], width: usize, height: usize, sx: f64) -> V
             let right = luma[row + 1] as i32;
             let first = (current - left).abs();
             let second = (right - left).abs();
-            if first >= 10 || second >= 12 {
-                hits += 1;
+            if first >= STRONG_FIRST || second >= STRONG_SECOND {
+                strong_hits += 1;
+            }
+            if (first >= SOFT_FIRST || second >= SOFT_SECOND)
+                && soft_step_vertical(luma, width, x, y)
+            {
+                soft_hits += 1;
             }
             sum += first.max(second) as i64;
         }
-        let coverage = hits as f64 / height as f64;
-        if coverage >= 0.55 {
+        let strong = strong_hits as f64 / height as f64;
+        let soft = soft_hits as f64 / height as f64;
+        if strong >= STRONG_COVERAGE || soft >= SOFT_COVERAGE {
             found.push(Line {
                 pos: x,
-                strength: coverage * 1000.0 + sum as f64 / height as f64,
+                strength: strong.max(soft) * 1000.0 + sum as f64 / height as f64,
             });
         }
     }
     suppress(found, nms)
+}
+
+/// The mean of rows `y0..y1` at column `x`, or `None` for an empty range.
+fn mean_rows(luma: &[u8], width: usize, y0: usize, y1: usize, x: usize) -> Option<f64> {
+    if y1 <= y0 {
+        return None;
+    }
+    let mut sum = 0u32;
+    for y in y0..y1 {
+        sum += luma[y * width + x] as u32;
+    }
+    Some(sum as f64 / (y1 - y0) as f64)
+}
+
+/// The mean of columns `x0..x1` at row `y`, or `None` for an empty range.
+fn mean_columns(luma: &[u8], width: usize, x0: usize, x1: usize, y: usize) -> Option<f64> {
+    if x1 <= x0 {
+        return None;
+    }
+    let mut sum = 0u32;
+    for x in x0..x1 {
+        sum += luma[y * width + x] as u32;
+    }
+    Some(sum as f64 / (x1 - x0) as f64)
+}
+
+/// Whether the cut *after* row `y` separates two 3 px bands by at least
+/// [`SOFT_MEAN_STEP`] grey levels. Two or three pixels each side is enough
+/// to ignore text and anti-aliasing while still resolving a one-pixel
+/// separator.
+fn soft_step_horizontal(luma: &[u8], width: usize, height: usize, y: usize, x: usize) -> bool {
+    let before = mean_rows(luma, width, y.saturating_sub(2), y + 1, x);
+    let after = mean_rows(luma, width, y + 1, (y + 4).min(height), x);
+    match (before, after) {
+        (Some(before), Some(after)) => (before - after).abs() >= SOFT_MEAN_STEP,
+        _ => false,
+    }
+}
+
+fn soft_step_vertical(luma: &[u8], width: usize, x: usize, y: usize) -> bool {
+    let before = mean_columns(luma, width, x.saturating_sub(2), x + 1, y);
+    let after = mean_columns(luma, width, x + 1, (x + 4).min(width), y);
+    match (before, after) {
+        (Some(before), Some(after)) => (before - after).abs() >= SOFT_MEAN_STEP,
+        _ => false,
+    }
 }
 
 /// Non-maximum suppression by position, strongest first, at most two lines.
@@ -958,6 +1033,8 @@ mod tests {
             owner_pid: 100,
             owner: owner.into(),
             title: String::new(),
+            bundle_id: String::new(),
+            activation_policy: 0,
         }
     }
 
@@ -1102,6 +1179,65 @@ mod tests {
         assert_rect(regions[0], Rect::new(200.0, 0.0, 600.0, 150.0));
         assert_rect(regions[1], Rect::new(0.0, 0.0, 200.0, 600.0));
         assert_rect(regions[2], Rect::new(200.0, 150.0, 600.0, 450.0));
+    }
+
+    #[test]
+    fn a_low_contrast_apple_light_sidebar_is_detected() {
+        // Light macOS: sidebar #F5F5F7 (246), content white 255. There is no
+        // dark hairline at all, only a 9-level fill difference.
+        let (width, height) = (320usize, 240usize);
+        let mut luma = vec![255u8; width * height];
+        for y in 0..height {
+            for x in 0..80 {
+                luma[y * width + x] = 246;
+            }
+        }
+        let bounds = Rect::new(100.0, 50.0, 800.0, 600.0);
+        let regions = detect_visual_subregions_from_luma(&luma, width, height, bounds);
+        assert_eq!(regions.len(), 2, "regions: {regions:?}");
+        assert_rect(regions[0], Rect::new(100.0, 50.0, 200.0, 600.0));
+        assert_rect(regions[1], Rect::new(300.0, 50.0, 600.0, 600.0));
+    }
+
+    #[test]
+    fn a_faint_seven_level_sidebar_uses_the_soft_two_tone_path() {
+        // Sidebar #F8F8F8 (248) vs content 255: below the old 10/12
+        // threshold and below the new strong 8/10 one, so only the two-tone
+        // local-mean comparison can find the split.
+        let (width, height) = (320usize, 240usize);
+        let mut luma = vec![255u8; width * height];
+        for y in 0..height {
+            for x in 0..80 {
+                luma[y * width + x] = 248;
+            }
+        }
+        let bounds = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let regions = detect_visual_subregions_from_luma(&luma, width, height, bounds);
+        assert_eq!(regions.len(), 2, "regions: {regions:?}");
+        assert_rect(regions[0], Rect::new(0.0, 0.0, 200.0, 600.0));
+        assert_rect(regions[1], Rect::new(200.0, 0.0, 600.0, 600.0));
+    }
+
+    #[test]
+    fn a_gentle_gradient_with_noise_is_not_split() {
+        let (width, height) = (320usize, 240usize);
+        let mut luma = vec![0u8; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                // ~0.04 grey levels per pixel: a smooth, nearly flat wash
+                // with a little sensor-like noise.
+                let base = 120.0 + 12.0 * x as f64 / width as f64;
+                let noise = ((x * 7 + y * 13) % 5) as f64 - 2.0;
+                luma[y * width + x] = (base + noise).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let regions = detect_visual_subregions_from_luma(
+            &luma,
+            width,
+            height,
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+        );
+        assert!(regions.is_empty(), "regions: {regions:?}");
     }
 
     #[test]

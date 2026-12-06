@@ -5,14 +5,19 @@
 //! "Option cycles overlapping windows" need. The list is filtered once per
 //! capture and kept as plain Rust data; no window image is ever fetched.
 //!
-//! Koma v0.5.0 widens the list from "normal layer-0 app windows" to every
-//! selectable surface a screenshot user expects: floating panels, modal
-//! sheets, utility windows and popovers/menus (`layer 0…101`). The extra
-//! layers are then cleaned of the system's invisible full-screen shells,
-//! clipped to the visible displays and de-duplicated front-to-back.
+//! Koma v0.5.1 selects only the four window layers a screenshot user
+//! expects: normal windows, floating panels, modal panels and pop-ups
+//! (`layer 0`, `3`, `8`, `101`). The system's dock, menu bar, status items,
+//! notch shells and desktop layers are rejected by layer *and* by a
+//! language-independent bundle identifier/activation-policy check, so the
+//! filter behaves the same on a Chinese macOS (`程序坞`, `访达`) as on an
+//! English one. The surviving windows are cleaned of invisible full-screen
+//! shells, clipped to the visible displays and de-duplicated front-to-back.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFNumberType, CFString, CFType};
 use objc2_core_graphics::{
     CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
@@ -22,14 +27,26 @@ use objc2_core_graphics::{
 
 use crate::geometry::{Point, Rect};
 
-/// The highest window level a screenshot may pick: `kCGPopUpMenuWindowLevel`
-/// is 101 (right-click menus, menus and popovers). Above it live the screen
-/// shot dimming overlay, the screen saver and the cursor, which must never
-/// become the target.
-const MAX_LAYER: i64 = 101;
 /// The smallest selectable window: below this a "window" is a stray status
 /// item, a tooltip or a shadow-only server surface.
 const MIN_WINDOW_PT: f64 = 16.0;
+
+/// `NSApplicationActivationPolicyRegular`.
+const POLICY_REGULAR: i32 = 0;
+/// `NSApplicationActivationPolicyAccessory`.
+const POLICY_ACCESSORY: i32 = 1;
+/// `NSApplicationActivationPolicyProhibited`.
+const POLICY_PROHIBITED: i32 = 2;
+
+/// Only these `CGWindowLevel`s can become a screenshot target:
+/// `kCGNormalWindowLevel` (0), `kCGFloatingWindowLevel` (3),
+/// `kCGModalPanelWindowLevel` (8) and `kCGPopUpMenuWindowLevel` (101).
+/// Everything else — the Dock (20), the menu bar (24), status items, the
+/// notch (25…29), desktop widgets/wallpaper (< 0) and the screenshot
+/// overlay itself (> 101) — is system chrome, never a window.
+pub fn is_selectable_layer(layer: i64) -> bool {
+    matches!(layer, 0 | 3 | 8 | 101)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowInfo {
@@ -40,6 +57,11 @@ pub struct WindowInfo {
     pub owner_pid: i32,
     pub owner: String,
     pub title: String,
+    /// `CFBundleIdentifier` of the owning process (`""` when it has none).
+    pub bundle_id: String,
+    /// `NSApplicationActivationPolicy` mapped to `0 = Regular`,
+    /// `1 = Accessory`, `2 = Prohibited`, `-1 = Unknown`.
+    pub activation_policy: i32,
 }
 
 impl WindowInfo {
@@ -67,6 +89,9 @@ pub fn window_list(own_pid: i32) -> Vec<WindowInfo> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    // One process can own many windows (a browser, an IDE); resolving its
+    // bundle id and activation policy once per capture is enough.
+    let mut process_cache: HashMap<i32, (String, i32)> = HashMap::new();
     let count = array.count();
     for i in 0..count {
         // SAFETY: i is in the array's bounds and every value is a
@@ -76,14 +101,44 @@ pub fn window_list(own_pid: i32) -> Vec<WindowInfo> {
             continue;
         }
         let dict = unsafe { &*(ptr as *const CFDictionary) };
-        if let Some(window) = parse_window(dict, own_pid) {
+        if let Some(window) = parse_window(dict, own_pid, &mut process_cache) {
             out.push(window);
         }
     }
     out
 }
 
-fn parse_window(dict: &CFDictionary, own_pid: i32) -> Option<WindowInfo> {
+/// The language-independent identity of the process that owns a window.
+/// Window titles and owner names are localized (`程序坞`, `访达`), so the
+/// bundle identifier and activation policy are what the filters trust.
+fn process_metadata(pid: i32, cache: &mut HashMap<i32, (String, i32)>) -> (String, i32) {
+    if let Some(metadata) = cache.get(&pid) {
+        return metadata.clone();
+    }
+    let metadata = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .map(|app| {
+            let bundle_id = app
+                .bundleIdentifier()
+                .map(|bundle| bundle.to_string())
+                .unwrap_or_default();
+            let policy = match app.activationPolicy() {
+                NSApplicationActivationPolicy::Regular => POLICY_REGULAR,
+                NSApplicationActivationPolicy::Accessory => POLICY_ACCESSORY,
+                NSApplicationActivationPolicy::Prohibited => POLICY_PROHIBITED,
+                _ => -1,
+            };
+            (bundle_id, policy)
+        })
+        .unwrap_or_else(|| (String::new(), -1));
+    cache.insert(pid, metadata.clone());
+    metadata
+}
+
+fn parse_window(
+    dict: &CFDictionary,
+    own_pid: i32,
+    process_cache: &mut HashMap<i32, (String, i32)>,
+) -> Option<WindowInfo> {
     let number = |key: &CFString| -> Option<&CFNumber> {
         let value = dict_value(dict, key)?;
         value.downcast_ref::<CFNumber>()
@@ -124,7 +179,7 @@ fn parse_window(dict: &CFDictionary, own_pid: i32) -> Option<WindowInfo> {
             (&mut layer_value as *mut i64).cast::<c_void>(),
         )
     };
-    if !(0..=MAX_LAYER).contains(&layer_value) {
+    if !is_selectable_layer(layer_value) {
         return None;
     }
     let mut owner_pid_value = 0i32;
@@ -176,11 +231,13 @@ fn parse_window(dict: &CFDictionary, own_pid: i32) -> Option<WindowInfo> {
         id = v.max(0) as u32;
     }
     let owner = string(unsafe { kCGWindowOwnerName });
-    // The window server's invisible helpers: they own full-screen shells
-    // that are not drawn but sit above real windows in the list. `koma` is
-    // this capture's own overlay; `koma-helper` is intentionally kept so a
-    // floating pin can be selected.
+    // `koma` is this capture's own overlay; `koma-helper` is intentionally
+    // kept so a floating pin can be selected.
     if is_system_overlay_owner(&owner) {
+        return None;
+    }
+    let (bundle_id, activation_policy) = process_metadata(owner_pid_value, process_cache);
+    if activation_policy == POLICY_PROHIBITED || is_system_bundle_id(&bundle_id) {
         return None;
     }
     let title = string(unsafe { kCGWindowName });
@@ -192,16 +249,24 @@ fn parse_window(dict: &CFDictionary, own_pid: i32) -> Option<WindowInfo> {
         owner_pid: owner_pid_value,
         owner,
         title,
+        bundle_id,
+        activation_policy,
     })
 }
 
+/// System processes whose windows are chrome, not content. Owner names are
+/// localized by macOS (`Dock`/`程序坞`, `Control Center`/`控制中心`), so both
+/// the English and Chinese spellings are listed and the bundle-id check
+/// below is authoritative.
 fn is_system_overlay_owner(owner: &str) -> bool {
     const IGNORED: &[&str] = &[
         "Window Server",
         "WindowManager",
         "Dock",
+        "程序坞",
         "Wallpaper",
         "Control Center",
+        "控制中心",
         "SystemUIServer",
         "TextInputMenuAgent",
         "TextInputSwitcher",
@@ -212,6 +277,28 @@ fn is_system_overlay_owner(owner: &str) -> bool {
     IGNORED
         .iter()
         .any(|ignored| owner.eq_ignore_ascii_case(ignored))
+}
+
+/// Bundle identifiers of the system's window chrome. Unlike owner names
+/// these never change with the UI language, so a Chinese `程序坞`/`控制中心`
+/// is removed exactly like its English counterpart.
+fn is_system_bundle_id(bundle_id: &str) -> bool {
+    if bundle_id.is_empty() {
+        return false;
+    }
+    const IGNORED: &[&str] = &[
+        "com.apple.dock",
+        "com.apple.controlcenter",
+        "com.apple.systemuiserver",
+        "com.apple.wallpaper.agent",
+        "com.apple.windowmanager",
+        "com.apple.textinputmenuagent",
+        "com.apple.textinputswitcher",
+        "com.apple.autofill",
+        "com.apple.universalaccessauthwarn",
+    ];
+    let lower = bundle_id.to_ascii_lowercase();
+    IGNORED.iter().any(|ignored| lower == *ignored) || lower.starts_with("com.apple.screensaver")
 }
 
 fn dict_value<'a>(dict: &'a CFDictionary, key: &CFString) -> Option<&'a CFType> {
@@ -225,25 +312,20 @@ fn dict_value<'a>(dict: &'a CFDictionary, key: &CFString) -> Option<&'a CFType> 
     }
 }
 
-/// Legacy filter, kept for the layer-0-only callers (and its original
-/// tests). New capture code uses [`selectable_for_screens`], which also
-/// accepts panels, sheets and popovers.
+/// Legacy filter, kept for the layer-only callers (and its original tests).
+/// New capture code uses [`selectable_for_screens`], which also clips to
+/// screens and removes ghost shells.
 #[allow(dead_code)]
 pub fn selectable(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
-    windows.retain(|w| w.layer == 0 && !w.owner.is_empty() && !is_system_overlay_owner(&w.owner));
+    windows.retain(|w| is_window_candidate(w));
     windows
 }
 
-/// The v0.5.0 selectable list: system UI removed, ghost full-screen shells
-/// dropped, every window clipped to the display it overlaps most, and
-/// exact front-to-back duplicates removed.
+/// The v0.5.1 selectable list: system UI and prohibited background apps
+/// removed, ghost full-screen shells dropped, every window clipped to the
+/// display it overlaps most, and exact front-to-back duplicates removed.
 pub fn selectable_for_screens(mut windows: Vec<WindowInfo>, screens: &[Rect]) -> Vec<WindowInfo> {
-    windows.retain(|w| {
-        (0..=MAX_LAYER).contains(&w.layer)
-            && w.alpha >= 0.05
-            && !w.owner.is_empty()
-            && !is_system_overlay_owner(&w.owner)
-    });
+    windows.retain(is_window_candidate);
 
     // Ghost shells: desktop / notification-centre / transparent full-screen
     // windows are ordered above real app windows by macOS, and choosing one
@@ -281,16 +363,37 @@ pub fn selectable_for_screens(mut windows: Vec<WindowInfo>, screens: &[Rect]) ->
     out
 }
 
+/// Everything that disqualifies a window before geometry is considered.
+fn is_window_candidate(w: &WindowInfo) -> bool {
+    is_selectable_layer(w.layer)
+        && w.activation_policy != POLICY_PROHIBITED
+        && w.alpha >= 0.05
+        && !w.owner.is_empty()
+        && !is_system_overlay_owner(&w.owner)
+        && !is_system_bundle_id(&w.bundle_id)
+}
+
+/// Ghost shells are transparent or chrome-only windows sized like a display.
+/// They are ordered above real app windows and would otherwise become the
+/// selected target and hide everything underneath.
 fn is_ghost_shell(w: &WindowInfo, screens: &[Rect]) -> bool {
-    if screens.is_empty() || !w.title.is_empty() {
+    let coverage = max_coverage(&w.bounds, screens);
+    // Accessory apps have no menu bar and may legitimately own a full-screen
+    // background shell (a launcher, a notch, a screen recorder). Their real
+    // floating panels are small, so size separates them cleanly.
+    if w.activation_policy == POLICY_ACCESSORY {
+        return w.alpha < 0.25 || coverage >= 0.85;
+    }
+    // Pop-up/menu level must stay small too: some frameworks put a
+    // transparent full-screen click catcher on layer 101.
+    if w.layer == 101 && coverage >= 0.85 {
+        return true;
+    }
+    if !w.title.is_empty() || screens.is_empty() {
         return false;
     }
-    let finder = w.owner.eq_ignore_ascii_case("Finder");
-    let notification = w.owner.eq_ignore_ascii_case("Notification Center");
-    let coverage = screens
-        .iter()
-        .map(|screen| coverage(&w.bounds, screen))
-        .fold(0.0f64, f64::max);
+    let finder = is_finder(w);
+    let notification = is_notification_centre(w);
     if finder && coverage >= 0.90 {
         return true;
     }
@@ -298,6 +401,26 @@ fn is_ghost_shell(w: &WindowInfo, screens: &[Rect]) -> bool {
         return true;
     }
     w.alpha < 0.25 && coverage >= 0.90
+}
+
+fn max_coverage(window: &Rect, screens: &[Rect]) -> f64 {
+    screens
+        .iter()
+        .map(|screen| coverage(window, screen))
+        .fold(0.0f64, f64::max)
+}
+
+fn is_finder(w: &WindowInfo) -> bool {
+    w.bundle_id.eq_ignore_ascii_case("com.apple.finder")
+        || w.owner.eq_ignore_ascii_case("Finder")
+        || w.owner == "访达"
+}
+
+fn is_notification_centre(w: &WindowInfo) -> bool {
+    w.bundle_id
+        .eq_ignore_ascii_case("com.apple.notificationcenterui")
+        || w.owner.eq_ignore_ascii_case("Notification Center")
+        || w.owner == "通知中心"
 }
 
 /// The fraction of `screen` covered by `window` (0…1).
@@ -376,12 +499,20 @@ mod tests {
             owner_pid: 100,
             owner: owner.into(),
             title: String::new(),
+            bundle_id: String::new(),
+            activation_policy: POLICY_REGULAR,
         }
     }
 
     fn named(id: u32, x: f64, y: f64, w: f64, h: f64, owner: &str, title: &str) -> WindowInfo {
         let mut w = win(id, x, y, w, h, owner, 0);
         w.title = title.into();
+        w
+    }
+
+    fn with_bundle(mut w: WindowInfo, bundle_id: &str, policy: i32) -> WindowInfo {
+        w.bundle_id = bundle_id.into();
+        w.activation_policy = policy;
         w
     }
 
@@ -399,8 +530,8 @@ mod tests {
             win(5, 0.0, 0.0, 100.0, 100.0, "Window Server", 0),
         ];
         let out = selectable(windows);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].id, 1);
+        let ids: Vec<u32> = out.iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![1, 4]);
     }
 
     #[test]
@@ -416,7 +547,157 @@ mod tests {
         ];
         let out = selectable_for_screens(windows, &[screen()]);
         let ids: Vec<u32> = out.iter().map(|w| w.id).collect();
-        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+        assert_eq!(ids, vec![1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn dock_menubar_and_notch_layers_are_never_selectable() {
+        let windows = vec![
+            named(1, 100.0, 100.0, 600.0, 400.0, "Safari", "Example"),
+            // Not blacklisted by owner or bundle: only the layer filter can
+            // remove these, so the whitelist itself is what is tested.
+            with_bundle(
+                win(2, 0.0, 0.0, 1000.0, 800.0, "Some Dock", 20),
+                "com.example.dock",
+                POLICY_ACCESSORY,
+            ),
+            win(3, 0.0, 0.0, 1000.0, 39.0, "Menubar", 24),
+            with_bundle(
+                win(4, 580.0, 0.0, 640.0, 210.0, "TheBoringNotch", 27),
+                "theboringteam.boringnotch",
+                POLICY_ACCESSORY,
+            ),
+            // The real Chinese Dock, caught by owner/bundle as well.
+            with_bundle(
+                win(5, 0.0, 0.0, 1000.0, 800.0, "程序坞", 20),
+                "com.apple.dock",
+                POLICY_REGULAR,
+            ),
+        ];
+        let out = selectable_for_screens(windows, &[screen()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, 1);
+    }
+
+    #[test]
+    fn a_prohibited_full_screen_background_app_is_dropped() {
+        let windows = vec![
+            with_bundle(
+                win(1, 0.0, 0.0, 1000.0, 800.0, "Cua Driver", 0),
+                "com.trycua.driver",
+                POLICY_PROHIBITED,
+            ),
+            named(2, 100.0, 100.0, 500.0, 400.0, "pipi", "pipi"),
+        ];
+        let out = selectable_for_screens(windows, &[screen()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, 2);
+    }
+
+    #[test]
+    fn localized_finder_desktop_shells_are_dropped_but_real_windows_stay() {
+        let desktop_shell = with_bundle(
+            win(1, 0.0, 0.0, 1000.0, 800.0, "访达", 0),
+            "com.apple.finder",
+            POLICY_REGULAR,
+        );
+        let english_shell = with_bundle(
+            win(2, 0.0, 0.0, 1000.0, 800.0, "Finder", 0),
+            "com.apple.finder",
+            POLICY_REGULAR,
+        );
+        let real_window = with_bundle(
+            named(3, 100.0, 100.0, 500.0, 400.0, "访达", "Documents"),
+            "com.apple.finder",
+            POLICY_REGULAR,
+        );
+        let out =
+            selectable_for_screens(vec![desktop_shell, english_shell, real_window], &[screen()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, 3);
+    }
+
+    #[test]
+    fn real_accessory_panels_and_pins_are_kept() {
+        let windows = vec![
+            win(1, 100.0, 100.0, 500.0, 400.0, "App", 0),
+            with_bundle(
+                win(2, 650.0, 100.0, 300.0, 200.0, "koma-helper", 3),
+                "dev.pipi.koma.helper",
+                POLICY_ACCESSORY,
+            ),
+            with_bundle(
+                win(3, 200.0, 200.0, 280.0, 180.0, "Spotlight", 8),
+                "com.apple.Spotlight",
+                POLICY_ACCESSORY,
+            ),
+            with_bundle(
+                win(4, 500.0, 300.0, 180.0, 120.0, "Safari", 101),
+                "com.apple.Safari",
+                POLICY_REGULAR,
+            ),
+        ];
+        let out = selectable_for_screens(windows, &[screen()]);
+        let ids: Vec<u32> = out.iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn an_accessory_full_screen_shell_is_dropped_but_its_small_panel_stays() {
+        let shell = with_bundle(
+            win(1, 0.0, 0.0, 1000.0, 800.0, "Launcher", 0),
+            "com.example.launcher",
+            POLICY_ACCESSORY,
+        );
+        let panel = with_bundle(
+            named(2, 200.0, 200.0, 300.0, 200.0, "Launcher", "Palette"),
+            "com.example.launcher",
+            POLICY_ACCESSORY,
+        );
+        let out = selectable_for_screens(vec![shell, panel], &[screen()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, 2);
+    }
+
+    #[test]
+    fn system_bundle_ids_are_dropped_in_any_language() {
+        let windows = vec![
+            with_bundle(
+                win(1, 0.0, 0.0, 1000.0, 24.0, "控制中心", 3),
+                "com.apple.ControlCenter",
+                POLICY_ACCESSORY,
+            ),
+            with_bundle(
+                win(2, 0.0, 0.0, 400.0, 300.0, "ScreenSaver", 0),
+                "com.apple.ScreenSaver.Engine.legacyScreenSaver",
+                POLICY_REGULAR,
+            ),
+            named(3, 100.0, 100.0, 500.0, 400.0, "Notes", "Note"),
+        ];
+        let out = selectable_for_screens(windows, &[screen()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, 3);
+    }
+
+    #[test]
+    fn a_full_screen_popup_click_catcher_is_dropped() {
+        let windows = vec![
+            win(1, 0.0, 0.0, 1000.0, 800.0, "Framework", 101),
+            named(2, 300.0, 300.0, 200.0, 100.0, "Framework", "Menu"),
+        ];
+        let out = selectable_for_screens(windows, &[screen()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, 2);
+    }
+
+    #[test]
+    fn the_layer_whitelist_is_exactly_normal_floating_modal_and_popup() {
+        for layer in [0, 3, 8, 101] {
+            assert!(is_selectable_layer(layer), "layer {layer} must be kept");
+        }
+        for layer in [-1, 1, 2, 4, 7, 9, 19, 20, 24, 25, 26, 27, 28, 29, 100, 102] {
+            assert!(!is_selectable_layer(layer), "layer {layer} must be dropped");
+        }
     }
 
     #[test]
