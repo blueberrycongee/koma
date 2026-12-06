@@ -445,6 +445,78 @@ pub fn hit_test(rect: Option<Rect>, point: Point, radius: f64) -> Hit {
     }
 }
 
+/// The diameter of the Figma-style corner control, in points.
+pub const CORNER_HANDLE_DIAMETER: f64 = 8.0;
+/// The corner control's circular hit radius, in points.
+pub const CORNER_HIT_RADIUS: f64 = 8.0;
+/// Below this size the corner control has no room beside the resize
+/// handles, so it is hidden and inert.
+pub const CORNER_HANDLE_MIN_SELECTION: f64 = 72.0;
+/// The resting inset of the corner control from the selection's top-left.
+const CORNER_HANDLE_IDLE_INSET: f64 = 14.0;
+/// Once a radius is set the control rides the 45° diagonal at that radius,
+/// never closer than this to the corner.
+const CORNER_HANDLE_MIN_INSET: f64 = 12.0;
+
+/// The largest radius a selection can take: half its shorter side, capped
+/// at 64 pt so a huge selection does not become a stadium.
+pub fn max_corner_radius(rect: Rect) -> f64 {
+    (rect.w.min(rect.h) / 2.0).min(64.0).max(0.0)
+}
+
+/// Whether the selection is large enough to show the corner control.
+pub fn corner_handle_enabled(rect: Rect) -> bool {
+    rect.w >= CORNER_HANDLE_MIN_SELECTION && rect.h >= CORNER_HANDLE_MIN_SELECTION
+}
+
+/// Clamps `radius` to the selection and snaps anything under 2 pt to a
+/// square corner: a 1.5 pt radius is invisible but still costs a rounded
+/// clip on every exported pixel.
+pub fn clamp_corner_radius(radius: f64, rect: Rect) -> f64 {
+    if !radius.is_finite() {
+        return 0.0;
+    }
+    let clamped = radius.clamp(0.0, max_corner_radius(rect));
+    if clamped < 2.0 { 0.0 } else { clamped }
+}
+
+/// The radius a pointer drag asks for: the distance projected onto the
+/// corner's 45° diagonal, so pulling `(r, r)` from the corner gives `r`.
+pub fn corner_radius_for_drag(rect: Rect, point: Point) -> f64 {
+    let dx = (point.x - rect.x).max(0.0);
+    let dy = (point.y - rect.y).max(0.0);
+    clamp_corner_radius((dx + dy) / 2.0, rect)
+}
+
+/// The corner control's inset from the top-left at `radius`: 14 pt while
+/// the selection is square, then the radius itself (never under 12 pt) so
+/// it slides smoothly inwards as the corners grow. Clamped to the radius
+/// the selection can actually take.
+pub fn corner_handle_offset(radius: f64, max_radius: f64) -> f64 {
+    let max = max_radius.max(CORNER_HANDLE_MIN_INSET);
+    if radius <= 0.0 {
+        CORNER_HANDLE_IDLE_INSET.min(max)
+    } else {
+        radius.max(CORNER_HANDLE_MIN_INSET).min(max)
+    }
+}
+
+/// The corner control's centre in the same space as `rect`.
+pub fn corner_handle_center(rect: Rect, radius: f64) -> Point {
+    let offset = corner_handle_offset(radius, max_corner_radius(rect));
+    Point::new(rect.x + offset, rect.y + offset)
+}
+
+/// Whether `point` hits the corner control: a circular target of
+/// `hit_radius` points around its centre.
+pub fn corner_handle_at(rect: Rect, radius: f64, point: Point, hit_radius: f64) -> bool {
+    if !corner_handle_enabled(rect) {
+        return false;
+    }
+    let centre = corner_handle_center(rect, radius);
+    (point.x - centre.x).hypot(point.y - centre.y) <= hit_radius
+}
+
 /// A free drag from `anchor` to `current`. Shift keeps it square, Option
 /// draws from the centre; both honour the quadrant the pointer is in.
 pub fn drag_rect(anchor: Point, current: Point, shift: bool, option: bool) -> Rect {
@@ -977,6 +1049,63 @@ mod tests {
         approx(out.center().x, 60.0);
         approx(out.center().y, 45.0);
         approx(out.h, 110.0);
+    }
+
+    #[test]
+    fn corner_control_rides_the_diagonal_and_hits_an_eight_point_circle() {
+        let rect = Rect::new(100.0, 200.0, 200.0, 120.0);
+        // min(200, 120) / 2 = 60 pt, below the 64 pt cap.
+        approx(max_corner_radius(rect), 60.0);
+        // Square corners rest at 14 pt inwards.
+        assert_eq!(corner_handle_center(rect, 0.0), Point::new(114.0, 214.0));
+        // A radius moves the dot along the 45° diagonal by the same amount.
+        assert_eq!(corner_handle_center(rect, 24.0), Point::new(124.0, 224.0));
+        // …and never past the maximum radius.
+        assert_eq!(corner_handle_center(rect, 999.0), Point::new(160.0, 260.0));
+        let centre = corner_handle_center(rect, 24.0);
+        assert!(corner_handle_at(
+            rect,
+            24.0,
+            Point::new(centre.x + 7.9, centre.y),
+            8.0
+        ));
+        assert!(!corner_handle_at(
+            rect,
+            24.0,
+            Point::new(centre.x + 8.1, centre.y),
+            8.0
+        ));
+        // A 71 pt selection has no corner control; 72 pt starts one.
+        assert!(!corner_handle_at(
+            Rect::new(0.0, 0.0, 71.0, 100.0),
+            0.0,
+            Point::new(14.0, 14.0),
+            8.0
+        ));
+        assert!(corner_handle_at(
+            Rect::new(0.0, 0.0, 72.0, 72.0),
+            0.0,
+            Point::new(14.0, 14.0),
+            8.0
+        ));
+    }
+
+    #[test]
+    fn corner_radius_clamps_to_the_selection_and_snaps_tiny_values_to_zero() {
+        let rect = Rect::new(0.0, 0.0, 100.0, 80.0);
+        approx(max_corner_radius(rect), 40.0);
+        assert_eq!(clamp_corner_radius(-5.0, rect), 0.0);
+        assert_eq!(clamp_corner_radius(1.9, rect), 0.0);
+        approx(clamp_corner_radius(2.0, rect), 2.0);
+        approx(clamp_corner_radius(100.0, rect), 40.0);
+        assert_eq!(clamp_corner_radius(f64::NAN, rect), 0.0);
+        // The drag distance is the 45° projection from the top-left.
+        approx(corner_radius_for_drag(rect, Point::new(10.0, 10.0)), 10.0);
+        approx(
+            corner_radius_for_drag(rect, Point::new(1000.0, 1000.0)),
+            40.0,
+        );
+        assert_eq!(corner_radius_for_drag(rect, Point::new(1.0, 1.0)), 0.0);
     }
 
     #[test]
