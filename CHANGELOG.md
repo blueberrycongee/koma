@@ -10,6 +10,8 @@ project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-07
+
 ### Fixed
 
 - Automatic selection no longer picks macOS chrome. Only window levels `0`
